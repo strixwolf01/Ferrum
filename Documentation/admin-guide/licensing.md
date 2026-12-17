@@ -1,19 +1,34 @@
 # Licensing Policy and Status
 
-## Accepted policy boundary
+## Ferrum Kernel license
 
-[ADR-30](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md) establishes the project policy:
+<badge color="success">GPL-2.0-or-later selected</badge>
 
-- Ferrum Kernel and first-party Ferrum core components are intended to share a strong-copyleft license.
-- Independent Userspace applications and independently maintained third-party components are not subject to a blanket requirement to use the Kernel's license. They may choose their own license, including permissive licenses such as MIT, subject to the actual dependency, linking, combination, and distribution terms.
+Ferrum Kernel is licensed under the **GNU General Public License, version 2 or (at your option) any later version**.
+
+- SPDX identifier: `GPL-2.0-or-later`
+- Full license text: repository-root [`LICENSE`](../../LICENSE)
+- Kernel crate Cargo metadata inherits the same SPDX expression from the workspace.
+- Kernel Rust source files use the exact SPDX identifier `GPL-2.0-or-later`.
+
+The license text itself is the unmodified GNU GPL version 2 text. The "or later" option is expressed by the SPDX licensing notice, not by modifying the license text.
+
+## Independent Userspace and third-party components
+
+[ADR-30](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md) establishes the policy boundary:
+
+- This Kernel license does not impose GPL on independent Userspace applications distributed as separate works.
+- Independent applications may choose their own license, including permissive licenses such as MIT, subject to the actual dependency, linking, combination, and distribution terms.
 - A component's execution mode alone does not determine whether it is part of the first-party Ferrum core.
+- Future first-party Ferrum components must be classified under ADR-30 before their licensing is declared.
 
-## What remains undecided
+## Exceptions and compatibility
 
-The exact GPL version and variant (for example, GPL-2.0-only, GPL-2.0-or-later, or GPL-3.0-or-later) have **not** been selected. The repository currently has no LICENSE grant. Do not treat this policy decision as permission to redistribute the source.
+No syscall exception or other additional licensing exception is granted by ADR-31. Third-party dependencies retain their own licenses; compatibility must be reviewed before inclusion and distribution.
 
-Before a public source release, the project owner must select the exact license, add its complete license text, define source-header and contribution requirements, and review third-party dependency compatibility.
+## References
 
-## Scope note
+- [ADR-30 — Ferrum core and independent Userspace licensing boundary](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md)
+- [ADR-31 — Ferrum Kernel GPL-2.0-or-later selection](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md)
 
-This policy is not legal advice. Whether a particular component is independent or a derivative/combined work depends on its actual source relationship and distribution model, not simply on whether it runs in Userspace.
+This document records project policy and is not legal advice.
