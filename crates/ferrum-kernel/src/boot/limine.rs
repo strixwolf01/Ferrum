@@ -53,7 +53,15 @@ const MAX_KERNEL_ELF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const ELF64_HEADER_SIZE: usize = 64;
 const ELF64_PHDR_MIN_SIZE: usize = 56;
 const ELF64_MAX_PHDRS: usize = 64;
+const EV_CURRENT_U8: u8 = 1;
+const EV_CURRENT_U32: u32 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+/// Limine Base Revision 4+ memory-map type for bootloader-mapped reserved memory.
+/// `limine 0.5.0` does not expose `EntryType::RESERVED_MAPPED` as a constant.
+const LIMINE_MEMMAP_RESERVED_MAPPED: u64 = 8;
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
@@ -184,25 +192,52 @@ where
 /// Derives the loaded Kernel in-memory extent (`max(p_vaddr + p_memsz) - min(p_vaddr)`)
 /// from ELF64 `PT_LOAD` program headers, including `.bss`.
 ///
-/// Fails closed if `elf` is not a valid little-endian ELF64 image with at
-/// least one non-empty `PT_LOAD` segment; never falls back to file size.
+/// Limine guarantees that the loaded executable is physically contiguous and
+/// mapped with a uniform virtual-to-physical offset anchored at
+/// `ExecutableAddressResponse::{physical_base, virtual_base}`. Therefore, the
+/// virtual `PT_LOAD` span equals the physical image span without requiring
+/// `p_paddr == p_vaddr`.
+///
+/// Fails closed if `elf` is not a valid little-endian x86_64 ELF64
+/// `ET_EXEC`/`ET_DYN` image with valid `PT_LOAD` segments; never falls back
+/// to file size.
 pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootError> {
     if elf.len() < ELF64_HEADER_SIZE {
         return Err(BootError::MalformedResponse("kernel elf header"));
     }
-    if elf[0..4] != *b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+    if elf[0..4] != *b"\x7fELF" || elf[4] != 2 || elf[5] != 1 || elf[6] != EV_CURRENT_U8 {
         return Err(BootError::MalformedResponse("kernel elf ident"));
     }
 
+    let e_type = u16::from_le_bytes(elf[16..18].try_into().unwrap());
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(BootError::MalformedResponse("kernel elf type"));
+    }
+    let e_machine = u16::from_le_bytes(elf[18..20].try_into().unwrap());
+    if e_machine != EM_X86_64 {
+        return Err(BootError::MalformedResponse("kernel elf machine"));
+    }
+    let e_version = u32::from_le_bytes(elf[20..24].try_into().unwrap());
+    if e_version != EV_CURRENT_U32 {
+        return Err(BootError::MalformedResponse("kernel elf version"));
+    }
+
     let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap());
+    let e_ehsize = u16::from_le_bytes(elf[52..54].try_into().unwrap()) as usize;
     let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
     let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
 
+    if e_ehsize != ELF64_HEADER_SIZE {
+        return Err(BootError::MalformedResponse("kernel elf ehsize"));
+    }
     if e_phentsize < ELF64_PHDR_MIN_SIZE || e_phnum == 0 || e_phnum > ELF64_MAX_PHDRS {
         return Err(BootError::MalformedResponse("kernel elf phdr table"));
     }
 
     let phoff = usize::try_from(e_phoff).map_err(|_| BootError::ArithmeticOverflow)?;
+    if phoff < ELF64_HEADER_SIZE {
+        return Err(BootError::MalformedResponse("kernel elf phoff"));
+    }
     let table_bytes = e_phnum
         .checked_mul(e_phentsize)
         .ok_or(BootError::ArithmeticOverflow)?;
@@ -213,6 +248,7 @@ pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootErro
         return Err(BootError::MalformedResponse("kernel elf phdr bounds"));
     }
 
+    let file_len_u64 = elf.len() as u64;
     let mut min_vaddr = u64::MAX;
     let mut max_vaddr_end = 0u64;
     let mut found_load = false;
@@ -224,8 +260,20 @@ pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootErro
         if p_type != PT_LOAD {
             continue;
         }
+        let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
         let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
         let p_memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+
+        if p_filesz > p_memsz {
+            return Err(BootError::MalformedResponse("kernel elf p_filesz"));
+        }
+        let file_end = p_offset
+            .checked_add(p_filesz)
+            .ok_or(BootError::ArithmeticOverflow)?;
+        if file_end > file_len_u64 {
+            return Err(BootError::MalformedResponse("kernel elf file bounds"));
+        }
         if p_memsz == 0 {
             continue;
         }
@@ -248,6 +296,12 @@ pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootErro
 }
 
 pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
+    const {
+        assert!(core::mem::size_of::<EntryType>() == core::mem::size_of::<u64>());
+    }
+    // SAFETY: `limine::memory_map::EntryType` is `#[repr(transparent)]` over `u64`.
+    let raw: u64 = unsafe { core::mem::transmute(entry_type) };
+
     if entry_type == EntryType::USABLE {
         MemoryClass::Usable
     } else if entry_type == EntryType::BOOTLOADER_RECLAIMABLE {
@@ -257,6 +311,7 @@ pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
     } else if entry_type == EntryType::RESERVED
         || entry_type == EntryType::ACPI_NVS
         || entry_type == EntryType::EXECUTABLE_AND_MODULES
+        || raw == LIMINE_MEMMAP_RESERVED_MAPPED
     {
         MemoryClass::Reserved
     } else if entry_type == EntryType::FRAMEBUFFER {

@@ -603,7 +603,12 @@ fn synthetic_elf64_with_bss(file_size: usize, p_vaddr: u64, p_memsz: u64) -> [u8
     elf[0..4].copy_from_slice(b"\x7fELF");
     elf[4] = 2; // ELFCLASS64
     elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EI_VERSION = EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version = EV_CURRENT
     elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
     elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
     elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
 
@@ -911,4 +916,204 @@ fn f07_ownership_inventory_capacity_overflow_fails_closed() {
         .unwrap_err(),
         BootError::CapacityOverflow(CapacityKind::OwnershipRecords)
     );
+}
+
+#[test]
+fn r02_reserved_mapped_entry_maps_to_reserved_and_never_released() {
+    let width = test_width();
+    let entries = [
+        RawLimineMemEntry {
+            base: 0x10_0000,
+            length: 0x40_0000,
+            entry_type: EntryType::USABLE,
+        },
+        // Raw Limine Base Revision 4+ RESERVED_MAPPED (type 8) overlapping Usable
+        RawLimineMemEntry {
+            base: 0x30_0000,
+            length: 0x10_0000,
+            entry_type: unsafe { core::mem::transmute::<u64, EntryType>(8) },
+        },
+        // Genuinely unrecognized type remains Unknown
+        RawLimineMemEntry {
+            base: 0x60_0000,
+            length: 0x10_0000,
+            entry_type: unsafe { core::mem::transmute::<u64, EntryType>(99) },
+        },
+    ];
+    let input = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 4,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.0"),
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        kernel_phys_base: Some(0x20_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: None,
+        cmdline: None,
+        contract_phys_range: None,
+    };
+    let mut contract = adapt_limine_input(&input, width).unwrap();
+
+    let reserved_mapped_seg = (0..contract.memory_map.len())
+        .map(|i| contract.memory_map.get(i).unwrap())
+        .find(|r| r.range == PhysRange::new(0x30_0000, 0x40_0000, width).unwrap())
+        .expect("RESERVED_MAPPED segment present");
+    assert_eq!(reserved_mapped_seg.class, MemoryClass::Reserved);
+
+    let unknown_type = unsafe { core::mem::transmute::<u64, EntryType>(99) };
+    assert_eq!(
+        super::limine::map_entry_type(unknown_type),
+        MemoryClass::Unknown
+    );
+
+    let unknown_seg = (0..contract.memory_map.len())
+        .map(|i| contract.memory_map.get(i).unwrap())
+        .find(|r| r.range == PhysRange::new(0x60_0000, 0x70_0000, width).unwrap())
+        .expect("unrecognized segment present");
+    assert_eq!(unknown_seg.class, MemoryClass::Reserved);
+    assert_ne!(
+        unknown_seg.overlay_mask & (ReservationKind::UncertainOwnership as u8),
+        0
+    );
+
+    for i in 0..contract.ownership.len() {
+        let owner = contract.ownership.get(i).unwrap().owner;
+        if owner != OwnerClass::BootloaderReclaimable {
+            assert!(
+                !contract
+                    .ownership
+                    .mark_consumer_done(i, ConsumerId::KernelInit)
+                    .unwrap()
+            );
+            assert!(!contract.ownership.get(i).unwrap().release_eligible);
+        }
+    }
+}
+
+#[test]
+fn r03_elf64_validation_rejects_invalid_headers_and_segments() {
+    let base = synthetic_elf64_with_bss(128, 0xffff_ffff_8000_0000, 0x1000);
+
+    // Wrong ELF machine (e.g. aarch64 = 183)
+    let mut bad_machine = base;
+    bad_machine[18..20].copy_from_slice(&183u16.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_machine[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf machine")
+    );
+
+    // Invalid EI_VERSION
+    let mut bad_ei_ver = base;
+    bad_ei_ver[6] = 2;
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_ei_ver[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf ident")
+    );
+
+    // Invalid e_version
+    let mut bad_e_ver = base;
+    bad_e_ver[20..24].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_e_ver[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf version")
+    );
+
+    // Invalid e_ehsize
+    let mut bad_ehsize = base;
+    bad_ehsize[52..54].copy_from_slice(&32u16.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_ehsize[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf ehsize")
+    );
+
+    // Unsupported ELF type (ET_REL = 1)
+    let mut bad_type = base;
+    bad_type[16..18].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_type[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf type")
+    );
+
+    // p_filesz > p_memsz
+    let mut bad_filesz = base;
+    bad_filesz[104..112].copy_from_slice(&64u64.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_filesz[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf p_filesz")
+    );
+
+    // p_offset + p_filesz out of file bounds
+    let mut bad_file_bounds = base;
+    bad_file_bounds[72..80].copy_from_slice(&64u64.to_le_bytes()); // p_offset = 64, p_filesz = 128
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad_file_bounds[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf file bounds")
+    );
+
+    // p_offset + p_filesz overflow
+    let mut ovf_file = base;
+    ovf_file[72..80].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&ovf_file[..128]).unwrap_err(),
+        BootError::ArithmeticOverflow
+    );
+
+    // Arithmetic overflow in p_vaddr + p_memsz
+    let mut ovf_vaddr = base;
+    ovf_vaddr[80..88].copy_from_slice(&(u64::MAX - 100).to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&ovf_vaddr[..128]).unwrap_err(),
+        BootError::ArithmeticOverflow
+    );
+
+    // Empty / missing PT_LOAD (e.g. PT_NOTE = 4)
+    let mut no_load = base;
+    no_load[64..68].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        derive_elf64_loaded_image_size(&no_load[..128]).unwrap_err(),
+        BootError::MalformedResponse("kernel elf pt_load")
+    );
+}
+
+#[test]
+fn r03_elf64_valid_et_exec_et_dyn_multi_segment_gaps_and_bss() {
+    // 2 PT_LOAD segments with a virtual gap and BSS, plus relocated p_paddr != p_vaddr
+    let mut elf = [0u8; 256];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // 2 program headers
+
+    // Phdr 0 (offset 64): vaddr 0xffff_ffff_8000_0000, paddr 0x10_0000 (differs!), filesz 128, memsz 0x2000
+    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    elf[80..88].copy_from_slice(&0xffff_ffff_8000_0000u64.to_le_bytes());
+    elf[88..96].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    elf[96..104].copy_from_slice(&128u64.to_le_bytes());
+    elf[104..112].copy_from_slice(&0x2000u64.to_le_bytes());
+
+    // Phdr 1 (offset 120): vaddr 0xffff_ffff_8001_0000 (gap of 0xe000), filesz 64, memsz 0x4000 (BSS)
+    elf[120..124].copy_from_slice(&1u32.to_le_bytes());
+    elf[136..144].copy_from_slice(&0xffff_ffff_8001_0000u64.to_le_bytes());
+    elf[144..152].copy_from_slice(&0x11_0000u64.to_le_bytes());
+    elf[152..160].copy_from_slice(&64u64.to_le_bytes());
+    elf[160..168].copy_from_slice(&0x4000u64.to_le_bytes());
+
+    let expected_span = 0x1_4000u64;
+    assert_eq!(derive_elf64_loaded_image_size(&elf).unwrap(), expected_span);
+
+    // ET_DYN (PIE kernel) is equally supported.
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    assert_eq!(derive_elf64_loaded_image_size(&elf).unwrap(), expected_span);
 }
