@@ -4,10 +4,9 @@
  * The first instruction must install a valid IDT. Limine deliberately leaves
  * IDTR undefined at x86-64 entry, so no other instruction may precede LIDT.
  *
- * The early table points every vector at _start. _start is also the bounded,
- * Assembly-only terminal handler: an exception re-enters it, reloads the same
- * valid IDT, disables maskable interrupts, and halts without touching a stack
- * frame, GS, Rust, or ordinary diagnostics.
+ * The early table points every vector at a separate bounded Assembly-only
+ * terminal handler. It never re-enters initialization, reads the exception
+ * frame, touches GS, calls Rust, or uses ordinary diagnostics.
  */
 
 .section .text.entry,"ax",@progbits
