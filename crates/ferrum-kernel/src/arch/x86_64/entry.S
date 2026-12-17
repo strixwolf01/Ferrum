@@ -82,15 +82,22 @@ _start:
     jmp .Learly_halt
 .size _start, .-_start
 
+.section .text.early_exception,"ax",@progbits
+.global _early_exception_halt
+.type _early_exception_halt,@function
+_early_exception_halt:
+    cli
+    cld
+.Lexception_halt:
+    hlt
+    jmp .Lexception_halt
+.size _early_exception_halt, .-_early_exception_halt
+
 /*
- * _start is linker-asserted to be exactly 0xffffffff80000000. The gate offset
- * below therefore encodes that fixed canonical address:
- *   offset[15:0]  = 0x0000
- *   offset[31:16] = 0x8000
- *   offset[63:32] = 0xffffffff
- *
- * This avoids runtime construction or pre-LIDT instructions. The linker
- * assertion makes the address dependency an enforced image invariant.
+ * The terminal handler is linker-asserted to be exactly
+ * 0xffffffff80001000. The gate offset below encodes that fixed canonical
+ * address. Keeping the handler on a separate page prevents an exception after
+ * GDT/TSS activation from re-running the entry initialization sequence.
  */
 .section .rodata.idt,"a",@progbits
 .balign 16
@@ -98,7 +105,7 @@ _start:
 .type _early_idt,@object
 _early_idt:
 .rept 256
-    .word 0x0000
+    .word 0x1000
     .word 0x0028
     .byte 0x00
     .byte 0x8e
