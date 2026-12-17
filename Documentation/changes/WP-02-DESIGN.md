@@ -14,7 +14,7 @@
 WP-02 establishes the Kernel-owned x86_64 entry and exception foundation:
 - a single Assembly entry point reached from the Limine adapter/image;
 - a Kernel-owned entry stack before Rust execution;
-- explicit Assembly/Rust ABI and Boot Contract handoff;
+- explicit no-argument Assembly/Rust ABI; the in-Kernel Limine Adapter constructs and publishes the Boot Contract after Rust entry;
 - Kernel-owned GDT, TSS, IDT, GS state, and selected exception stacks;
 - bounded early failure reporting and terminal panic behavior;
 - exception- and NMI-safe initialization through the `ExceptionReady` state.
@@ -90,10 +90,10 @@ The following decisions are owner-approved as one coherent WP-02 design set. The
 
 1. Limine transfers control directly to the Kernel ELF Assembly entry; it does not pass a normalized Boot Contract pointer.
 2. Assembly loads the initial IDT, disables maskable interrupts, stabilizes the minimal CPU state, and switches to the Kernel-owned Entry Stack.
-3. Assembly installs the Kernel GDT/TSS and final exception/IST state required for safe Rust execution.
+3. Assembly installs the Kernel GDT, loads a provisional TSS, and retains the valid initial IDT with IST disabled until Rust validates the architecture state.
 4. Assembly calls the no-argument Rust entry using the documented target ABI.
 5. Rust invokes the in-Kernel Limine Adapter through `boot::publish_from_limine_requests(None)`, which constructs, validates, and immutably publishes the normalized Boot Contract; Rust then validates remaining mandatory CPU state/features.
-6. Rust establishes final Kernel-owned GDT/TSS/IDT and CPU data/GS state.
+6. Rust finalizes TSS state, establishes CPU-local data/GS state, and loads the final IDT with the selected IST assignments.
 7. Rust verifies selected IST configuration and required exception/NMI handlers.
 8. Early diagnostics and terminal panic path are confirmed usable.
 9. Kernel publishes `ExceptionReady`. IF remains disabled.
