@@ -57,7 +57,7 @@ No out-of-scope subsystem should be introduced merely to make the first slice ap
 **Architecture:** ADR-01–ADR-28 accepted and unchanged.  
 **Kernel-core first-slice contracts:** Frozen at design level.  
 **I/O/Driver and desktop service contracts:** Proposed/deferred.  
-**Implementation:** Not started in this design repository.  
+**Implementation:** Not started in the implementation repository at the time of this review.  
 **Tests:** Not run; no pass claim.
 
 The project has completed architecture definition, first-pass subsystem contracts, P0 semantic closure, kernel-core feasibility review, and scoped first-slice contract freeze. The next phase is implementation planning and then implementation in the designated code repository.
