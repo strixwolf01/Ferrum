@@ -133,13 +133,15 @@ def main() -> None:
         return symbols
 
     symbols = read_symbol_table()
-    for required in ("_start", "_early_idt", "_early_idtr"):
+    for required in ("_start", "_early_idt", "_early_idtr", "__entry_stack_bottom", "__entry_stack_top"):
         if required not in symbols:
             fail(f"required symbol {required} is missing")
 
     start, _ = symbols["_start"]
     idt_address, idt_symbol_size = symbols["_early_idt"]
     idtr_address, idtr_symbol_size = symbols["_early_idtr"]
+    stack_bottom, stack_size = symbols["__entry_stack_bottom"]
+    stack_top, _stack_top_size = symbols["__entry_stack_top"]
 
     if start != KERNEL_MIN_VADDR or start != e_entry:
         fail("_start does not match the ELF entry and fixed higher-half base")
@@ -147,6 +149,17 @@ def main() -> None:
         fail(f"initial IDT symbol must be exactly {IDT_SIZE} bytes")
     if idtr_symbol_size != 10:
         fail("initial IDTR pseudo-descriptor must be exactly 10 bytes")
+    if stack_size != 262144 or stack_top - stack_bottom != 262144:
+        fail("Kernel Entry Stack must be exactly 256 KiB")
+    if stack_bottom & 0xFFF or stack_top & 0xFFF:
+        fail("Kernel Entry Stack bounds must be page-aligned")
+    stack_segment = next(
+        (segment for segment in load_segments
+         if segment[0] <= stack_bottom and stack_top <= segment[1]),
+        None,
+    )
+    if stack_segment is None or not stack_segment[2] & PF_W or stack_segment[2] & PF_X:
+        fail("Kernel Entry Stack must be inside a writable, non-executable PT_LOAD")
 
     entry_offset, entry_flags = file_offset_for_vaddr(start, 3)
     if not entry_flags & PF_X:
@@ -185,7 +198,8 @@ def main() -> None:
     print(
         f"Kernel ELF OK: {path} "
         f"(entry=0x{e_entry:016x}, PT_LOAD={len(load_segments)}, "
-        f"initial-IDT={IDT_ENTRY_COUNT} valid gates, first instruction=LIDT)"
+        f"initial-IDT={IDT_ENTRY_COUNT} valid gates, first instruction=LIDT, "
+        f"entry-stack={stack_size // 1024} KiB)"
     )
 
 
