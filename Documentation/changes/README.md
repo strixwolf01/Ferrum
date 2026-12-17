@@ -13,4 +13,4 @@ A change that alters a frozen contract must be proposed and reviewed in Document
 
 ## Work-package records
 
-- [WP-00 — Repository and build foundation](WP-00.md)
+- [WP-00 — Repository and build foundation](WP-00.md)\n- [WP-01 — Boot Contract and Limine Adapter](WP-01.md)
