@@ -9,5 +9,8 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+limine = "=0.5.0"
+
 [lib]
 path = "src/lib.rs"

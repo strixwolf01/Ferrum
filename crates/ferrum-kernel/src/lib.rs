@@ -4,5 +4,6 @@
 
 //! Ferrum Kernel crate root.
 //!
-//! The implementation starts in WP-01. This crate intentionally contains no
-//! boot, architecture, memory, or execution implementation in WP-00.
+//! WP-01 establishes the normalized Boot Contract and private Limine adapter.
+
+pub mod boot;
