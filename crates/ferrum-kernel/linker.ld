@@ -55,6 +55,11 @@ SECTIONS
 
     __kernel_image_end = .;
 
+    ASSERT(_start == 0xffffffff80000000,
+           "_start must remain at the fixed higher-half base used by the initial IDT")
+    ASSERT(SIZEOF(.rodata) >= 4096,
+           "initial IDT must be retained in read-only Kernel image memory")
+
     /DISCARD/ :
     {
         *(.eh_frame .eh_frame.*)
