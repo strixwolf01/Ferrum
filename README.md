@@ -10,6 +10,10 @@ Ferrum is the Kernel under development in this repository. This repository conta
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Security policy:** [SECURITY.md](SECURITY.md)
 
+## License
+
+Ferrum Kernel is licensed under [GNU GPL-2.0-or-later](LICENSE). Independent Userspace applications are not automatically covered by the Kernel license; see [the licensing policy](Documentation/admin-guide/licensing.md) and ADR-30.
+
 ## Development status
 
 The repository is bootstrapped for WP-00. It currently contains a minimal Rust workspace and a no_std Kernel crate. Bootloader integration, Kernel entry, memory management, scheduling, capabilities, IPC, and Userspace execution are future work packages.
