@@ -12,6 +12,14 @@ This repository contains the implementation of Ferrum Kernel. It is not a claim 
 - Do not force-push shared branches or rewrite the stable baseline.
 - Changes to frozen architecture contracts require a design review before implementation changes.
 
+## Licensing and provenance
+
+- Ferrum Kernel is licensed under `GPL-2.0-or-later`; see the repository-root `LICENSE` file.
+- New Kernel source files must carry `SPDX-License-Identifier: GPL-2.0-or-later`.
+- By submitting a contribution for inclusion in this repository, you agree that your contribution is distributed under `GPL-2.0-or-later`.
+- Only submit material you have the right to contribute. Identify the origin and license of any third-party code or assets; do not copy code from another project without checking its license and recording its provenance.
+- This Kernel license does not impose a blanket license on independent Userspace applications distributed as separate works; see [the licensing policy](Documentation/admin-guide/licensing.md).
+
 ## Engineering expectations
 
 - Keep changes within the active work package.
