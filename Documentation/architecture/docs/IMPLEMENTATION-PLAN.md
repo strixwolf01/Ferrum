@@ -41,7 +41,7 @@ No excluded subsystem may be pulled into the first slice merely to make the demo
 |---|---|---|---|
 | WP-00 | Repository and build foundation | pinned toolchain, Rust workspace, CI, reproducible Kernel-crate checks, documentation hierarchy, coding/test policy | — |
 | WP-01 | Boot Contract and adapter | UEFI/Limine adapter, normalized boot structures, range validation, early ownership inventory ([design record](../../changes/WP-01.md)) | WP-00 |
-| WP-02 | x86_64 entry and exception base | GDT/IDT, exception entry, trusted stack/GS transition, NMI-safe entry design, panic path | WP-00, WP-01 |
+| WP-02 | x86_64 entry and exception base | GDT/IDT, exception entry, trusted stack/GS transition, NMI-safe entry design, panic path ([approved design](../../changes/WP-02-DESIGN.md)) | WP-00, WP-01 |
 | WP-03 | Interrupt, timer and early diagnostics | bounded IRQ dispatch, deferred-work handoff, monotonic clock interface, polling diagnostics | WP-02 |
 | WP-04 | Physical Memory Manager | conservative map reconciliation, reserved/free accounting, fallible frame extent allocation | WP-01, WP-03 |
 | WP-05 | Virtual Memory and Address Space | page tables, build/publish, CR3 activation, INVLPG, W^X, immutable Kernel half, safe unmap | WP-04, WP-06 |
@@ -179,5 +179,6 @@ These repository and policy decisions do not require reopening ADR-01–ADR-29 o
 - WP-00 was explicitly accepted by the owner on 2026-12-17. Its closure is limited to repository/build/documentation/tooling foundation; it is not evidence of bootability or implemented Kernel behavior.
 - WP-01 was explicitly accepted by the owner on 2026-12-17 and is closed. Its acceptance is limited to the Boot Contract, Limine adapter, memory-map normalization, ownership inventory, and host-verifiable tests documented in [WP-01](../../changes/WP-01.md). Live Limine response execution, linker/image integration, and QEMU/OVMF boot are not claimed.
 - Kernel bootability and end-to-end subsystem behavior remain unverified and are not claimed by this plan.
+- WP-02 design was explicitly approved by the owner on 2026-12-17 and is recorded in [WP-02 Design](../../changes/WP-02-DESIGN.md). This approval closes the WP-02 architecture-design review only; implementation, build, CI, QEMU/OVMF boot, and exception-path evidence remain outstanding.
 
-The next actionable task is WP-02 — x86_64 entry and exception base. WP-00 and WP-01 are accepted and closed. WP-02 design must be reviewed before implementation begins. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
+The next actionable task is the WP-02 implementation design and implementation — x86_64 entry and exception base. WP-00 and WP-01 are accepted and closed; WP-02 design is approved but not implemented. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
