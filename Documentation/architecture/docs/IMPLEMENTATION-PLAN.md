@@ -172,9 +172,9 @@ These repository and policy decisions do not require reopening ADR-01–ADR-29 o
 - Technical feasibility: reviewed at design level.
 - Implementation plan: complete.
 - Canonical repository: implementation and normative architecture documentation consolidated in `strixwolf01/Ferrum`.
-- WP-00 bootstrap and documentation consolidation are committed to `dev`; GitHub Actions CI Run #139 passed on final reviewed head `49d54fa1cbe1df9b84cb41007ff4f912ecae4c08` (pinned toolchain setup, formatting, Clippy, host tests, target check, documentation links, and Cargo metadata).
+- WP-00 bootstrap and documentation consolidation are committed to `dev`; final-head GitHub Actions CI Run #141 passed on `932591eec46173e87ab2a12372c710f63214e922` (pinned toolchain setup, formatting, Clippy, host tests, target check, documentation links, and Cargo metadata).
 - Final WP-00 documentation/navigation and branch-state review is recorded in `Documentation/changes/WP-00.md`; `main` remains unchanged at `c3572932ca7a902c2337ad5c64b0800b53bd255e`.
-- WP-00 is technically ready for explicit owner acceptance. It is not yet accepted; WP-01 must not start before that acceptance.
+- WP-00 was explicitly accepted by the owner on 2026-12-17. Its closure is limited to repository/build/documentation/tooling foundation; it is not evidence of bootability or implemented Kernel behavior.
 - Kernel behavior, bootable image, and subsystem implementation: not yet claimed by this plan.
 
-The next actionable task is explicit owner acceptance of WP-00. Once accepted, begin WP-01 — Boot Contract and Adapter. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
+The next actionable task is WP-01 — Boot Contract and Adapter. WP-00 is accepted and closed. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
