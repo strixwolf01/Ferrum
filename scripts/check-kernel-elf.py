@@ -133,11 +133,12 @@ def main() -> None:
         return symbols
 
     symbols = read_symbol_table()
-    for required in ("_start", "_early_idt", "_early_idtr", "_kernel_gdt", "_kernel_gdtr", "_kernel_tss", "__entry_stack_bottom", "__entry_stack_top", "__df_ist_bottom", "__df_ist_top", "__nmi_ist_bottom", "__nmi_ist_top", "__mc_ist_bottom", "__mc_ist_top"):
+    for required in ("_start", "_early_exception_halt", "_early_idt", "_early_idtr", "_kernel_gdt", "_kernel_gdtr", "_kernel_tss", "__entry_stack_bottom", "__entry_stack_top", "__df_ist_bottom", "__df_ist_top", "__nmi_ist_bottom", "__nmi_ist_top", "__mc_ist_bottom", "__mc_ist_top"):
         if required not in symbols:
             fail(f"required symbol {required} is missing")
 
     start, _ = symbols["_start"]
+    early_handler, _early_handler_size = symbols["_early_exception_halt"]
     idt_address, idt_symbol_size = symbols["_early_idt"]
     idtr_address, idtr_symbol_size = symbols["_early_idtr"]
     gdt_address, gdt_size = symbols["_kernel_gdt"]
@@ -153,6 +154,8 @@ def main() -> None:
 
     if start != KERNEL_MIN_VADDR or start != e_entry:
         fail("_start does not match the ELF entry and fixed higher-half base")
+    if early_handler != KERNEL_MIN_VADDR + 0x1000:
+        fail("early terminal exception handler does not match the fixed IDT target")
     if idt_symbol_size != IDT_SIZE:
         fail(f"initial IDT symbol must be exactly {IDT_SIZE} bytes")
     if idtr_symbol_size != 10:
@@ -221,7 +224,7 @@ def main() -> None:
 
     expected_gate = struct.pack(
         "<HHBBHI",
-        0x0000,       # offset[15:0] for 0xffffffff80000000
+        0x1000,       # offset[15:0] for 0xffffffff80001000
         0x0028,       # Limine x86-64 long-mode code selector
         0x00,         # IST disabled until TSS is installed
         0x8E,         # Present, DPL 0, 64-bit interrupt gate
