@@ -11,7 +11,7 @@ Describe what this change does and explicitly list what it does not do.
 ## Contract impact
 
 - [ ] No frozen contract semantics changed.
-- [ ] Any proposed contract change was reviewed in Init-DR first.
+- [ ] Any proposed contract change was reviewed under Documentation/architecture/ before implementation changes.
 
 Explain any relevant impact:
 
