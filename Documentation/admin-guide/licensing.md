@@ -28,7 +28,7 @@ No syscall exception or other additional licensing exception is granted by ADR-3
 
 ## References
 
-- [ADR-30 — Ferrum core and independent Userspace licensing boundary](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md)
+- [ADR-30 — Ferrum core and independent Userspace licensing boundary](../architecture/docs/ADR-30-ferrum-licensing-boundary.md)
 - [ADR-31 — Ferrum Kernel GPL-2.0-or-later selection](../architecture/docs/ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md)
 
 This document records project policy and is not legal advice.
