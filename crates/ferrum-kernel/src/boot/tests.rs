@@ -967,7 +967,7 @@ fn r02_reserved_mapped_entry_maps_to_reserved_and_never_released() {
 
     let unknown_type = unsafe { core::mem::transmute::<u64, EntryType>(99) };
     assert_eq!(
-        super::limine::map_entry_type(unknown_type),
+        super::limine::map_entry_type(unknown_type, 4),
         MemoryClass::Unknown
     );
 
@@ -1116,4 +1116,92 @@ fn r03_elf64_valid_et_exec_et_dyn_multi_segment_gaps_and_bss() {
     // ET_DYN (PIE kernel) is equally supported.
     elf[16..18].copy_from_slice(&3u16.to_le_bytes());
     assert_eq!(derive_elf64_loaded_image_size(&elf).unwrap(), expected_span);
+}
+
+#[test]
+fn r02_revision_aware_reserved_mapped_classification() {
+    let width = test_width();
+    let type_8 = unsafe { core::mem::transmute::<u64, EntryType>(8) };
+    let type_99 = unsafe { core::mem::transmute::<u64, EntryType>(99) };
+
+    // Revision 3: raw type 8 is unrecognized -> Unknown; revision 4: -> Reserved.
+    assert_eq!(
+        super::limine::map_entry_type(type_8, 3),
+        MemoryClass::Unknown
+    );
+    assert_eq!(
+        super::limine::map_entry_type(type_8, 4),
+        MemoryClass::Reserved
+    );
+    assert_eq!(
+        super::limine::map_entry_type(type_99, 3),
+        MemoryClass::Unknown
+    );
+    assert_eq!(
+        super::limine::map_entry_type(type_99, 4),
+        MemoryClass::Unknown
+    );
+
+    let entries = [
+        RawLimineMemEntry {
+            base: 0x10_0000,
+            length: 0x40_0000,
+            entry_type: EntryType::USABLE,
+        },
+        RawLimineMemEntry {
+            base: 0x30_0000,
+            length: 0x10_0000,
+            entry_type: type_8,
+        },
+    ];
+
+    for rev in [3u64, 4u64] {
+        let input = RawLimineInput {
+            base_revision_supported: true,
+            base_revision_valid: true,
+            protocol_revision: rev,
+            bootloader_name: Some(b"Limine"),
+            bootloader_version: Some(b"8.0"),
+            hhdm_offset: Some(0xffff_8000_0000_0000),
+            kernel_phys_base: Some(0x20_0000),
+            kernel_virt_base: Some(0xffff_ffff_8000_0000),
+            kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+            memmap: Some(&entries),
+            modules: None,
+            framebuffer: None,
+            rsdp_addr: None,
+            cmdline: None,
+            contract_phys_range: None,
+        };
+        let mut contract = adapt_limine_input(&input, width).unwrap();
+        let seg = (0..contract.memory_map.len())
+            .map(|i| contract.memory_map.get(i).unwrap())
+            .find(|r| r.range == PhysRange::new(0x30_0000, 0x40_0000, width).unwrap())
+            .unwrap();
+        assert_eq!(seg.class, MemoryClass::Reserved);
+        if rev == 3 {
+            assert_ne!(
+                seg.overlay_mask & (ReservationKind::UncertainOwnership as u8),
+                0
+            );
+        } else {
+            assert_eq!(
+                seg.overlay_mask & (ReservationKind::UncertainOwnership as u8),
+                0
+            );
+        }
+
+        for i in 0..contract.ownership.len() {
+            let owner = contract.ownership.get(i).unwrap().owner;
+            if owner != OwnerClass::BootloaderReclaimable {
+                assert!(
+                    !contract
+                        .ownership
+                        .mark_consumer_done(i, ConsumerId::KernelInit)
+                        .unwrap()
+                );
+                assert!(!contract.ownership.get(i).unwrap().release_eligible);
+            }
+        }
+    }
 }

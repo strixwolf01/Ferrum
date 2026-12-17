@@ -295,7 +295,7 @@ pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootErro
     Ok(max_vaddr_end - min_vaddr)
 }
 
-pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
+pub(crate) fn map_entry_type(entry_type: EntryType, protocol_revision: u64) -> MemoryClass {
     const {
         assert!(core::mem::size_of::<EntryType>() == core::mem::size_of::<u64>());
     }
@@ -311,7 +311,7 @@ pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
     } else if entry_type == EntryType::RESERVED
         || entry_type == EntryType::ACPI_NVS
         || entry_type == EntryType::EXECUTABLE_AND_MODULES
-        || raw == LIMINE_MEMMAP_RESERVED_MAPPED
+        || (raw == LIMINE_MEMMAP_RESERVED_MAPPED && protocol_revision >= 4)
     {
         MemoryClass::Reserved
     } else if entry_type == EntryType::FRAMEBUFFER {
@@ -427,7 +427,7 @@ pub(crate) fn adapt_limine_input(
 
     for entry in raw_entries {
         let range = PhysRange::from_base_len(entry.base, entry.length, phys_width)?;
-        let class = map_entry_type(entry.entry_type);
+        let class = map_entry_type(entry.entry_type, input.protocol_revision);
         raw_buf[raw_len] = RawMemoryRegion { range, class };
         raw_len += 1;
 
