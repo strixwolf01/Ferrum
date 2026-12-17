@@ -1,0 +1,127 @@
+# Ferrum Kernel — Architecture Decision Register
+
+**Status:** Working register. Do not renumber decisions.  
+**Accepted:** ADR-01–ADR-31.  
+**Proposed, not accepted:** None in this register.
+
+## Accepted decisions
+
+### ADR-01 — Long-term technical architecture
+**Accepted.** General-purpose, modular system architecture; desktop remains a possible long-term target, not a current product-completion claim. Product-facing identity and current development scope are clarified and superseded where applicable by ADR-29.
+
+### ADR-02 — Kernel architecture
+**Accepted.** Modular Hybrid Kernel. Windows NT is a structural reference, not a template.
+
+### ADR-03 — Kernel executive
+**Accepted.** Kernel-mode executive includes Memory Manager, Process/Thread Manager, Scheduler, narrow Object/Handle Manager, Security Reference Monitor, IPC core, and limited I/O Manager. Filesystem, networking, graphics/compositor, and audio services are primarily user mode.
+
+### ADR-04 — Driver execution
+**Accepted.** Hybrid user-mode and kernel-mode drivers under a common minimal contract. Prefer user mode when practical; kernel mode requires technical justification. Kernel controls hardware authority.
+
+### ADR-05 — Resource model
+**Accepted.** Resource-centric, subsystem-owned identity/state/operations. No universal Base Object. Identity, Handle, Capability, and Ownership are distinct.
+
+### ADR-06 — Capability security
+**Accepted.** Capability is authority; Handle alone is not. Rights and scope are explicit. Transfer/delegation is explicit; derivation only narrows authority; sensitive access is kernel-validated.
+
+### ADR-07 — Process and Thread
+**Accepted.** Process is a management/lifecycle entity; Thread is a CPU execution/scheduling unit. Multiple threads may share an address space. Exact Process–Execution Domain relationship is deferred.
+
+### ADR-08 — Memory
+**Accepted.** Layer physical memory, virtual memory/address spaces, mapping, resource-specific memory representations, and higher-level user-space policy. Kernel enforces mapping and reclamation invariants.
+
+### ADR-09 — IPC
+**Accepted.** Bounded message passing, asynchronous endpoints, explicitly authorized shared memory, notifications, and capability-controlled access. No universal exactly-once promise; define cancellation and partial completion.
+
+### ADR-10 — Scheduler
+**Accepted.** Hybrid priority + fair preemptive scheduling. Add deadline, inheritance, and advanced affinity only when justified; begin with a simple measurable design.
+
+### ADR-11 — I/O
+**Accepted.** Limited I/O Manager for generic request/queue/completion mechanics. Device subsystems own device semantics. No mandatory universal Device Object.
+
+### ADR-12 — Hardware abstraction
+**Accepted.** Separate architecture, platform, interrupt, HAL, and device-subsystem responsibilities. Keep HAL small; x86_64 first.
+
+### ADR-13 — Lifecycle and recovery
+**Accepted.** At most one lifecycle owner per resource; standalone resources may have none. Parent failure does not imply cascade destruction or ownership transfer. Dependency is not ownership. Quarantine uncertain reclamation.
+
+### ADR-14 — Boot
+**Accepted.** x86_64 + UEFI initially. Limine behind a boot adapter; define an independent boot contract. Validate with QEMU/OVMF.
+
+### ADR-15 — ABI
+**Accepted.** Layered custom kernel/execution/IPC ABI. POSIX is optional compatibility, not foundational. Do not freeze ABI prematurely.
+
+### ADR-16 — User space
+**Accepted.** Modular user-space services for filesystem, networking, graphics/desktop, audio, input, session, and application runtime. Supervisor coordinates but does not own all resources. IPC/capability communication and failure isolation.
+
+---
+
+## Accepted decisions — owner approved
+
+### ADR-17 — Process and Execution Domain separation
+**Accepted.** Process is management/lifecycle; Execution Domain is the security/authority boundary; Thread is CPU execution; Address Space is a separate memory resource; Capability Space belongs to Execution Domain, not Thread. Initial implementation may use one primary Execution Domain per Process without making that a permanent invariant.
+
+### ADR-18 — Narrow Object/Handle Manager
+**Accepted.** Generic manager provides only proven shared mechanics (e.g. handle-table mechanics, safe reference tracking where needed, justified namespaces). Resource identity, state, and operations remain subsystem-owned. No universal object header or operation set.
+
+### ADR-19 — Resource-specific memory representations
+**Accepted.** Do not mandate a universal Memory Object. Use representations appropriate to physical frame extents, address spaces, mappings, shared-memory regions, and other distinct resource semantics.
+
+### ADR-20 — IPC/I/O boundary
+**Accepted.** IPC owns inter-domain communication. I/O Manager owns generic I/O request lifecycle. Device subsystems own device-specific meaning. Shared completion/cancellation vocabulary does not require shared implementation or ownership.
+
+### ADR-21 — Minimal driver contract
+**Accepted.** Common contract covers registration, resource assignment, request submission, completion, cancellation, failure reporting, and teardown. NVMe, USB, GPU, audio, and other family-specific semantics remain in their subsystems.
+
+### ADR-22 — Incremental scheduler
+**Accepted.** Stage implementation: single-core preemption; priority classes; fairness/starvation control; priority inheritance if needed; deadline scheduling only with evidence; SMP and advanced affinity later.
+
+### ADR-23 — HAL/platform boundary
+**Accepted.** Architecture Layer owns CPU/ISA behavior; Platform Layer owns firmware/platform discovery and topology; Interrupt Core owns interrupt mechanics; HAL exposes narrow upper-layer interfaces; Device Subsystems own device-family behavior.
+
+### ADR-24 — Subsystem-local accounting
+**Accepted.** Begin with subsystem-local accounting and explicit limits. Kernel enforces safety-critical bounds and checked invariants. Avoid mandatory global quota manager/hierarchical quota tree unless repeated cross-subsystem needs justify it.
+
+### ADR-25 — Rust-first kernel language
+**Accepted.** Rust is primary kernel language; Assembly is limited to machine boundaries; C is used only for concrete technical reasons. Do not introduce a co-equal second systems language without evidence.
+
+### ADR-26 — Virtual-first hardware scope
+**Accepted.** QEMU/OVMF first; incrementally bring up CPU, memory, interrupts, timers, scheduling, storage, basic input/display, then networking/audio/advanced graphics. Do not grant untrusted DMA authority without appropriate IOMMU protection; IOMMU need not block earliest boot.
+
+### ADR-27 — Single-core before SMP
+**Accepted.** Validate core invariants on one CPU first. Preserve room for SMP, but defer broad locking/cross-CPU coordination until memory, interrupt, scheduling, and lifecycle contracts stabilize.
+
+### ADR-28 — Experimental ABI until stabilization
+**Accepted.** Version early kernel, execution, and IPC contracts but treat them as experimental. Stabilize after an end-to-end user-space vertical slice; make incompatible changes explicit and controlled.
+
+---
+
+### ADR-29 — Ferrum Kernel identity and development scope
+**Accepted.** The sole project is Ferrum Kernel and the Kernel is named Ferrum. The current effort is Kernel development, not a claim of a complete operating system. No separate parent project, Ferrum System, or product family is defined. ADR-29 supersedes only the product-facing framing of ADR-01; accepted technical architecture remains unchanged.
+
+### ADR-30 — Ferrum core and independent Userspace licensing boundary
+**Accepted.** Ferrum Kernel and first-party Ferrum core components are intended to share a strong-copyleft policy. Independent Userspace applications and independently maintained third-party components are not subject to a blanket requirement to use that license and may select their own license, subject to applicable legal and dependency terms. The exact license for Ferrum Kernel is selected by ADR-31; other first-party components remain subject to classification under this boundary. See [ADR-30](ADR-30-ferrum-licensing-boundary.md).
+
+### ADR-31 — Ferrum Kernel license: GPL-2.0-or-later
+**Accepted.** Ferrum Kernel is licensed under GNU GPL version 2 or any later version (`GPL-2.0-or-later`). This selection applies to the Kernel source in the implementation repository and does not impose GPL on independent Userspace applications. See [ADR-31](ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md).
+
+---
+
+## Open design questions — pending detailed contracts
+
+- Process-to-Execution-Domain cardinality and lifecycle rules.
+- Handle representation, slot reuse, generations, and table ownership.
+- Resource identity/generation strategy per subsystem.
+- Resource-specific capability delegation and revocation semantics.
+- Exact system-call set and calling convention.
+- IPC wire format, IDL, and endpoint scheduling.
+- Shared-memory mapping, pinning, and transfer.
+- I/O request shape and cancellation/completion races.
+- Driver trust, loading, signing, and recovery policy.
+- Scheduler algorithm and priority policy.
+- Filesystem format and namespace design.
+- Network stack architecture and protocol ownership.
+- Graphics API, compositor protocol, and GPU command validation.
+- Audio architecture and latency targets.
+- Secure Boot, update chain, and recovery environment.
+- ABI stabilization criteria.
