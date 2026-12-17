@@ -38,7 +38,11 @@ This is the engineering documentation tree for Ferrum Kernel. Its organization f
 
 ## Normative architecture
 
-The architecture baseline and frozen contracts live in the separate [Init-DR design repository](https://github.com/Ferrum-Project/Init-DR). This implementation documentation explains how the implementation follows those contracts; it does not silently replace them.
+The architecture baseline and frozen contracts live in the separate [Init-DR design repository](https://github.com/Ferrum-Project/Init-DR). In particular:
+- [ADR-29](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-29-ferrum-kernel-identity.md) defines project identity and current development scope.
+- [ADR-30](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md) defines the licensing boundary between first-party Ferrum core and independent Userspace software.
+
+This implementation documentation explains how the implementation follows those contracts; it does not silently replace them.
 
 ## Documentation rules
 
