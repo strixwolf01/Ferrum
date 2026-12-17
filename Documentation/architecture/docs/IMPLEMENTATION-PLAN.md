@@ -148,11 +148,13 @@ Every P0 invariant uses its stable identifier from AC-01–AC-08. Test names sho
 ## 7. Branch and review policy
 
 - Keep architecture documentation and implementation code in the same canonical repository, under their respective directories.
-- Work in the Ferrum repository on focused work-package branches and integrate through `dev`; do not revive the retired Steel implementation by default.
-- Each WP is a reviewable unit with a narrow diff.
-- Cross-contract changes require architecture review recorded under `Documentation/architecture/` before code is merged.
-- No implementation branch may redefine frozen semantics without reopening the relevant contract through the FREEZE-01 change process.
-- Keep the default branch stable; merge only reviewed and verified work.
+- Perform ordinary implementation and normative documentation work directly on `dev`. Do not create work-package branches, pull requests, worktrees, or alternate development paths.
+- The sole exception is work that, if implemented incorrectly, could credibly cause physical hardware damage. If that exception becomes relevant, explain the concrete hardware-risk rationale before creating an isolated development path.
+- Keep `main` untouched as the stable repository baseline.
+- Each WP remains a reviewable unit with a narrow, documented change set; review boundaries do not require separate Git branches.
+- Cross-contract changes require architecture review recorded under `Documentation/architecture/` before implementation.
+- No change may redefine frozen semantics without reopening the relevant contract through the FREEZE-01 change process.
+- Validate the current `dev` state before editing and preserve unrelated concurrent work.
 
 ## 8. Repository and licensing decisions
 
@@ -175,6 +177,7 @@ These repository and policy decisions do not require reopening ADR-01–ADR-29 o
 - WP-00 bootstrap and documentation consolidation are committed to `dev`; final-head GitHub Actions CI Run #141 passed on `932591eec46173e87ab2a12372c710f63214e922` (pinned toolchain setup, formatting, Clippy, host tests, target check, documentation links, and Cargo metadata).
 - Final WP-00 documentation/navigation and branch-state review is recorded in `Documentation/changes/WP-00.md`; `main` remains unchanged at `c3572932ca7a902c2337ad5c64b0800b53bd255e`.
 - WP-00 was explicitly accepted by the owner on 2026-12-17. Its closure is limited to repository/build/documentation/tooling foundation; it is not evidence of bootability or implemented Kernel behavior.
-- Kernel behavior, bootable image, and subsystem implementation: not yet claimed by this plan.
+- WP-01 was explicitly accepted by the owner on 2026-12-17 and is closed. Its acceptance is limited to the Boot Contract, Limine adapter, memory-map normalization, ownership inventory, and host-verifiable tests documented in [WP-01](../../changes/WP-01.md). Live Limine response execution, linker/image integration, and QEMU/OVMF boot are not claimed.
+- Kernel bootability and end-to-end subsystem behavior remain unverified and are not claimed by this plan.
 
-The next actionable task is WP-01 — Boot Contract and Adapter. WP-00 is accepted and closed. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
+The next actionable task is WP-02 — x86_64 entry and exception base. WP-00 and WP-01 are accepted and closed. WP-02 design must be reviewed before implementation begins. This plan tracks Kernel capability milestones; it does not define or claim completion of a full operating system.
