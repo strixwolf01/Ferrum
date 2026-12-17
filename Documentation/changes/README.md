@@ -10,3 +10,7 @@ For implementation changes:
 - list deferred items.
 
 A change that alters a frozen contract must be proposed and reviewed in Init-DR before the implementation is changed.
+
+## Work-package records
+
+- [WP-00 — Repository and build foundation](WP-00.md)
