@@ -167,7 +167,7 @@ Load the TSS with `ltr` only after the Kernel GDT is active. The TSS descriptor'
 
 ### 4.4 Final IDT
 
-After the TSS is loaded, install the final 256-entry IDT:
+After the Rust entry has validated and published the Boot Contract and initialized CPU-local state, Rust validates/finalizes the TSS fields and installs the final 256-entry IDT. Until then, the initial all-valid IDT remains active with IST index zero, so the early exception path never references an unvalidated TSS/IST configuration:
 - every gate is present and points to a valid Kernel handler;
 - selector is the Kernel code selector `0x28`;
 - DPL is zero;
