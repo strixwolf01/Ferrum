@@ -17,6 +17,13 @@ _start:
     lidt [rip + _early_idtr]
     cli
     cld
+
+    /* Switch without touching the bootloader-owned stack. */
+    lea rsp, [rip + __entry_stack_top]
+    and rsp, -16
+    push 0x2
+    popfq
+
 .Learly_halt:
     hlt
     jmp .Learly_halt
@@ -55,3 +62,16 @@ _early_idtr:
     .word 4095
     .quad _early_idt
 .size _early_idtr, .-_early_idtr
+
+.section .bss.stack.entry,"aw",@nobits
+.balign 4096
+.global __entry_stack_bottom
+.type __entry_stack_bottom,@object
+__entry_stack_bottom:
+    .zero 262144
+.size __entry_stack_bottom, .-__entry_stack_bottom
+
+.global __entry_stack_top
+.type __entry_stack_top,@object
+__entry_stack_top:
+.size __entry_stack_top, 0
