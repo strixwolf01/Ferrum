@@ -24,6 +24,59 @@ _start:
     push 0x2
     popfq
 
+    /* Build a zeroed 64-bit TSS before making its descriptor visible. */
+    lea rdi, [rip + _kernel_tss]
+    xor eax, eax
+    mov ecx, 13
+    rep stosq
+
+    lea rax, [rip + __entry_stack_top]
+    mov qword ptr [rip + _kernel_tss + 4], rax
+    lea rax, [rip + __df_ist_top]
+    mov qword ptr [rip + _kernel_tss + 36], rax
+    lea rax, [rip + __nmi_ist_top]
+    mov qword ptr [rip + _kernel_tss + 44], rax
+    lea rax, [rip + __mc_ist_top]
+    mov qword ptr [rip + _kernel_tss + 52], rax
+    mov word ptr [rip + _kernel_tss + 102], 104
+
+    /* Encode the 16-byte available-TSS descriptor at GDT selector 0x38. */
+    lea rax, [rip + _kernel_tss]
+    mov rdx, rax
+    and rdx, 0xffff
+    shl rdx, 16
+    mov rcx, rax
+    shr rcx, 16
+    and rcx, 0xff
+    shl rcx, 32
+    or rdx, rcx
+    mov rcx, rax
+    shr rcx, 24
+    and rcx, 0xff
+    shl rcx, 56
+    or rdx, rcx
+    mov rcx, 0x0000890000000067
+    or rdx, rcx
+    mov qword ptr [rip + _kernel_gdt + 56], rdx
+    mov rcx, rax
+    shr rcx, 32
+    mov qword ptr [rip + _kernel_gdt + 64], rcx
+
+    /* Load the Kernel-owned GDT and reload CS through a far return. */
+    lgdt [rip + _kernel_gdtr]
+    push 0x28
+    lea rax, [rip + .Lreload_cs]
+    push rax
+    retfq
+
+.Lreload_cs:
+    mov ax, 0x30
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov ax, 0x38
+    ltr ax
+
 .Learly_halt:
     hlt
     jmp .Learly_halt
@@ -75,3 +128,73 @@ __entry_stack_bottom:
 .type __entry_stack_top,@object
 __entry_stack_top:
 .size __entry_stack_top, 0
+
+/* Kernel-owned GDT: Limine-compatible selector positions, plus a TSS slot. */
+.section .data.gdt,"aw",@progbits
+.balign 16
+.global _kernel_gdt
+.type _kernel_gdt,@object
+_kernel_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00009a000000ffff
+    .quad 0x000092000000ffff
+    .quad 0x00cf9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00af9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x0000000000000000
+    .quad 0x0000000000000000
+.size _kernel_gdt, .-_kernel_gdt
+
+.section .rodata.gdt,"a",@progbits
+.balign 2
+.global _kernel_gdtr
+.type _kernel_gdtr,@object
+_kernel_gdtr:
+    .word 71
+    .quad _kernel_gdt
+.size _kernel_gdtr, .-_kernel_gdtr
+
+.section .bss.tss,"aw",@nobits
+.balign 16
+.global _kernel_tss
+.type _kernel_tss,@object
+_kernel_tss:
+    .zero 104
+.size _kernel_tss, .-_kernel_tss
+
+.section .bss.stack.ist_df,"aw",@nobits
+.balign 4096
+.global __df_ist_bottom
+.type __df_ist_bottom,@object
+__df_ist_bottom:
+    .zero 16384
+.size __df_ist_bottom, .-__df_ist_bottom
+.global __df_ist_top
+.type __df_ist_top,@object
+__df_ist_top:
+.size __df_ist_top, 0
+
+.section .bss.stack.ist_nmi,"aw",@nobits
+.balign 4096
+.global __nmi_ist_bottom
+.type __nmi_ist_bottom,@object
+__nmi_ist_bottom:
+    .zero 16384
+.size __nmi_ist_bottom, .-__nmi_ist_bottom
+.global __nmi_ist_top
+.type __nmi_ist_top,@object
+__nmi_ist_top:
+.size __nmi_ist_top, 0
+
+.section .bss.stack.ist_mc,"aw",@nobits
+.balign 4096
+.global __mc_ist_bottom
+.type __mc_ist_bottom,@object
+__mc_ist_bottom:
+    .zero 16384
+.size __mc_ist_bottom, .-__mc_ist_bottom
+.global __mc_ist_top
+.type __mc_ist_top,@object
+__mc_ist_top:
+.size __mc_ist_top, 0
