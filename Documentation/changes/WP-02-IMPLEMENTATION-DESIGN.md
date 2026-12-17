@@ -135,10 +135,10 @@ The pre-first-instruction NMI window is documented as an unavoidable handoff lim
 ### 4.2 Stabilization and stack switch
 
 Immediately after loading the initial IDT:
-1. execute `cli` and `cld` explicitly;
-2. sanitize the initial RFLAGS state to the documented Kernel baseline, preserving reserved bit 1 and keeping IF/DF/TF clear;
-3. switch RSP directly to the top of the Kernel-owned Entry Stack without pushing to or reading from the bootloader stack;
-4. align RSP for the target ABI;
+1. execute `cli` and `cld` explicitly (the Limine handoff already guarantees IF/DF clear for the pinned supported revision, but the Kernel enforces this itself);
+2. switch RSP directly to the top of the Kernel-owned Entry Stack without pushing to or reading from the bootloader stack;
+3. align RSP for the target ABI;
+4. sanitize RFLAGS on the Kernel Entry Stack to the documented baseline, preserving reserved bit 1 and keeping IF/DF/TF clear;
 5. record `EntryStabilized` using a simple bounded state publication.
 
 No Rust executes before the Kernel Entry Stack is active.
@@ -257,7 +257,9 @@ Before Rust publishes CPU-local data:
 - Rust creates and validates the boot CPU data structure;
 - Kernel writes the intended `IA32_GS_BASE` and `IA32_KERNEL_GS_BASE` values explicitly and records the chosen boot-stage semantics.
 
-The initial NMI stub is Assembly-only, uses the current stack until TSS/IST is ready, and never acquires normal locks or calls the normal logger. After TSS load, final IDT routes NMI through IST2. The NMI path may claim one dedicated preallocated emergency slot using a proven atomic single-writer protocol; it must not touch the ordinary diagnostic ring or Fatal slot.
+The boot-stage MSR values are explicit: `IA32_GS_BASE = &BootCpuLocal` after the Kernel CPU-local structure is initialized; `IA32_KERNEL_GS_BASE = 0` throughout WP-02 because no User GS context or `swapgs` transition exists yet. `FS_BASE` remains zero and is not used. Before any future Ring 3 transition, the later syscall/Thread-entry design must set `IA32_KERNEL_GS_BASE` to the trusted per-CPU Kernel data and establish the User GS value in `IA32_GS_BASE` before the controlled transition; WP-02 does not perform that transition.
+
+The initial NMI stub is Assembly-only, uses the current stack until TSS/IST is ready, and never acquires normal locks or calls the normal logger. After TSS load, final IDT routes NMI through IST2. The NMI path may claim one dedicated preallocated emergency slot using a proven atomic single-writer protocol; it must not touch the ordinary diagnostic ring or Fatal slot. Before TSS is loaded, #DF also has no IST and uses the current Kernel Entry Stack; a double fault caused by failure of that stack during this short setup window may still lead to a triple fault. This bounded setup limitation must not be hidden or confused with the final #DF IST guarantee.
 
 The future syscall path must implement the FREEZE-01/AC-10 NMI-safe `swapgs` transition. WP-02 does not claim that future transition is implemented.
 
