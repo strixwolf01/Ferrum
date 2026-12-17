@@ -2,7 +2,7 @@
 
 **Status:** Planning baseline derived from FREEZE-01.  
 **Target:** First single-core x86_64 virtual-first vertical slice.  
-**Implementation repository:** [`strixwolf01/Ferrum`](https://github.com/strixwolf01/Ferrum), private personal-account repository. This design repository remains documentation-only.  
+**Canonical repository:** [`strixwolf01/Ferrum`](https://github.com/strixwolf01/Ferrum), which contains both the Kernel implementation and its normative project documentation.  
 **Normative source:** ADR-01–ADR-31, frozen contract subset in FREEZE-01, AC-08 verification matrix.
 
 ## 1. Objective
