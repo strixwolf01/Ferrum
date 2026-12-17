@@ -15,7 +15,7 @@ The license text itself is the unmodified GNU GPL version 2 text. The "or later"
 
 ## Independent Userspace and third-party components
 
-[ADR-30](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md) establishes the policy boundary:
+[ADR-30](../architecture/docs/ADR-30-ferrum-licensing-boundary.md) establishes the policy boundary:
 
 - This Kernel license does not impose GPL on independent Userspace applications distributed as separate works.
 - Independent applications may choose their own license, including permissive licenses such as MIT, subject to the actual dependency, linking, combination, and distribution terms.
@@ -29,6 +29,6 @@ No syscall exception or other additional licensing exception is granted by ADR-3
 ## References
 
 - [ADR-30 — Ferrum core and independent Userspace licensing boundary](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-30-ferrum-licensing-boundary.md)
-- [ADR-31 — Ferrum Kernel GPL-2.0-or-later selection](https://github.com/Ferrum-Project/Init-DR/blob/design/architecture-baseline/docs/ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md)
+- [ADR-31 — Ferrum Kernel GPL-2.0-or-later selection](../architecture/docs/ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md)
 
 This document records project policy and is not legal advice.
