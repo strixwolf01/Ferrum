@@ -37,6 +37,9 @@ jobs:
       - name: Run host tests
         run: cargo test --workspace --locked
 
+      - name: Verify pinned Rust CPU feature contract
+        run: python3 scripts/check-rust-target.py
+
       - name: Build freestanding Kernel ELF
         run: cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --locked
 
