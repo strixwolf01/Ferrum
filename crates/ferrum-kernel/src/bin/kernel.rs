@@ -37,6 +37,18 @@ use core::panic::PanicInfo;
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
 
+/// Non-returning System V AMD64 Rust kernel entry called from `_start`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_kernel_entry() -> ! {
+    loop {
+        // SAFETY: WP-02 Step 6 terminal entry; IF remains disabled and no
+        // higher subsystem is initialized yet.
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     loop {

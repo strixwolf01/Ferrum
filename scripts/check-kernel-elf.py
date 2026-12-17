@@ -133,11 +133,12 @@ def main() -> None:
         return symbols
 
     symbols = read_symbol_table()
-    for required in ("_start", "_early_exception_halt", "_early_idt", "_early_idtr", "_kernel_gdt", "_kernel_gdtr", "_kernel_tss", "__entry_stack_bottom", "__entry_stack_top", "__df_ist_bottom", "__df_ist_top", "__nmi_ist_bottom", "__nmi_ist_top", "__mc_ist_bottom", "__mc_ist_top"):
+    for required in ("_start", "ferrum_kernel_entry", "_early_exception_halt", "_early_idt", "_early_idtr", "_kernel_gdt", "_kernel_gdtr", "_kernel_tss", "__entry_stack_bottom", "__entry_stack_top", "__df_ist_bottom", "__df_ist_top", "__nmi_ist_bottom", "__nmi_ist_top", "__mc_ist_bottom", "__mc_ist_top"):
         if required not in symbols:
             fail(f"required symbol {required} is missing")
 
-    start, _ = symbols["_start"]
+    start, start_size = symbols["_start"]
+    rust_entry, rust_entry_size = symbols["ferrum_kernel_entry"]
     early_handler, _early_handler_size = symbols["_early_exception_halt"]
     idt_address, idt_symbol_size = symbols["_early_idt"]
     idtr_address, idtr_symbol_size = symbols["_early_idtr"]
@@ -190,6 +191,29 @@ def main() -> None:
         fail("entry instruction is not in an executable segment")
     if data[entry_offset : entry_offset + 3] != b"\x0f\x01\x1d":
         fail("first instruction at _start is not RIP-relative LIDT")
+
+    if start_size < 13:
+        fail("_start symbol size is unexpectedly small")
+    start_full_offset, _ = file_offset_for_vaddr(start, start_size)
+    start_bytes = data[start_full_offset : start_full_offset + start_size]
+    # Expected tail of _start: `and rsp, -16` (48 83 e4 f0), `call rel32` (e8 ..),
+    # followed by terminal halt loop `cli; hlt; jmp -2` (fa f4 eb fc).
+    tail = start_bytes[-13:]
+    if tail[:4] != b"\x48\x83\xe4\xf0" or tail[4] != 0xE8 or tail[9:13] != b"\xfa\xf4\xeb\xfc":
+        fail("_start tail must align RSP, call ferrum_kernel_entry, and halt on unexpected return")
+    rel32 = struct.unpack_from("<i", tail, 5)[0]
+    call_next_vaddr = start + start_size - 4
+    if call_next_vaddr + rel32 != rust_entry:
+        fail("_start call target does not resolve to ferrum_kernel_entry")
+
+    if rust_entry_size == 0 or rust_entry_size > 16:
+        fail(f"ferrum_kernel_entry size ({rust_entry_size}) is unexpected for terminal entry")
+    rust_offset, rust_flags = file_offset_for_vaddr(rust_entry, rust_entry_size)
+    if not rust_flags & PF_X or rust_flags & PF_W:
+        fail("ferrum_kernel_entry must reside in an executable, non-writable PT_LOAD")
+    rust_bytes = data[rust_offset : rust_offset + rust_entry_size]
+    if b"\xc3" in rust_bytes or rust_bytes[-4:] != b"\xfa\xf4\xeb\xfc":
+        fail("ferrum_kernel_entry must be non-returning and end in cli; hlt; jmp")
 
     gdt_offset, gdt_flags = file_offset_for_vaddr(gdt_address, 72)
     if not gdt_flags & PF_W or gdt_flags & PF_X:

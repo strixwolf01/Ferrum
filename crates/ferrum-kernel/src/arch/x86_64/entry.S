@@ -76,7 +76,12 @@ _start:
     mov ax, 0x38
     ltr ax
 
+    /* Ensure System V AMD64 16-byte RSP alignment immediately before `call`. */
+    and rsp, -16
+    call ferrum_kernel_entry
+
 .Learly_halt:
+    cli
     hlt
     jmp .Learly_halt
 .size _start, .-_start
