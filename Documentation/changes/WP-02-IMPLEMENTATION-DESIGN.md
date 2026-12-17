@@ -1,6 +1,6 @@
 # WP-02 — x86_64 Entry and Exception Base: Implementation Design
 
-**Status:** Draft for Owner Review — not approved for implementation yet.  
+**Status:** Owner-approved implementation baseline — approved 2026-12-17.  
 **Parent design:** [WP-02 Accepted Design](WP-02-DESIGN.md), owner-approved 2026-12-17.  
 **Target branch:** `dev`.  
 **Scope:** x86_64, UEFI, single-core, Limine, QEMU/OVMF.  
@@ -415,4 +415,6 @@ The following points require explicit review before implementation begins:
 7. **CPU/compiler gate:** confirm target features, red-zone behavior, and emitted instructions before finalizing CPU feature constants.
 8. **Stack/diagnostic evidence:** validate stack budgets and fixed record layout with compiler/binary evidence.
 
-No implementation may begin until these implementation-level decisions are accepted. If any gate requires changing a frozen contract, stop and use the FREEZE-01 change process.
+## 16. Owner approval
+
+The owner explicitly approved this implementation design on 2026-12-17. The eight review gates in Section 15 are accepted as the implementation baseline, including their stated evidence requirements and provisional values. This approval authorizes WP-02 implementation on `dev`; it does not waive any evidence gate, authorize changes to FREEZE-01, or establish that any code has been built, tested, or booted. If implementation reveals a required frozen-contract change, stop and use the FREEZE-01 change process.
