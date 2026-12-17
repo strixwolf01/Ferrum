@@ -12,7 +12,8 @@ test:
 	cargo test --workspace --locked
 
 kernel:
-	cargo build --package ferrum-kernel --target x86_64-unknown-none --locked
+	cargo build --package ferrum-kernel --bin kernel --target x86_64-unknown-none --locked
+	python3 scripts/check-kernel-elf.py target/x86_64-unknown-none/debug/kernel
 
 docs:
 	python3 scripts/check-docs.py
