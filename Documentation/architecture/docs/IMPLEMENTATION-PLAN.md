@@ -147,10 +147,10 @@ Every P0 invariant uses its stable identifier from AC-01–AC-08. Test names sho
 
 ## 7. Branch and review policy
 
-- Keep architecture documentation and implementation code separate.
-- Work on the dedicated implementation repository and development branch; do not revive the retired Steel implementation by default.
+- Keep architecture documentation and implementation code in the same canonical repository, under their respective directories.
+- Work in the Ferrum repository on focused work-package branches and integrate through `dev`; do not revive the retired Steel implementation by default.
 - Each WP is a reviewable unit with a narrow diff.
-- Cross-contract changes require architecture review before code is merged.
+- Cross-contract changes require architecture review recorded under `Documentation/architecture/` before code is merged.
 - No implementation branch may redefine frozen semantics without reopening the relevant contract through the FREEZE-01 change process.
 - Keep the default branch stable; merge only reviewed and verified work.
 
@@ -171,7 +171,9 @@ These repository and policy decisions do not require reopening ADR-01–ADR-29 o
 - First-slice Kernel-core contract subset: frozen by FREEZE-01.
 - Technical feasibility: reviewed at design level.
 - Implementation plan: complete.
-- Implementation repository: created; WP-00 bootstrap committed to `dev`.
+- Canonical repository: implementation and normative architecture documentation consolidated in `strixwolf01/Ferrum`.
+- WP-00 bootstrap committed to `dev`; GitHub Actions CI Run #137 passed on commit `4e2d435991cc0e03db987e4257dd73cbe462c23c` (formatting, Clippy, host tests, target check, documentation links, and Cargo metadata).
+- WP-00 acceptance: pending final documentation/branch-policy audit and owner review.
 - WP-00 acceptance: pending Antigravity CI/runtime evidence and owner review.
 - Kernel behavior, bootable image, and subsystem implementation: not yet claimed by this plan.
 
