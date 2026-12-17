@@ -22,9 +22,15 @@
     target_feature = "avx",
     target_feature = "avx2",
 ))]
-compile_error!("Ferrum early Kernel code must not enable MMX/SSE/AVX before FP/SIMD state initialization");
+compile_error!(
+    "Ferrum early Kernel code must not enable MMX/SSE/AVX before FP/SIMD state initialization"
+);
 
-#[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64", target_os = "none")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_os = "none"
+)))]
 compile_error!("Ferrum Kernel image requires the x86_64-unknown-none target");
 
 use core::panic::PanicInfo;
