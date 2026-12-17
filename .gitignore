@@ -1,0 +1,8 @@
+/target/
+*.elf
+*.bin
+*.img
+*.iso
+*.log
+.DS_Store
+Thumbs.db
