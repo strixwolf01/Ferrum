@@ -59,6 +59,12 @@ SECTIONS
            "_start must remain at the fixed higher-half base used by the initial IDT")
     ASSERT(SIZEOF(.rodata) >= 4096,
            "initial IDT must be retained in read-only Kernel image memory")
+    ASSERT((__entry_stack_bottom & 0xFFF) == 0,
+           "Kernel Entry Stack bottom must be page-aligned")
+    ASSERT((__entry_stack_top & 0xFFF) == 0,
+           "Kernel Entry Stack top must be page-aligned")
+    ASSERT((__entry_stack_top - __entry_stack_bottom) == 262144,
+           "Kernel Entry Stack must reserve exactly 256 KiB")
 
     /DISCARD/ :
     {
