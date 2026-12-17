@@ -40,7 +40,7 @@ No excluded subsystem may be pulled into the first slice merely to make the demo
 | WP | Work package | Main outputs | Depends on |
 |---|---|---|---|
 | WP-00 | Repository and build foundation | pinned toolchain, Rust workspace, CI, reproducible Kernel-crate checks, documentation hierarchy, coding/test policy | — |
-| WP-01 | Boot Contract and adapter | UEFI/Limine adapter, normalized boot structures, range validation, early ownership inventory | WP-00 |
+| WP-01 | Boot Contract and adapter | UEFI/Limine adapter, normalized boot structures, range validation, early ownership inventory ([design record](../../changes/WP-01.md)) | WP-00 |
 | WP-02 | x86_64 entry and exception base | GDT/IDT, exception entry, trusted stack/GS transition, NMI-safe entry design, panic path | WP-00, WP-01 |
 | WP-03 | Interrupt, timer and early diagnostics | bounded IRQ dispatch, deferred-work handoff, monotonic clock interface, polling diagnostics | WP-02 |
 | WP-04 | Physical Memory Manager | conservative map reconciliation, reserved/free accounting, fallible frame extent allocation | WP-01, WP-03 |
