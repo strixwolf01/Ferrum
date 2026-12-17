@@ -19,6 +19,8 @@ SECTIONS
     .text ALIGN(0x1000) :
     {
         KEEP(*(.text.entry))
+        . = ALIGN(0x1000);
+        KEEP(*(.text.early_exception))
         *(.text .text.*)
     } :text
 
@@ -57,6 +59,8 @@ SECTIONS
 
     ASSERT(_start == 0xffffffff80000000,
            "_start must remain at the fixed higher-half base used by the initial IDT")
+    ASSERT(_early_exception_halt == 0xffffffff80001000,
+           "early exception handler must remain at the fixed address encoded in the initial IDT")
     ASSERT(SIZEOF(.rodata) >= 4096,
            "initial IDT must be retained in read-only Kernel image memory")
     ASSERT((__entry_stack_bottom & 0xFFF) == 0,
