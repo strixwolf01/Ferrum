@@ -321,9 +321,9 @@ Avoid general-purpose formatting and heap allocation in the panic path.
 Publish only monotonic state transitions:
 
 1. `EntryReceived` — initial Assembly entry has begun.
-2. `EntryStabilized` — initial IDT loaded, Kernel Entry Stack active, maskable interrupts disabled, Kernel GDT/TSS and final IDT installed.
+2. `EntryStabilized` — initial IDT loaded, Kernel Entry Stack active, maskable interrupts disabled, Kernel GDT active, and provisional TSS loaded; the initial IDT remains active with IST disabled.
 3. `BootContractValidated` — in-Kernel Limine Adapter has constructed, validated, and published the immutable Boot Contract.
-4. `ArchitectureInitialized` — CPU feature checks, GS/CPU-local data, exception policy, and early diagnostics are ready.
+4. `ArchitectureInitialized` — CPU feature checks, GS/CPU-local data, finalized TSS, final IDT/IST configuration, exception policy, and early diagnostics are ready.
 5. `ExceptionReady` — terminal panic/exception paths are ready and the Kernel may proceed to the next WP stage.
 
 The state representation must be fixed-size and must not require Heap or a scheduler. State publication is single-core and monotonic; failed initialization never publishes a later state. IF remains disabled for all of WP-02.
@@ -384,10 +384,10 @@ Do not claim to test an NMI before the first `lidt`; the protocol leaves that in
 1. Add binary target and minimal ELF/linker infrastructure; inspect ELF before adding complex handlers.
 2. Add first-instruction initial IDT and minimal Assembly fatal stubs.
 3. Add Kernel Entry Stack switch and explicit Assembly-to-Rust ABI.
-4. Add Kernel GDT/TSS and final IDT with IST stacks.
+4. Add Kernel GDT and provisional TSS; keep the initial IDT active with IST disabled.
 5. Add Rust entry, early Serial, bounded diagnostics, and terminal panic.
 6. Invoke the existing Limine Adapter and validate/publish Boot Contract.
-7. Add CPU/GS state validation and publish `ExceptionReady`.
+7. Initialize CPU-local data/GS, finalize TSS, load the final IDT with IST stacks, and publish `ExceptionReady`.
 8. Add host/static/QEMU tests and collect acceptance evidence.
 
 Each step remains on `dev`; no work-package branch, PR, worktree, or `main` change is part of the ordinary workflow.
