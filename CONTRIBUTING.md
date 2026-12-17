@@ -26,8 +26,8 @@ This repository contains the implementation of Ferrum Kernel. It is not a claim 
 Run:
 
 ```sh
-./scripts/test.sh
-./scripts/build-kernel.sh
+bash scripts/test.sh
+bash scripts/build-kernel.sh
 ```
 
 Include the commands executed, their results, relevant invariant identifiers, and known limitations in the pull request description.
