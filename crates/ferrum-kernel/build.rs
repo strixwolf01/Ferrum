@@ -5,8 +5,9 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     if env::var("TARGET").as_deref() == Ok("x86_64-unknown-none") {
-        let manifest_dir =
-            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+        let manifest_dir = PathBuf::from(
+            env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
+        );
         let linker_script = manifest_dir.join("linker.ld");
 
         println!(
