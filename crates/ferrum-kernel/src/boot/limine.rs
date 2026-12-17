@@ -6,22 +6,28 @@
 //!
 //! # Pointer Trust and Safety Boundary
 //!
-//! The `limine` crate (v0.5.0) exposes response structures whose internal raw
-//! pointers (`entries`, `modules`, `framebuffers`, `name`, `version`, `cmdline`,
-//! `file`) are private and dereferenced inside `limine`'s accessor methods
-//! (`entries()`, `modules()`, `name()`, `version()`, `framebuffers()`, `file()`,
-//! `cmdline()`).
+//! The `limine` crate (v0.5.0) hides internal raw response pointers and
+//! dereferences them inside safe-signature accessors (`entries()`, `modules()`,
+//! `name()`, `version()`, `framebuffers()`, `file()`, `cmdline()`). Because
+//! those raw pointers are not exposed by `limine 0.5.0`, this adapter cannot
+//! independently validate pointer alignment or target bounds before `limine`
+//! dereferences them, nor can it defend against arbitrary corrupted or
+//! adversarial bootloader pointers.
 //!
-//! Consequently:
-//! - **Trusted from bootloader:** If [`limine::BaseRevision`] is valid and
-//!   supported and a `Request::get_response()` returns `Some(&Response)`, the
-//!   bootloader is trusted to have populated aligned, mapped (HHDM), and
-//!   NUL-terminated/bounded response targets.
-//! - **Validated by this adapter:** Protocol revision validity, presence of
-//!   mandatory responses, entry/module count bounds, checked physical-range
-//!   arithmetic, physical-address width (`probe_phys_addr_width()`), module
-//!   name bounds, command-line bounds, reservation overlays, and all-or-nothing
-//!   [`BootContract`] validation before publication.
+//! - **Protocol guarantees and bootloader trust assumptions:** Limine places
+//!   responses and associated structures in `BootloaderReclaimable` memory
+//!   mapped via the HHDM. When [`limine::BaseRevision`] is valid and
+//!   supported and `Request::get_response()` returns `Some(&Response)`, the
+//!   bootloader is trusted to provide aligned, mapped, bounded response arrays
+//!   and valid NUL-terminated UTF-8/ASCII strings for `BootloaderInfo` (note
+//!   that `limine 0.5.0`'s `BootloaderInfoResponse::name()`/`version()` call
+//!   `.to_str().unwrap()`, which panics on non-UTF-8 bytes).
+//! - **Adapter-verified properties:** Base-revision gate before any response
+//!   access, mandatory response presence, capacity bounds, checked range
+//!   arithmetic, CPUID `0x8000_0008` physical-address width, ELF64 `PT_LOAD`
+//!   kernel image extent derivation, fail-closed HHDM conversion, module name
+//!   and command-line bounds, reservation overlays, post-normalization ownership
+//!   reconciliation, and all-or-nothing [`BootContract`] validation.
 
 use limine::BaseRevision;
 use limine::memory_map::EntryType;
@@ -42,6 +48,12 @@ use super::memory_map::{
     MemoryClass, RawMemoryRegion, ReservationKind, ReservationOverlay, normalize_memory_map,
 };
 use super::ownership::{ConsumerId, OwnerClass, OwnershipInventory, OwnershipRecord, ResourceKind};
+
+const MAX_KERNEL_ELF_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const ELF64_HEADER_SIZE: usize = 64;
+const ELF64_PHDR_MIN_SIZE: usize = 56;
+const ELF64_MAX_PHDRS: usize = 64;
+const PT_LOAD: u32 = 1;
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
@@ -91,8 +103,6 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 #[unsafe(link_section = ".requests_end_marker")]
 static _REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
-/// Raw Limine memory-map entry view decoupled from `limine::memory_map::Entry`
-/// pointer indirection for host testing.
 #[derive(Clone, Copy)]
 pub(crate) struct RawLimineMemEntry {
     pub base: u64,
@@ -100,15 +110,16 @@ pub(crate) struct RawLimineMemEntry {
     pub entry_type: EntryType,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct RawLimineModule<'a> {
     pub name: &'a [u8],
-    pub phys_base: u64,
+    pub virt_addr: u64,
     pub size: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct RawLimineFramebuffer {
-    pub virt_or_phys_addr: u64,
+    pub virt_addr: u64,
     pub width: u64,
     pub height: u64,
     pub pitch: u64,
@@ -123,6 +134,13 @@ pub(crate) struct RawLimineFramebuffer {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum KernelExtentInput<'a> {
+    ElfBytes(&'a [u8]),
+    #[cfg(test)]
+    LinkerExtent(u64),
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct RawLimineInput<'a> {
     pub base_revision_supported: bool,
     pub base_revision_valid: bool,
@@ -132,13 +150,101 @@ pub(crate) struct RawLimineInput<'a> {
     pub hhdm_offset: Option<u64>,
     pub kernel_phys_base: Option<u64>,
     pub kernel_virt_base: Option<u64>,
-    pub kernel_size: Option<u64>,
+    pub kernel_extent: Option<KernelExtentInput<'a>>,
     pub memmap: Option<&'a [RawLimineMemEntry]>,
     pub modules: Option<&'a [RawLimineModule<'a>]>,
     pub framebuffer: Option<RawLimineFramebuffer>,
     pub rsdp_addr: Option<u64>,
     pub cmdline: Option<&'a [u8]>,
     pub contract_phys_range: Option<PhysRange>,
+}
+
+pub(crate) fn validate_base_revision(supported: bool, valid: bool) -> Result<(), BootError> {
+    if !supported || !valid {
+        Err(BootError::UnsupportedProtocolRevision)
+    } else {
+        Ok(())
+    }
+}
+
+/// Testable revision gate: rejects unsupported/invalid revisions before
+/// invoking `read_responses`.
+pub(crate) fn gate_and_read_limine<'a, F>(
+    supported: bool,
+    valid: bool,
+    read_responses: F,
+) -> Result<RawLimineInput<'a>, BootError>
+where
+    F: FnOnce() -> Result<RawLimineInput<'a>, BootError>,
+{
+    validate_base_revision(supported, valid)?;
+    read_responses()
+}
+
+/// Derives the loaded Kernel in-memory extent (`max(p_vaddr + p_memsz) - min(p_vaddr)`)
+/// from ELF64 `PT_LOAD` program headers, including `.bss`.
+///
+/// Fails closed if `elf` is not a valid little-endian ELF64 image with at
+/// least one non-empty `PT_LOAD` segment; never falls back to file size.
+pub(crate) fn derive_elf64_loaded_image_size(elf: &[u8]) -> Result<u64, BootError> {
+    if elf.len() < ELF64_HEADER_SIZE {
+        return Err(BootError::MalformedResponse("kernel elf header"));
+    }
+    if elf[0..4] != *b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err(BootError::MalformedResponse("kernel elf ident"));
+    }
+
+    let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap());
+    let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+
+    if e_phentsize < ELF64_PHDR_MIN_SIZE || e_phnum == 0 || e_phnum > ELF64_MAX_PHDRS {
+        return Err(BootError::MalformedResponse("kernel elf phdr table"));
+    }
+
+    let phoff = usize::try_from(e_phoff).map_err(|_| BootError::ArithmeticOverflow)?;
+    let table_bytes = e_phnum
+        .checked_mul(e_phentsize)
+        .ok_or(BootError::ArithmeticOverflow)?;
+    let table_end = phoff
+        .checked_add(table_bytes)
+        .ok_or(BootError::ArithmeticOverflow)?;
+    if table_end > elf.len() {
+        return Err(BootError::MalformedResponse("kernel elf phdr bounds"));
+    }
+
+    let mut min_vaddr = u64::MAX;
+    let mut max_vaddr_end = 0u64;
+    let mut found_load = false;
+
+    for i in 0..e_phnum {
+        let off = phoff + i * e_phentsize;
+        let ph = &elf[off..off + ELF64_PHDR_MIN_SIZE];
+        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+        let p_memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+        if p_memsz == 0 {
+            continue;
+        }
+        let seg_end = p_vaddr
+            .checked_add(p_memsz)
+            .ok_or(BootError::ArithmeticOverflow)?;
+        if p_vaddr < min_vaddr {
+            min_vaddr = p_vaddr;
+        }
+        if seg_end > max_vaddr_end {
+            max_vaddr_end = seg_end;
+        }
+        found_load = true;
+    }
+
+    if !found_load || max_vaddr_end <= min_vaddr {
+        return Err(BootError::MalformedResponse("kernel elf pt_load"));
+    }
+    Ok(max_vaddr_end - min_vaddr)
 }
 
 pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
@@ -162,13 +268,14 @@ pub(crate) fn map_entry_type(entry_type: EntryType) -> MemoryClass {
     }
 }
 
-fn virt_to_phys_if_hhdm(addr: u64, hhdm_offset: Option<u64>) -> Option<u64> {
-    if let Some(offset) = hhdm_offset
-        && addr >= offset
-    {
-        return Some(addr - offset);
-    }
-    None
+/// Converts an HHDM virtual pointer to a physical address; fails closed if the
+/// HHDM offset is absent or the address is below the HHDM base.
+pub(crate) fn hhdm_virt_to_phys(
+    virt_addr: u64,
+    hhdm_offset: Option<u64>,
+) -> Result<u64, BootError> {
+    let offset = hhdm_offset.ok_or(BootError::MissingMandatoryData("hhdm offset"))?;
+    virt_addr.checked_sub(offset).ok_or(BootError::InvalidRange)
 }
 
 /// Validates and converts a [`RawLimineInput`] into a normalized [`BootContract`].
@@ -176,9 +283,7 @@ pub(crate) fn adapt_limine_input(
     input: &RawLimineInput<'_>,
     phys_width: PhysAddrWidth,
 ) -> Result<BootContract, BootError> {
-    if !input.base_revision_supported || !input.base_revision_valid {
-        return Err(BootError::UnsupportedProtocolRevision);
-    }
+    validate_base_revision(input.base_revision_supported, input.base_revision_valid)?;
 
     let bl_name_bytes = input
         .bootloader_name
@@ -198,9 +303,14 @@ pub(crate) fn adapt_limine_input(
     let k_virt = input
         .kernel_virt_base
         .ok_or(BootError::MissingMandatoryData("kernel virtual base"))?;
-    let k_size = input
-        .kernel_size
-        .ok_or(BootError::MissingMandatoryData("kernel image size"))?;
+    let k_size = match input
+        .kernel_extent
+        .ok_or(BootError::MissingMandatoryData("kernel image extent"))?
+    {
+        KernelExtentInput::ElfBytes(bytes) => derive_elf64_loaded_image_size(bytes)?,
+        #[cfg(test)]
+        KernelExtentInput::LinkerExtent(size) => size,
+    };
     let kernel_range = PhysRange::from_base_len(k_phys, k_size, phys_width)?;
     let kernel_image = KernelImageInfo {
         phys_range: kernel_range,
@@ -239,7 +349,7 @@ pub(crate) fn adapt_limine_input(
     let mut ownership = OwnershipInventory::new();
     let mut diagnostics = BoundedDiagnostics::new();
 
-    // Always reserve and track the Kernel image.
+    // Always reserve and track the complete loaded Kernel image.
     push_overlay(kernel_range, ReservationKind::KernelImage)?;
     ownership.push(OwnershipRecord::new(
         ResourceKind::KernelImage,
@@ -266,23 +376,8 @@ pub(crate) fn adapt_limine_input(
         raw_buf[raw_len] = RawMemoryRegion { range, class };
         raw_len += 1;
 
-        if matches!(class, MemoryClass::BootloaderReclaimable) {
-            ownership.push(OwnershipRecord::new(
-                ResourceKind::BootloaderData,
-                Some(range),
-                OwnerClass::BootloaderReclaimable,
-                (ConsumerId::KernelInit as u32) | (ConsumerId::PmmInit as u32),
-                false,
-            )?)?;
-        } else if matches!(class, MemoryClass::Unknown) {
+        if matches!(class, MemoryClass::Unknown) {
             push_overlay(range, ReservationKind::UncertainOwnership)?;
-            ownership.push(OwnershipRecord::new(
-                ResourceKind::UnknownResource,
-                Some(range),
-                OwnerClass::Uncertain,
-                ConsumerId::KernelInit as u32,
-                false,
-            )?)?;
             diagnostics.push(BootDiagnostic::UncertainOwnershipReserved);
         }
     }
@@ -292,7 +387,7 @@ pub(crate) fn adapt_limine_input(
         features = features.union(BootFeatures::HHDM);
     }
 
-    // Modules (optional).
+    // Modules (optional; addresses require validated HHDM offset).
     let mut modules = BootModuleList::new();
     if let Some(mods) = input.modules {
         if !mods.is_empty() {
@@ -300,7 +395,8 @@ pub(crate) fn adapt_limine_input(
         }
         for m in mods {
             let name = BoundedBytes::try_from_slice(m.name, CapacityKind::ModuleName)?;
-            let range = PhysRange::from_base_len(m.phys_base, m.size, phys_width)?;
+            let phys_base = hhdm_virt_to_phys(m.virt_addr, input.hhdm_offset)?;
+            let range = PhysRange::from_base_len(phys_base, m.size, phys_width)?;
             modules.push(BootModule {
                 name,
                 phys_range: range,
@@ -316,15 +412,14 @@ pub(crate) fn adapt_limine_input(
         }
     }
 
-    // Framebuffer (optional, no mapping implied).
+    // Framebuffer (optional; address requires validated HHDM offset, no mapping implied).
     let mut framebuffer = None;
     if let Some(fb) = &input.framebuffer {
         let fb_size = fb
             .height
             .checked_mul(fb.pitch)
             .ok_or(BootError::ArithmeticOverflow)?;
-        let fb_phys = virt_to_phys_if_hhdm(fb.virt_or_phys_addr, input.hhdm_offset)
-            .unwrap_or(fb.virt_or_phys_addr);
+        let fb_phys = hhdm_virt_to_phys(fb.virt_addr, input.hhdm_offset)?;
         let fb_range = PhysRange::from_base_len(fb_phys, fb_size, phys_width)?;
         framebuffer = Some(FramebufferInfo {
             phys_range: fb_range,
@@ -351,10 +446,14 @@ pub(crate) fn adapt_limine_input(
         )?)?;
     }
 
-    // Firmware RSDP locator (optional, no parsing implied).
+    // Firmware RSDP locator (rev <= 3: physical; rev >= 4: HHDM virtual).
     let mut firmware = None;
     if let Some(rsdp_raw) = input.rsdp_addr {
-        let rsdp_phys = virt_to_phys_if_hhdm(rsdp_raw, input.hhdm_offset).unwrap_or(rsdp_raw);
+        let rsdp_phys = if input.protocol_revision <= 3 {
+            rsdp_raw
+        } else {
+            hhdm_virt_to_phys(rsdp_raw, input.hhdm_offset)?
+        };
         let rsdp_range = PhysRange::from_base_len(rsdp_phys, 36, phys_width)?;
         firmware = Some(FirmwareLocator {
             kind: FirmwareLocatorKind::AcpiRsdp,
@@ -395,6 +494,45 @@ pub(crate) fn adapt_limine_input(
         &mut diagnostics,
     )?;
 
+    // Reconcile reclaimable, firmware, and uncertain ownership strictly against
+    // the finalized normalized memory map so overlaid/conflicting subranges can
+    // never become release-eligible.
+    for i in 0..memory_map.len() {
+        let region = memory_map
+            .get(i)
+            .ok_or(BootError::MalformedResponse("normalized region"))?;
+        match region.class {
+            MemoryClass::BootloaderReclaimable => {
+                ownership.push(OwnershipRecord::new(
+                    ResourceKind::BootloaderData,
+                    Some(region.range),
+                    OwnerClass::BootloaderReclaimable,
+                    (ConsumerId::KernelInit as u32) | (ConsumerId::PmmInit as u32),
+                    false,
+                )?)?;
+            }
+            MemoryClass::FirmwareReclaimable => {
+                ownership.push(OwnershipRecord::new(
+                    ResourceKind::FirmwareTable,
+                    Some(region.range),
+                    OwnerClass::FirmwareRetained,
+                    ConsumerId::PlatformAcpi as u32,
+                    false,
+                )?)?;
+            }
+            MemoryClass::Unknown => {
+                ownership.push(OwnershipRecord::new(
+                    ResourceKind::UnknownResource,
+                    Some(region.range),
+                    OwnerClass::Uncertain,
+                    ConsumerId::KernelInit as u32,
+                    false,
+                )?)?;
+            }
+            _ => {}
+        }
+    }
+
     let contract = BootContract {
         version: ContractVersion::CURRENT,
         phys_addr_width: phys_width,
@@ -427,121 +565,129 @@ fn publish_into_slot_from_limine_requests(
     contract_phys_range: Option<PhysRange>,
 ) -> Result<&BootContract, BootError> {
     let phys_width = probe_phys_addr_width()?;
-    let hhdm_offset = HHDM_REQUEST.get_response().map(|r| r.offset());
+    let supported = BASE_REVISION.is_supported();
+    let valid = BASE_REVISION.is_valid();
 
-    let bl_info = BOOTLOADER_INFO_REQUEST
-        .get_response()
-        .ok_or(BootError::MissingMandatoryData("bootloader info"))?;
-    let memmap_resp = MEMORY_MAP_REQUEST
-        .get_response()
-        .ok_or(BootError::MissingMandatoryData("memory map"))?;
-    let exec_addr = EXECUTABLE_ADDRESS_REQUEST
-        .get_response()
-        .ok_or(BootError::MissingMandatoryData("executable address"))?;
-    let exec_file = EXECUTABLE_FILE_REQUEST
-        .get_response()
-        .ok_or(BootError::MissingMandatoryData("executable file"))?;
-
-    let raw_entries_slice = memmap_resp.entries();
-    if raw_entries_slice.len() > MAX_RAW_MEMORY_MAP_ENTRIES {
-        return Err(BootError::CapacityOverflow(CapacityKind::RawMemoryMap));
-    }
     let mut mem_buf = [RawLimineMemEntry {
         base: 0,
         length: 0,
         entry_type: EntryType::RESERVED,
     }; MAX_RAW_MEMORY_MAP_ENTRIES];
-    for (dst, src) in mem_buf.iter_mut().zip(raw_entries_slice.iter()) {
-        *dst = RawLimineMemEntry {
-            base: src.base,
-            length: src.length,
-            entry_type: src.entry_type,
-        };
-    }
-
-    let mut mod_buf: [Option<RawLimineModule<'_>>; super::contract::MAX_BOOT_MODULES] =
-        [const { None }; super::contract::MAX_BOOT_MODULES];
-    let mut mod_len = 0usize;
-    let mut has_modules = false;
-    if let Some(mod_resp) = MODULE_REQUEST.get_response() {
-        has_modules = true;
-        let mods = mod_resp.modules();
-        if mods.len() > super::contract::MAX_BOOT_MODULES {
-            return Err(BootError::CapacityOverflow(CapacityKind::BootModules));
-        }
-        for m in mods {
-            let m_phys =
-                virt_to_phys_if_hhdm(m.addr() as u64, hhdm_offset).unwrap_or(m.addr() as u64);
-            mod_buf[mod_len] = Some(RawLimineModule {
-                name: m.path().to_bytes(),
-                phys_base: m_phys,
-                size: m.size(),
-            });
-            mod_len += 1;
-        }
-    }
-
     let mut mod_slice_buf = [const {
         RawLimineModule {
             name: &[],
-            phys_base: 0,
+            virt_addr: 0,
             size: 0,
         }
     }; super::contract::MAX_BOOT_MODULES];
-    for (i, item) in mod_buf[..mod_len].iter().enumerate() {
-        if let Some(m) = item {
-            mod_slice_buf[i] = RawLimineModule {
-                name: m.name,
-                phys_base: m.phys_base,
-                size: m.size,
+
+    let input = gate_and_read_limine(supported, valid, || {
+        let protocol_revision = BASE_REVISION
+            .loaded_revision()
+            .ok_or(BootError::UnsupportedProtocolRevision)?;
+        let hhdm_offset = HHDM_REQUEST.get_response().map(|r| r.offset());
+
+        let bl_info = BOOTLOADER_INFO_REQUEST
+            .get_response()
+            .ok_or(BootError::MissingMandatoryData("bootloader info"))?;
+        let memmap_resp = MEMORY_MAP_REQUEST
+            .get_response()
+            .ok_or(BootError::MissingMandatoryData("memory map"))?;
+        let exec_addr = EXECUTABLE_ADDRESS_REQUEST
+            .get_response()
+            .ok_or(BootError::MissingMandatoryData("executable address"))?;
+        let exec_file = EXECUTABLE_FILE_REQUEST
+            .get_response()
+            .ok_or(BootError::MissingMandatoryData("executable file"))?;
+
+        let raw_entries_slice = memmap_resp.entries();
+        if raw_entries_slice.len() > MAX_RAW_MEMORY_MAP_ENTRIES {
+            return Err(BootError::CapacityOverflow(CapacityKind::RawMemoryMap));
+        }
+        for (dst, src) in mem_buf.iter_mut().zip(raw_entries_slice.iter()) {
+            *dst = RawLimineMemEntry {
+                base: src.base,
+                length: src.length,
+                entry_type: src.entry_type,
             };
         }
-    }
 
-    let framebuffer = FRAMEBUFFER_REQUEST.get_response().and_then(|r| {
-        r.framebuffers().next().map(|fb| RawLimineFramebuffer {
-            virt_or_phys_addr: fb.addr() as u64,
-            width: fb.width(),
-            height: fb.height(),
-            pitch: fb.pitch(),
-            bpp: fb.bpp(),
-            memory_model: if fb.memory_model() == ::limine::framebuffer::MemoryModel::RGB {
-                1
+        let mut mod_len = 0usize;
+        let mut has_modules = false;
+        if let Some(mod_resp) = MODULE_REQUEST.get_response() {
+            has_modules = true;
+            let mods = mod_resp.modules();
+            if mods.len() > super::contract::MAX_BOOT_MODULES {
+                return Err(BootError::CapacityOverflow(CapacityKind::BootModules));
+            }
+            for m in mods {
+                mod_slice_buf[mod_len] = RawLimineModule {
+                    name: m.path().to_bytes(),
+                    virt_addr: m.addr() as u64,
+                    size: m.size(),
+                };
+                mod_len += 1;
+            }
+        }
+
+        let framebuffer = FRAMEBUFFER_REQUEST.get_response().and_then(|r| {
+            r.framebuffers().next().map(|fb| RawLimineFramebuffer {
+                virt_addr: fb.addr() as u64,
+                width: fb.width(),
+                height: fb.height(),
+                pitch: fb.pitch(),
+                bpp: fb.bpp(),
+                memory_model: if fb.memory_model() == ::limine::framebuffer::MemoryModel::RGB {
+                    1
+                } else {
+                    0
+                },
+                red_mask_size: fb.red_mask_size(),
+                red_mask_shift: fb.red_mask_shift(),
+                green_mask_size: fb.green_mask_size(),
+                green_mask_shift: fb.green_mask_shift(),
+                blue_mask_size: fb.blue_mask_size(),
+                blue_mask_shift: fb.blue_mask_shift(),
+            })
+        });
+
+        let k_file = exec_file.file();
+        let k_file_ptr = k_file.addr() as *const u8;
+        let k_file_size = k_file.size();
+        if k_file_ptr.is_null()
+            || k_file_size < ELF64_HEADER_SIZE as u64
+            || k_file_size > MAX_KERNEL_ELF_FILE_BYTES
+        {
+            return Err(BootError::MalformedResponse("kernel executable file"));
+        }
+        // SAFETY: Limine ExecutableFileResponse places the loaded executable
+        // file in mapped BootloaderReclaimable memory of `k_file_size` bytes.
+        let k_elf_bytes = unsafe { core::slice::from_raw_parts(k_file_ptr, k_file_size as usize) };
+
+        Ok(RawLimineInput {
+            base_revision_supported: supported,
+            base_revision_valid: valid,
+            protocol_revision,
+            bootloader_name: Some(bl_info.name().as_bytes()),
+            bootloader_version: Some(bl_info.version().as_bytes()),
+            hhdm_offset,
+            kernel_phys_base: Some(exec_addr.physical_base()),
+            kernel_virt_base: Some(exec_addr.virtual_base()),
+            kernel_extent: Some(KernelExtentInput::ElfBytes(k_elf_bytes)),
+            memmap: Some(&mem_buf[..raw_entries_slice.len()]),
+            modules: if has_modules {
+                Some(&mod_slice_buf[..mod_len])
             } else {
-                0
+                None
             },
-            red_mask_size: fb.red_mask_size(),
-            red_mask_shift: fb.red_mask_shift(),
-            green_mask_size: fb.green_mask_size(),
-            green_mask_shift: fb.green_mask_shift(),
-            blue_mask_size: fb.blue_mask_size(),
-            blue_mask_shift: fb.blue_mask_shift(),
+            framebuffer,
+            rsdp_addr: RSDP_REQUEST.get_response().map(|r| r.address() as u64),
+            cmdline: CMDLINE_REQUEST
+                .get_response()
+                .map(|r| r.cmdline().to_bytes()),
+            contract_phys_range,
         })
-    });
-
-    let input = RawLimineInput {
-        base_revision_supported: BASE_REVISION.is_supported(),
-        base_revision_valid: BASE_REVISION.is_valid(),
-        protocol_revision: BASE_REVISION.loaded_revision().unwrap_or(0),
-        bootloader_name: Some(bl_info.name().as_bytes()),
-        bootloader_version: Some(bl_info.version().as_bytes()),
-        hhdm_offset,
-        kernel_phys_base: Some(exec_addr.physical_base()),
-        kernel_virt_base: Some(exec_addr.virtual_base()),
-        kernel_size: Some(exec_file.file().size()),
-        memmap: Some(&mem_buf[..raw_entries_slice.len()]),
-        modules: if has_modules {
-            Some(&mod_slice_buf[..mod_len])
-        } else {
-            None
-        },
-        framebuffer,
-        rsdp_addr: RSDP_REQUEST.get_response().map(|r| r.address() as u64),
-        cmdline: CMDLINE_REQUEST
-            .get_response()
-            .map(|r| r.cmdline().to_bytes()),
-        contract_phys_range,
-    };
+    })?;
 
     let contract = adapt_limine_input(&input, phys_width)?;
     slot.publish(contract)

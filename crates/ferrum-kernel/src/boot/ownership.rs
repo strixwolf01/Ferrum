@@ -8,7 +8,11 @@
 use super::contract::{BootError, CapacityKind, PhysRange};
 
 /// Maximum ownership records retained in the Boot Contract inventory.
-pub const MAX_OWNERSHIP_RECORDS: usize = 128;
+///
+/// Sized to match [`super::contract::MAX_NORMALIZED_REGIONS`] so that
+/// post-normalization ownership reconciliation cannot be exhausted by valid
+/// split memory-map segments plus modules and fixed boot resources.
+pub const MAX_OWNERSHIP_RECORDS: usize = 1024;
 
 /// Kind of boot-time resource tracked by the ownership inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

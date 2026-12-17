@@ -11,13 +11,17 @@ use super::contract::{
     PhysRange,
 };
 use super::limine::{
-    RawLimineFramebuffer, RawLimineInput, RawLimineMemEntry, RawLimineModule, adapt_limine_input,
+    KernelExtentInput, RawLimineFramebuffer, RawLimineInput, RawLimineMemEntry, RawLimineModule,
+    adapt_limine_input, derive_elf64_loaded_image_size, gate_and_read_limine,
 };
 use super::memory_map::{
     MemoryClass, NormalizedMemoryMap, RawMemoryRegion, ReservationKind, ReservationOverlay,
     normalize_memory_map,
 };
-use super::ownership::{ConsumerId, OwnerClass, OwnershipInventory, OwnershipRecord, ResourceKind};
+use super::ownership::{
+    ConsumerId, MAX_OWNERSHIP_RECORDS, OwnerClass, OwnershipInventory, OwnershipRecord,
+    ResourceKind,
+};
 
 fn test_width() -> PhysAddrWidth {
     PhysAddrWidth::new(40).expect("40-bit width is valid")
@@ -492,11 +496,11 @@ fn limine_adapter_missing_malformed_and_bounded_handling() {
         hhdm_offset: Some(0xffff_8000_0000_0000),
         kernel_phys_base: Some(0x20_0000),
         kernel_virt_base: Some(0xffff_ffff_8000_0000),
-        kernel_size: Some(0x10_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
         memmap: Some(&entries),
         modules: None,
         framebuffer: Some(RawLimineFramebuffer {
-            virt_or_phys_addr: 0xffff_8000_e000_0000,
+            virt_addr: 0xffff_8000_e000_0000,
             width: 800,
             height: 600,
             pitch: 3200,
@@ -509,7 +513,7 @@ fn limine_adapter_missing_malformed_and_bounded_handling() {
             blue_mask_size: 8,
             blue_mask_shift: 0,
         }),
-        rsdp_addr: Some(0xffff_8000_000f_0000),
+        rsdp_addr: Some(0x000f_0000),
         cmdline: Some(b"console=early"),
         contract_phys_range: Some(PhysRange::from_base_len(0x40_0000, 0x1_0000, width).unwrap()),
     };
@@ -563,7 +567,7 @@ fn limine_adapter_missing_malformed_and_bounded_handling() {
     let big_mod_name = [b'm'; MAX_MODULE_NAME_BYTES + 1];
     let mods = [RawLimineModule {
         name: &big_mod_name,
-        phys_base: 0x800_0000,
+        virt_addr: 0xffff_8000_0800_0000,
         size: 0x1000,
     }];
     let oversized_mod = RawLimineInput {
@@ -573,5 +577,338 @@ fn limine_adapter_missing_malformed_and_bounded_handling() {
     assert_eq!(
         adapt_limine_input(&oversized_mod, width).unwrap_err(),
         BootError::CapacityOverflow(CapacityKind::ModuleName)
+    );
+}
+
+#[test]
+fn f01_base_revision_gate_rejects_before_response_access() {
+    let err = gate_and_read_limine(false, true, || {
+        panic!("response accessor must not be called when base revision is unsupported");
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err, BootError::UnsupportedProtocolRevision);
+
+    let err2 = gate_and_read_limine(true, false, || {
+        panic!("response accessor must not be called when base revision is invalid");
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err2, BootError::UnsupportedProtocolRevision);
+}
+
+fn synthetic_elf64_with_bss(file_size: usize, p_vaddr: u64, p_memsz: u64) -> [u8; 256] {
+    assert!((120..=256).contains(&file_size));
+    let mut elf = [0u8; 256];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    // Program header 0 at offset 64: PT_LOAD with p_memsz > file_size (includes .bss)
+    elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    elf[80..88].copy_from_slice(&p_vaddr.to_le_bytes()); // p_vaddr
+    elf[96..104].copy_from_slice(&(file_size as u64).to_le_bytes()); // p_filesz
+    elf[104..112].copy_from_slice(&p_memsz.to_le_bytes()); // p_memsz
+    elf
+}
+
+#[test]
+fn f02_elf64_loaded_image_size_diverges_from_file_size() {
+    let file_size = 128usize;
+    let mem_size = 0x25_0000u64;
+    let elf = synthetic_elf64_with_bss(file_size, 0xffff_ffff_8000_0000, mem_size);
+    let derived = derive_elf64_loaded_image_size(&elf[..file_size]).unwrap();
+    assert_eq!(derived, mem_size);
+    assert_ne!(derived, file_size as u64);
+
+    // Malformed ELF fails closed instead of falling back to file size.
+    let bad = [0u8; 128];
+    assert_eq!(
+        derive_elf64_loaded_image_size(&bad).unwrap_err(),
+        BootError::MalformedResponse("kernel elf ident")
+    );
+}
+
+#[test]
+fn f03_ownership_reconciles_with_final_normalized_map() {
+    let width = test_width();
+    let entries = [
+        // Broad BootloaderReclaimable [0x100_0000, 0x160_0000)
+        RawLimineMemEntry {
+            base: 0x100_0000,
+            length: 0x60_0000,
+            entry_type: EntryType::BOOTLOADER_RECLAIMABLE,
+        },
+        // Partial overlap with Reserved [0x110_0000, 0x120_0000)
+        RawLimineMemEntry {
+            base: 0x110_0000,
+            length: 0x10_0000,
+            entry_type: EntryType::RESERVED,
+        },
+        // Overlap with Device [0x120_0000, 0x130_0000)
+        RawLimineMemEntry {
+            base: 0x120_0000,
+            length: 0x10_0000,
+            entry_type: EntryType::FRAMEBUFFER,
+        },
+        // Overlap with Unknown [0x130_0000, 0x140_0000)
+        RawLimineMemEntry {
+            base: 0x130_0000,
+            length: 0x10_0000,
+            entry_type: unsafe { core::mem::transmute::<u64, EntryType>(99) },
+        },
+        // Conflicting reclaimable: FirmwareReclaimable [0x140_0000, 0x150_0000) -> Reserved
+        RawLimineMemEntry {
+            base: 0x140_0000,
+            length: 0x10_0000,
+            entry_type: EntryType::ACPI_RECLAIMABLE,
+        },
+        // Full overlap with Reserved on a second BootloaderReclaimable entry
+        RawLimineMemEntry {
+            base: 0x200_0000,
+            length: 0x10_0000,
+            entry_type: EntryType::BOOTLOADER_RECLAIMABLE,
+        },
+        RawLimineMemEntry {
+            base: 0x200_0000,
+            length: 0x10_0000,
+            entry_type: EntryType::RESERVED,
+        },
+    ];
+
+    // Kernel image overlay sits inside [0x100_0000, 0x108_0000)
+    // Unaffected remaining subranges: [0x108_0000, 0x110_0000) and [0x150_0000, 0x160_0000)
+    let input = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 3,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.0"),
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        kernel_phys_base: Some(0x100_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x8_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: None,
+        cmdline: None,
+        contract_phys_range: None,
+    };
+
+    let mut contract = adapt_limine_input(&input, width).expect("reconciled contract");
+
+    let mut reclaimable_ranges = [None; 8];
+    let mut r_count = 0usize;
+    for i in 0..contract.ownership.len() {
+        let rec = contract.ownership.get(i).unwrap();
+        if rec.owner == OwnerClass::BootloaderReclaimable {
+            reclaimable_ranges[r_count] = rec.range;
+            r_count += 1;
+        }
+    }
+    assert_eq!(r_count, 2);
+    assert_eq!(
+        reclaimable_ranges[0],
+        Some(PhysRange::new(0x108_0000, 0x110_0000, width).unwrap())
+    );
+    assert_eq!(
+        reclaimable_ranges[1],
+        Some(PhysRange::new(0x150_0000, 0x160_0000, width).unwrap())
+    );
+
+    // Every non-BootloaderReclaimable record can never become release-eligible.
+    for i in 0..contract.ownership.len() {
+        let owner = contract.ownership.get(i).unwrap().owner;
+        if owner != OwnerClass::BootloaderReclaimable {
+            assert!(
+                !contract
+                    .ownership
+                    .mark_consumer_done(i, ConsumerId::KernelInit)
+                    .unwrap()
+            );
+            assert!(
+                !contract
+                    .ownership
+                    .mark_consumer_done(i, ConsumerId::PmmInit)
+                    .unwrap()
+            );
+            assert!(!contract.ownership.get(i).unwrap().release_eligible);
+        }
+    }
+}
+
+#[test]
+fn f04_hhdm_fail_closed_and_rsdp_revision_dependent() {
+    let width = test_width();
+    let entries = [RawLimineMemEntry {
+        base: 0x10_0000,
+        length: 0x400_0000,
+        entry_type: EntryType::USABLE,
+    }];
+    let mods = [RawLimineModule {
+        name: b"initrd",
+        virt_addr: 0xffff_8000_0080_0000,
+        size: 0x1000,
+    }];
+
+    let base = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 3,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.0"),
+        hhdm_offset: None,
+        kernel_phys_base: Some(0x20_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: Some(0x000f_0000),
+        cmdline: None,
+        contract_phys_range: None,
+    };
+
+    // Rev 3 RSDP is physical, so it succeeds even without HHDM.
+    let rev3_ok = adapt_limine_input(&base, width).unwrap();
+    assert_eq!(rev3_ok.firmware.unwrap().phys_addr, 0x000f_0000);
+
+    // Rev 4 RSDP is HHDM virtual, so missing HHDM fails closed.
+    let rev4_no_hhdm = RawLimineInput {
+        protocol_revision: 4,
+        rsdp_addr: Some(0xffff_8000_000f_0000),
+        ..base
+    };
+    assert_eq!(
+        adapt_limine_input(&rev4_no_hhdm, width).unwrap_err(),
+        BootError::MissingMandatoryData("hhdm offset")
+    );
+
+    // Rev 4 RSDP with valid HHDM converts cleanly.
+    let rev4_ok = RawLimineInput {
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        ..rev4_no_hhdm
+    };
+    assert_eq!(
+        adapt_limine_input(&rev4_ok, width)
+            .unwrap()
+            .firmware
+            .unwrap()
+            .phys_addr,
+        0x000f_0000
+    );
+
+    // Modules without HHDM fail closed.
+    let mod_no_hhdm = RawLimineInput {
+        modules: Some(&mods),
+        ..base
+    };
+    assert_eq!(
+        adapt_limine_input(&mod_no_hhdm, width).unwrap_err(),
+        BootError::MissingMandatoryData("hhdm offset")
+    );
+
+    // Invalid HHDM pointer (< offset) fails closed.
+    let mod_bad_ptr = [RawLimineModule {
+        name: b"initrd",
+        virt_addr: 0x1000,
+        size: 0x1000,
+    }];
+    let bad_hhdm = RawLimineInput {
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        modules: Some(&mod_bad_ptr),
+        ..base
+    };
+    assert_eq!(
+        adapt_limine_input(&bad_hhdm, width).unwrap_err(),
+        BootError::InvalidRange
+    );
+}
+
+#[test]
+fn f05_firmware_reclaimable_tracked_and_never_released() {
+    let width = test_width();
+    let entries = [
+        RawLimineMemEntry {
+            base: 0x10_0000,
+            length: 0x20_0000,
+            entry_type: EntryType::USABLE,
+        },
+        RawLimineMemEntry {
+            base: 0x500_0000,
+            length: 0x2_0000,
+            entry_type: EntryType::ACPI_RECLAIMABLE,
+        },
+    ];
+    let input = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 3,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.0"),
+        hhdm_offset: None,
+        kernel_phys_base: Some(0x20_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: None,
+        cmdline: None,
+        contract_phys_range: None,
+    };
+    let mut contract = adapt_limine_input(&input, width).unwrap();
+    let fw_idx = (0..contract.ownership.len())
+        .find(|&i| {
+            let r = contract.ownership.get(i).unwrap();
+            r.owner == OwnerClass::FirmwareRetained
+                && r.range == Some(PhysRange::new(0x500_0000, 0x502_0000, width).unwrap())
+        })
+        .expect("firmware reclaimable ownership record must exist");
+
+    assert!(
+        !contract
+            .ownership
+            .mark_consumer_done(fw_idx, ConsumerId::PlatformAcpi)
+            .unwrap()
+    );
+    assert!(!contract.ownership.get(fw_idx).unwrap().release_eligible);
+}
+
+#[test]
+fn f07_ownership_inventory_capacity_overflow_fails_closed() {
+    let width = test_width();
+    let mut inv = OwnershipInventory::new();
+    let range = PhysRange::from_base_len(0x1000, 0x1000, width).unwrap();
+    for _ in 0..MAX_OWNERSHIP_RECORDS {
+        inv.push(
+            OwnershipRecord::new(
+                ResourceKind::BootloaderData,
+                Some(range),
+                OwnerClass::BootloaderReclaimable,
+                ConsumerId::KernelInit as u32,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inv.push(
+            OwnershipRecord::new(
+                ResourceKind::BootloaderData,
+                Some(range),
+                OwnerClass::BootloaderReclaimable,
+                ConsumerId::KernelInit as u32,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap_err(),
+        BootError::CapacityOverflow(CapacityKind::OwnershipRecords)
     );
 }
