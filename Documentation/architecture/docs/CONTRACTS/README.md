@@ -2,7 +2,7 @@
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
 **Architecture baseline:** ADR-01–ADR-29 accepted.  
-**Source decisions:** `docs/DECISIONS.md`, `docs/REVIEW-02.md`, `docs/REVIEW-06.md`, and `Answers/NEXT-QUESTIONS-ANSWERS.md`.
+**Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
 
