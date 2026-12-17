@@ -210,6 +210,17 @@ def main() -> None:
     )
     if gdt_values != expected_gdt:
         fail("Kernel GDT fixed descriptors or TSS descriptor placeholder are invalid")
+    gdtr_offset, _gdtr_flags = file_offset_for_vaddr(gdtr_address, 10)
+    gdtr_limit, gdtr_base = struct.unpack_from("<HQ", data, gdtr_offset)
+    if gdtr_limit != 71 or gdtr_base != gdt_address:
+        fail("Kernel GDTR limit/base does not describe the complete GDT")
+    tss_segment = next(
+        (segment for segment in load_segments
+         if segment[0] <= tss_address and tss_address + tss_size <= segment[1]),
+        None,
+    )
+    if tss_segment is None or not tss_segment[2] & PF_W or tss_segment[2] & PF_X:
+        fail("Kernel TSS must be inside a writable, non-executable PT_LOAD")
 
     idtr_offset, idtr_flags = file_offset_for_vaddr(idtr_address, 10)
     if idtr_flags & (PF_W | PF_X):
