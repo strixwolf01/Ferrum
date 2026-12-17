@@ -15,3 +15,5 @@ A change that alters a frozen contract must be proposed and reviewed in Document
 
 - [WP-00 — Repository and build foundation](WP-00.md)
 - [WP-01 — Boot Contract and Limine Adapter](WP-01.md)
+- [WP-02 — x86_64 Entry and Exception Base: Accepted Design](WP-02-DESIGN.md)
+- [WP-02 — x86_64 Entry and Exception Base: Implementation Design](WP-02-IMPLEMENTATION-DESIGN.md)
