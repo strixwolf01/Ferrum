@@ -133,15 +133,23 @@ def main() -> None:
         return symbols
 
     symbols = read_symbol_table()
-    for required in ("_start", "_early_idt", "_early_idtr", "__entry_stack_bottom", "__entry_stack_top"):
+    for required in ("_start", "_early_idt", "_early_idtr", "_kernel_gdt", "_kernel_gdtr", "_kernel_tss", "__entry_stack_bottom", "__entry_stack_top", "__df_ist_bottom", "__df_ist_top", "__nmi_ist_bottom", "__nmi_ist_top", "__mc_ist_bottom", "__mc_ist_top"):
         if required not in symbols:
             fail(f"required symbol {required} is missing")
 
     start, _ = symbols["_start"]
     idt_address, idt_symbol_size = symbols["_early_idt"]
     idtr_address, idtr_symbol_size = symbols["_early_idtr"]
+    gdt_address, gdt_size = symbols["_kernel_gdt"]
+    gdtr_address, gdtr_size = symbols["_kernel_gdtr"]
+    tss_address, tss_size = symbols["_kernel_tss"]
     stack_bottom, stack_size = symbols["__entry_stack_bottom"]
     stack_top, _stack_top_size = symbols["__entry_stack_top"]
+    ist_stacks = [
+        (symbols["__df_ist_bottom"][0], symbols["__df_ist_bottom"][1], symbols["__df_ist_top"][0], "DF"),
+        (symbols["__nmi_ist_bottom"][0], symbols["__nmi_ist_bottom"][1], symbols["__nmi_ist_top"][0], "NMI"),
+        (symbols["__mc_ist_bottom"][0], symbols["__mc_ist_bottom"][1], symbols["__mc_ist_top"][0], "MC"),
+    ]
 
     if start != KERNEL_MIN_VADDR or start != e_entry:
         fail("_start does not match the ELF entry and fixed higher-half base")
@@ -149,6 +157,8 @@ def main() -> None:
         fail(f"initial IDT symbol must be exactly {IDT_SIZE} bytes")
     if idtr_symbol_size != 10:
         fail("initial IDTR pseudo-descriptor must be exactly 10 bytes")
+    if gdt_size != 72 or gdtr_size != 10 or tss_size != 104:
+        fail("Kernel GDT/GDTR/TSS sizes do not match the architectural layout")
     if stack_size != 262144 or stack_top - stack_bottom != 262144:
         fail("Kernel Entry Stack must be exactly 256 KiB")
     if stack_bottom & 0xFFF or stack_top & 0xFFF:
@@ -160,12 +170,43 @@ def main() -> None:
     )
     if stack_segment is None or not stack_segment[2] & PF_W or stack_segment[2] & PF_X:
         fail("Kernel Entry Stack must be inside a writable, non-executable PT_LOAD")
+    for bottom, size, top, label in ist_stacks:
+        if size != 16384 or top - bottom != 16384:
+            fail(f"{label} IST stack must be exactly 16 KiB")
+        if bottom & 0xFFF or top & 0xFFF:
+            fail(f"{label} IST stack bounds must be page-aligned")
+        segment = next(
+            (entry for entry in load_segments if entry[0] <= bottom and top <= entry[1]),
+            None,
+        )
+        if segment is None or not segment[2] & PF_W or segment[2] & PF_X:
+            fail(f"{label} IST stack must be inside a writable, non-executable PT_LOAD")
 
     entry_offset, entry_flags = file_offset_for_vaddr(start, 3)
     if not entry_flags & PF_X:
         fail("entry instruction is not in an executable segment")
     if data[entry_offset : entry_offset + 3] != b"\x0f\x01\x1d":
         fail("first instruction at _start is not RIP-relative LIDT")
+
+    gdt_offset, gdt_flags = file_offset_for_vaddr(gdt_address, 72)
+    if not gdt_flags & PF_W or gdt_flags & PF_X:
+        fail("Kernel GDT storage must be writable and non-executable during setup")
+    if file_offset_for_vaddr(gdtr_address, 10)[1] & (PF_W | PF_X):
+        fail("Kernel GDTR pseudo-descriptor must be read-only and non-executable")
+    gdt_values = struct.unpack_from("<9Q", data, gdt_offset)
+    expected_gdt = (
+        0x0000000000000000,
+        0x00009A000000FFFF,
+        0x000092000000FFFF,
+        0x00CF9A000000FFFF,
+        0x00CF92000000FFFF,
+        0x00AF9A000000FFFF,
+        0x00CF92000000FFFF,
+        0x0000000000000000,
+        0x0000000000000000,
+    )
+    if gdt_values != expected_gdt:
+        fail("Kernel GDT fixed descriptors or TSS descriptor placeholder are invalid")
 
     idtr_offset, idtr_flags = file_offset_for_vaddr(idtr_address, 10)
     if idtr_flags & (PF_W | PF_X):
@@ -199,7 +240,8 @@ def main() -> None:
         f"Kernel ELF OK: {path} "
         f"(entry=0x{e_entry:016x}, PT_LOAD={len(load_segments)}, "
         f"initial-IDT={IDT_ENTRY_COUNT} valid gates, first instruction=LIDT, "
-        f"entry-stack={stack_size // 1024} KiB)"
+        f"entry-stack={stack_size // 1024} KiB, "
+        f"GDT=72 bytes, TSS={tss_size} bytes, IST=3x16 KiB)"
     )
 
 
