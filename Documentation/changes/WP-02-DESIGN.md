@@ -23,6 +23,13 @@ WP-02 does **not** implement external interrupt-controller setup, timer delivery
 
 The WP-02 success condition is a real QEMU/OVMF boot reaching `ExceptionReady`, not completion of the first vertical slice or a claim that Ferrum is a complete OS.
 
+
+## 1.1 Handoff clarification for implementation
+
+The Limine bootloader transfers control to the Kernel ELF entry point; it does not construct or pass Ferrum's normalized `BootContract`. The Limine Adapter is Kernel code in `boot::limine` and runs only after the Assembly entry has established a safe stack and initial exception path and called Rust. The Rust entry invokes the existing `boot::publish_from_limine_requests(None)` API, which reads the retained Limine request responses, normalizes them, validates the contract, and publishes the immutable Kernel-facing value. The `None` physical-range argument is appropriate while the publication slot remains inside the Kernel image range already reserved by WP-01.
+
+Accordingly, the Assembly-to-Rust entry ABI carries **no Boot Contract pointer and no bootloader arguments**. Its exact no-argument System V ABI is specified in the WP-02 implementation design. This clarifies the adapter boundary; it does not change the accepted Limine-independent Boot Contract or the strict Adapter ownership rule.
+
 ## 2. Accepted decision register
 
 The following decisions are owner-approved as one coherent WP-02 design set. Their identifiers are local to this work-package record; they are not new ADR numbers.
@@ -81,11 +88,11 @@ The following decisions are owner-approved as one coherent WP-02 design set. The
 
 ## 3. Required initialization sequence
 
-1. Limine/boot adapter completes its WP-01 responsibilities and transfers to the dedicated Assembly entry using the documented handoff.
-2. Assembly validates the pre-Rust invariants it can safely establish, disables maskable interrupts, stabilizes the minimal CPU state, and switches to the Kernel-owned Entry Stack.
-3. Assembly installs the minimum GDT/TSS/IDT state required for safe Rust execution and an initial exception path.
-4. Assembly calls the Rust entry using the documented target ABI and bounded handoff arguments.
-5. Rust validates the normalized immutable Boot Contract and the remaining mandatory CPU state/features.
+1. Limine transfers control directly to the Kernel ELF Assembly entry; it does not pass a normalized Boot Contract pointer.
+2. Assembly loads the initial IDT, disables maskable interrupts, stabilizes the minimal CPU state, and switches to the Kernel-owned Entry Stack.
+3. Assembly installs the Kernel GDT/TSS and final exception/IST state required for safe Rust execution.
+4. Assembly calls the no-argument Rust entry using the documented target ABI.
+5. Rust invokes the in-Kernel Limine Adapter through `boot::publish_from_limine_requests(None)`, which constructs, validates, and immutably publishes the normalized Boot Contract; Rust then validates remaining mandatory CPU state/features.
 6. Rust establishes final Kernel-owned GDT/TSS/IDT and CPU data/GS state.
 7. Rust verifies selected IST configuration and required exception/NMI handlers.
 8. Early diagnostics and terminal panic path are confirmed usable.
