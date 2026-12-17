@@ -1,9 +1,23 @@
 # Ferrum Kernel
 
-Ferrum is the name of the Kernel under development in this repository.
+Ferrum is the Kernel under development in this repository. This repository contains Kernel implementation work; it does not claim to provide a complete operating system.
 
-This repository contains the implementation of Ferrum Kernel. It does not claim to provide a complete operating system.
+## Start here
 
-Development takes place on the `dev` branch. The `main` branch is the stable repository baseline.
+- **Documentation:** [Documentation/README.md](Documentation/README.md)
+- **Build guide:** [Documentation/dev-tools/building.md](Documentation/dev-tools/building.md)
+- **Testing guide:** [Documentation/dev-tools/testing.md](Documentation/dev-tools/testing.md)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security policy:** [SECURITY.md](SECURITY.md)
 
-See [`Documentation/`](Documentation/README.md) for engineering documentation. The architecture and frozen contracts are maintained separately in [Ferrum-Project/Init-DR](https://github.com/Ferrum-Project/Init-DR).
+## Development status
+
+The repository is bootstrapped for WP-00. It currently contains a minimal Rust workspace and a no_std Kernel crate. Bootloader integration, Kernel entry, memory management, scheduling, capabilities, IPC, and Userspace execution are future work packages.
+
+The architecture baseline and frozen contracts are maintained separately in [Ferrum-Project/Init-DR](https://github.com/Ferrum-Project/Init-DR). Implementation changes must preserve those contracts.
+
+## Branch policy
+
+- `main` is the stable repository baseline.
+- `dev` is the active integration branch.
+- Work-package changes should be developed on focused branches and reviewed into `dev`.
