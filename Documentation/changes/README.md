@@ -9,7 +9,7 @@ For implementation changes:
 - record failure and rollback behavior;
 - list deferred items.
 
-A change that alters a frozen contract must be proposed and reviewed in Init-DR before the implementation is changed.
+A change that alters a frozen contract must be proposed and reviewed in Documentation/architecture/ before the implementation is changed.
 
 ## Work-package records
 
