@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the structural ELF contract for the x86_64 Ferrum Kernel image."""
+"""Validate the structural ELF and first-instruction IDT contract."""
 
 from __future__ import annotations
 
@@ -11,6 +11,9 @@ PT_LOAD = 1
 PF_X = 1
 PF_W = 2
 KERNEL_MIN_VADDR = 0xFFFFFFFF80000000
+IDT_ENTRY_COUNT = 256
+IDT_ENTRY_SIZE = 16
+IDT_SIZE = IDT_ENTRY_COUNT * IDT_ENTRY_SIZE
 
 
 def fail(message: str) -> None:
@@ -38,20 +41,26 @@ def main() -> None:
 
     e_entry = struct.unpack_from("<Q", data, 24)[0]
     e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
 
     if e_phentsize < 56 or e_phnum == 0:
         fail("invalid or empty program-header table")
-    table_end = e_phoff + e_phentsize * e_phnum
-    if table_end > len(data):
-        fail("program-header table extends beyond the file")
+    if e_shentsize < 64 or e_shnum == 0:
+        fail("invalid or empty section-header table")
 
-    load_segments: list[tuple[int, int, int, int]] = []
+    ph_end = e_phoff + e_phentsize * e_phnum
+    sh_end = e_shoff + e_shentsize * e_shnum
+    if ph_end > len(data) or sh_end > len(data):
+        fail("ELF header table extends beyond the file")
+
+    load_segments: list[tuple[int, int, int, int, int]] = []
     executable_entry_found = False
 
     for index in range(e_phnum):
         offset = e_phoff + index * e_phentsize
-        p_type, p_flags, _p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = (
+        p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = (
             struct.unpack_from("<IIQQQQQQ", data, offset)
         )
         if p_type != PT_LOAD:
@@ -65,6 +74,8 @@ def main() -> None:
             fail(f"PT_LOAD {index} is writable and executable")
         if p_align < 0x1000:
             fail(f"PT_LOAD {index} alignment is smaller than 4 KiB")
+        if p_offset + p_filesz > len(data):
+            fail(f"PT_LOAD {index} file range extends beyond the ELF")
 
         end = p_vaddr + p_memsz
         if end < p_vaddr:
@@ -72,16 +83,109 @@ def main() -> None:
         if p_flags & PF_X and p_vaddr <= e_entry < end:
             executable_entry_found = True
 
-        load_segments.append((p_vaddr, end, p_flags, p_align))
+        load_segments.append((p_vaddr, end, p_flags, p_offset, p_filesz))
 
     if not load_segments:
         fail("no PT_LOAD segments found")
     if not executable_entry_found:
         fail("ELF entry point is not inside an executable PT_LOAD segment")
+    if e_entry != KERNEL_MIN_VADDR:
+        fail(f"entry must equal the initial-IDT fixed base 0x{KERNEL_MIN_VADDR:016x}")
+
+    def file_offset_for_vaddr(address: int, size: int) -> tuple[int, int]:
+        for start, end, flags, offset, file_size in load_segments:
+            if start <= address and address + size <= end:
+                relative = address - start
+                if relative + size > file_size:
+                    fail(f"virtual range 0x{address:x} is not file-backed")
+                return offset + relative, flags
+        fail(f"virtual range 0x{address:x} is not in a PT_LOAD segment")
+
+    def read_symbol_table() -> dict[str, tuple[int, int]]:
+        symbols: dict[str, tuple[int, int]] = {}
+        for index in range(e_shnum):
+            sh_offset = e_shoff + index * e_shentsize
+            (
+                _name, sh_type, _flags, _addr, offset, size, link, _info,
+                _align, entsize,
+            ) = struct.unpack_from("<IIQQQQIIQQ", data, sh_offset)
+            if sh_type != 2:  # SHT_SYMTAB
+                continue
+            if entsize < 24 or link >= e_shnum:
+                fail("malformed ELF symbol table")
+            str_header = e_shoff + link * e_shentsize
+            str_offset, str_size = struct.unpack_from("<QQ", data, str_header + 24)
+            strings = data[str_offset : str_offset + str_size]
+            if len(strings) != str_size or offset + size > len(data):
+                fail("symbol or string table extends beyond the ELF")
+            for pos in range(offset, offset + size, entsize):
+                name_off, _info, _other, _shndx, value, sym_size = struct.unpack_from(
+                    "<IBBHQQ", data, pos
+                )
+                if name_off >= len(strings):
+                    continue
+                end = strings.find(b"\0", name_off)
+                if end < 0:
+                    continue
+                name = strings[name_off:end].decode("ascii", errors="ignore")
+                if name:
+                    symbols[name] = (value, sym_size)
+        return symbols
+
+    symbols = read_symbol_table()
+    for required in ("_start", "_early_idt", "_early_idtr"):
+        if required not in symbols:
+            fail(f"required symbol {required} is missing")
+
+    start, _ = symbols["_start"]
+    idt_address, idt_symbol_size = symbols["_early_idt"]
+    idtr_address, idtr_symbol_size = symbols["_early_idtr"]
+
+    if start != KERNEL_MIN_VADDR or start != e_entry:
+        fail("_start does not match the ELF entry and fixed higher-half base")
+    if idt_symbol_size != IDT_SIZE:
+        fail(f"initial IDT symbol must be exactly {IDT_SIZE} bytes")
+    if idtr_symbol_size != 10:
+        fail("initial IDTR pseudo-descriptor must be exactly 10 bytes")
+
+    entry_offset, entry_flags = file_offset_for_vaddr(start, 3)
+    if not entry_flags & PF_X:
+        fail("entry instruction is not in an executable segment")
+    if data[entry_offset : entry_offset + 3] != b"\x0f\x01\x1d":
+        fail("first instruction at _start is not RIP-relative LIDT")
+
+    idtr_offset, idtr_flags = file_offset_for_vaddr(idtr_address, 10)
+    if idtr_flags & (PF_W | PF_X):
+        fail("initial IDTR must reside in read-only, non-executable memory")
+    idtr_limit, idtr_base = struct.unpack_from("<HQ", data, idtr_offset)
+    if idtr_limit != IDT_SIZE - 1 or idtr_base != idt_address:
+        fail("initial IDTR limit/base does not describe the complete initial IDT")
+
+    idt_offset, idt_flags = file_offset_for_vaddr(idt_address, IDT_SIZE)
+    if idt_flags & (PF_W | PF_X):
+        fail("initial IDT must reside in read-only, non-executable memory")
+
+    expected_gate = struct.pack(
+        "<HHBBHI",
+        0x0000,       # offset[15:0] for 0xffffffff80000000
+        0x0028,       # Limine x86-64 long-mode code selector
+        0x00,         # IST disabled until TSS is installed
+        0x8E,         # Present, DPL 0, 64-bit interrupt gate
+        0x8000,       # offset[31:16]
+        0xFFFFFFFF,   # offset[63:32]
+    ) + struct.pack("<I", 0)
+    if len(expected_gate) != IDT_ENTRY_SIZE:
+        fail("internal IDT gate validation size error")
+    for vector in range(IDT_ENTRY_COUNT):
+        actual = data[idt_offset + vector * IDT_ENTRY_SIZE :
+                      idt_offset + (vector + 1) * IDT_ENTRY_SIZE]
+        if actual != expected_gate:
+            fail(f"initial IDT vector {vector} has an invalid gate")
 
     print(
         f"Kernel ELF OK: {path} "
-        f"(entry=0x{e_entry:016x}, PT_LOAD={len(load_segments)})"
+        f"(entry=0x{e_entry:016x}, PT_LOAD={len(load_segments)}, "
+        f"initial-IDT={IDT_ENTRY_COUNT} valid gates, first instruction=LIDT)"
     )
 
 
