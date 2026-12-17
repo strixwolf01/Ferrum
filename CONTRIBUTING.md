@@ -2,7 +2,7 @@
 
 ## Scope and terminology
 
-This repository contains the implementation of Ferrum Kernel. It is not a claim that a complete operating system is available. Architecture decisions and normative contracts are maintained in [Ferrum-Project/Init-DR](https://github.com/Ferrum-Project/Init-DR).
+This repository contains the implementation of Ferrum Kernel. It is not a claim that a complete operating system is available. Architecture decisions and normative contracts are maintained in this repository under [Documentation/architecture/](Documentation/architecture/README.md).
 
 ## Branch policy
 
