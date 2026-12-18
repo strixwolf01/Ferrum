@@ -61,7 +61,7 @@ pub struct SchedulerStats {
 
 #[derive(Clone, Copy)]
 struct RunQueue {
-    ring: [u16; MAX_RUN_QUEUE],
+    ring: [ThreadId; MAX_RUN_QUEUE],
     head: usize,
     tail: usize,
     len: usize,
@@ -70,24 +70,27 @@ struct RunQueue {
 impl RunQueue {
     const fn new() -> Self {
         Self {
-            ring: [0; MAX_RUN_QUEUE],
+            ring: [ThreadId {
+                slot_idx: 0,
+                generation: 0,
+            }; MAX_RUN_QUEUE],
             head: 0,
             tail: 0,
             len: 0,
         }
     }
 
-    fn push(&mut self, slot_idx: u16) -> Result<(), SchedError> {
+    fn push(&mut self, id: ThreadId) -> Result<(), SchedError> {
         if self.len >= MAX_RUN_QUEUE {
             return Err(SchedError::RunQueueFull);
         }
-        self.ring[self.tail] = slot_idx;
+        self.ring[self.tail] = id;
         self.tail = (self.tail + 1) % MAX_RUN_QUEUE;
         self.len += 1;
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<u16> {
+    fn pop(&mut self) -> Option<ThreadId> {
         if self.len == 0 {
             return None;
         }
@@ -136,10 +139,10 @@ impl SchedulerInner {
         self.queues[0].len + self.queues[1].len + self.queues[2].len
     }
 
-    fn pop_highest_priority(&mut self) -> Option<u16> {
+    fn pop_highest_priority(&mut self) -> Option<ThreadId> {
         for q in &mut self.queues {
-            if let Some(idx) = q.pop() {
-                return Some(idx);
+            if let Some(id) = q.pop() {
+                return Some(id);
             }
         }
         None
@@ -251,7 +254,35 @@ impl Scheduler {
                 return Err(SchedError::NotInitialized);
             }
             let prio = slots[idx].effective_priority as usize;
-            sched.queues[prio].push(idx as u16)?;
+            sched.queues[prio].push(id)?;
+            slots[idx].enqueued = true;
+            slots[idx].wait_ticks = 0;
+            Ok(())
+        })?
+    }
+
+    /// Transactional startup commit helper: preflights `Scheduler` readiness and
+    /// Run Queue capacity BEFORE transitioning `Initialized -> Ready` and enqueueing.
+    pub(crate) fn commit_initialized_thread(
+        &self,
+        threads: &ThreadManager,
+        id: ThreadId,
+    ) -> Result<(), SchedError> {
+        threads.with_slots(|slots| {
+            let idx = ThreadManager::validate_slot(slots, id)?;
+            if slots[idx].state != ThreadState::Initialized || slots[idx].enqueued {
+                return Err(SchedError::NotReady);
+            }
+            let mut sched = self.inner.try_lock()?;
+            if !sched.initialized {
+                return Err(SchedError::NotInitialized);
+            }
+            let prio = slots[idx].effective_priority as usize;
+            if sched.queues[prio].len >= MAX_RUN_QUEUE {
+                return Err(SchedError::RunQueueFull);
+            }
+            slots[idx].state = ThreadState::Ready;
+            sched.queues[prio].push(id)?;
             slots[idx].enqueued = true;
             slots[idx].wait_ticks = 0;
             Ok(())
@@ -275,7 +306,11 @@ impl Scheduler {
             return Err(SchedError::NotInitialized);
         }
         let prio = slots[idx].effective_priority as usize;
-        sched.queues[prio].push(idx as u16)?;
+        let id = ThreadId {
+            slot_idx: idx as u16,
+            generation: slots[idx].generation,
+        };
+        sched.queues[prio].push(id)?;
         slots[idx].enqueued = true;
         slots[idx].wait_ticks = 0;
         Ok(())
@@ -321,12 +356,12 @@ impl Scheduler {
             }
             let count = sched.queues[q_idx].len;
             for _ in 0..count {
-                if let Some(id_u16) = sched.queues[q_idx].pop() {
-                    if promoted.contains(&id_u16) {
-                        let _ = sched.queues[0].push(id_u16);
+                if let Some(cand_id) = sched.queues[q_idx].pop() {
+                    if promoted.contains(&cand_id.slot_idx) {
+                        let _ = sched.queues[0].push(cand_id);
                         sched.stats.aging_promotions += 1;
                     } else {
-                        let _ = sched.queues[q_idx].push(id_u16);
+                        let _ = sched.queues[q_idx].push(cand_id);
                     }
                 }
             }
@@ -367,14 +402,16 @@ impl Scheduler {
             Self::apply_aging(&mut sched, slots);
 
             let prev_id = sched.current;
-            // Pick next runnable Thread (skipping any non-Ready/stale entry defensively).
+            // Pick next runnable Thread, validating BOTH `slot_idx` and `generation`
+            // so a stale Run Queue entry can never match a reused Thread slot.
             let mut next_idx: Option<usize> = None;
-            while let Some(cand) = sched.pop_highest_priority() {
-                let c = cand as usize;
-                slots[c].enqueued = false;
-                if slots[c].state == ThreadState::Ready {
-                    next_idx = Some(c);
-                    break;
+            while let Some(cand_id) = sched.pop_highest_priority() {
+                if let Ok(c) = ThreadManager::validate_slot(slots, cand_id) {
+                    slots[c].enqueued = false;
+                    if slots[c].state == ThreadState::Ready {
+                        next_idx = Some(c);
+                        break;
+                    }
                 }
             }
 
@@ -401,7 +438,7 @@ impl Scheduler {
                             slots[c_idx].effective_priority = slots[c_idx].base_priority;
                             slots[c_idx].wait_ticks = 0;
                             let prio = slots[c_idx].effective_priority as usize;
-                            sched.queues[prio].push(c_idx as u16)?;
+                            sched.queues[prio].push(cur)?;
                             slots[c_idx].enqueued = true;
                         }
                     }
@@ -523,15 +560,16 @@ impl Scheduler {
                 t_slots[c_idx].wait_binding = Some(WaitBinding { queue_addr, token });
                 t_slots[c_idx].last_wait_outcome = None;
 
-                // Select next runnable thread (or Idle).
+                // Select next runnable thread (or Idle), validating full generation.
                 Self::apply_aging(&mut sched, t_slots);
                 let mut next_idx: Option<usize> = None;
-                while let Some(cand) = sched.pop_highest_priority() {
-                    let c = cand as usize;
-                    t_slots[c].enqueued = false;
-                    if t_slots[c].state == ThreadState::Ready {
-                        next_idx = Some(c);
-                        break;
+                while let Some(cand_id) = sched.pop_highest_priority() {
+                    if let Ok(c) = ThreadManager::validate_slot(t_slots, cand_id) {
+                        t_slots[c].enqueued = false;
+                        if t_slots[c].state == ThreadState::Ready {
+                            next_idx = Some(c);
+                            break;
+                        }
                     }
                 }
                 let next_rsp = if let Some(n_idx) = next_idx {
@@ -560,7 +598,8 @@ impl Scheduler {
     }
 
     /// Wakes the oldest `Waiting` waiter in FIFO order (`WAIT_QUEUE -> THREAD -> SCHEDULER`),
-    /// transitioning any bound `Blocked` Thread to `Ready` and enqueueing it at most once.
+    /// transitioning any bound `Blocked` Thread to `Ready` BEFORE committing the `WaitSlot`
+    /// transition so a Thread/Scheduler failure never strands a `Blocked` Thread.
     pub fn wake_one_waiter(
         &self,
         threads: &ThreadManager,
@@ -578,8 +617,6 @@ impl Scheduler {
             let Some(w_idx) = oldest_idx else {
                 return Ok(false);
             };
-            wq.slots[w_idx].state = WaitState::Woken;
-            wq.active_waiters -= 1;
             let waiter = wq.slots[w_idx].waiter_thread;
             if let Some((slot_idx, generation)) = waiter {
                 self.wake_bound_thread_locked(
@@ -591,11 +628,14 @@ impl Scheduler {
                     WaitOutcome::Woken,
                 )?;
             }
+            wq.slots[w_idx].state = WaitState::Woken;
+            wq.active_waiters -= 1;
             Ok(true)
         })?
     }
 
-    /// Cancels `token` (`Waiting -> Cancelled`) and wakes its bound `Blocked` Thread if any.
+    /// Cancels `token` (`Waiting -> Cancelled`) failure-atomically (`WAIT_QUEUE -> THREAD -> SCHEDULER`):
+    /// wakes any bound `Blocked` Thread BEFORE mutating the `WaitSlot`.
     pub fn cancel_waiter(
         &self,
         threads: &ThreadManager,
@@ -607,8 +647,6 @@ impl Scheduler {
             if wq.slots[w_idx].state != WaitState::Waiting {
                 return Err(SchedError::Sync(SyncError::InvalidWaitTransition));
             }
-            wq.slots[w_idx].state = WaitState::Cancelled;
-            wq.active_waiters -= 1;
             let waiter = wq.slots[w_idx].waiter_thread;
             if let Some((slot_idx, generation)) = waiter {
                 self.wake_bound_thread_locked(
@@ -620,12 +658,14 @@ impl Scheduler {
                     WaitOutcome::Cancelled,
                 )?;
             }
+            wq.slots[w_idx].state = WaitState::Cancelled;
+            wq.active_waiters -= 1;
             Ok(())
         })?
     }
 
     /// Expires all `Waiting` waiters with `deadline_ns <= now_ns` (`Waiting -> TimedOut`)
-    /// and wakes their bound `Blocked` Threads.
+    /// failure-atomically: wakes each bound `Blocked` Thread BEFORE mutating its `WaitSlot`.
     pub fn expire_wait_deadlines(
         &self,
         threads: &ThreadManager,
@@ -639,9 +679,6 @@ impl Scheduler {
                     && let Some(dl) = wq.slots[idx].deadline_ns
                     && now_ns >= dl
                 {
-                    wq.slots[idx].state = WaitState::TimedOut;
-                    wq.active_waiters -= 1;
-                    expired += 1;
                     if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread {
                         self.wake_bound_thread_locked(
                             threads,
@@ -652,9 +689,69 @@ impl Scheduler {
                             WaitOutcome::TimedOut,
                         )?;
                     }
+                    wq.slots[idx].state = WaitState::TimedOut;
+                    wq.active_waiters -= 1;
+                    expired += 1;
                 }
             }
             Ok(expired)
+        })?
+    }
+
+    /// Terminates a Thread during `Process` exit, cancelling any bound `WaitQueue`
+    /// registration if `Blocked`, transitioning `Allocated|Initialized|Ready|Blocked -> Exited`,
+    /// and marking `Running -> Exiting` (completed to `Exited` at the next safe switch).
+    pub(crate) fn terminate_thread_with_wait_queues(
+        &self,
+        threads: &ThreadManager,
+        queues: &[&WaitQueue],
+        id: ThreadId,
+        exit_code: i32,
+    ) -> Result<ThreadState, SchedError> {
+        let binding = threads.with_slots(|slots| {
+            let idx = ThreadManager::validate_slot(slots, id)?;
+            Ok::<Option<WaitBinding>, ThreadError>(slots[idx].wait_binding)
+        })??;
+
+        if let Some(wb) = binding
+            && let Some(q) = queues
+                .iter()
+                .find(|q| (**q as *const WaitQueue as usize) == wb.queue_addr)
+        {
+            let _ = q.with_locked_inner(|wq| {
+                if let Ok(w_idx) = wq.validate_slot(wb.token) {
+                    if wq.slots[w_idx].state == WaitState::Waiting {
+                        wq.active_waiters -= 1;
+                    }
+                    wq.retire_slot(w_idx);
+                }
+            });
+        }
+
+        threads.with_slots(|slots| {
+            let idx = ThreadManager::validate_slot(slots, id)?;
+            match slots[idx].state {
+                ThreadState::Exited => Ok(ThreadState::Exited),
+                ThreadState::Running => {
+                    slots[idx].state = ThreadState::Exiting;
+                    slots[idx].exit_code = Some(exit_code);
+                    Ok(ThreadState::Exiting)
+                }
+                ThreadState::Exiting => Ok(ThreadState::Exiting),
+                ThreadState::Allocated
+                | ThreadState::Initialized
+                | ThreadState::Ready
+                | ThreadState::Blocked => {
+                    slots[idx].wait_binding = None;
+                    slots[idx].enqueued = false;
+                    slots[idx].exit_code = Some(exit_code);
+                    slots[idx].state = ThreadState::Exited;
+                    Ok(ThreadState::Exited)
+                }
+                ThreadState::Empty | ThreadState::Retired => {
+                    Err(SchedError::Thread(ThreadError::StaleThread))
+                }
+            }
         })?
     }
 
@@ -665,12 +762,21 @@ impl Scheduler {
         outcome: WaitOutcome,
     ) -> Result<(), SchedError> {
         threads.with_slots(|slots| {
-            let idx = ThreadManager::validate_slot(slots, id)?;
+            let idx = match ThreadManager::validate_slot(slots, id) {
+                Ok(i) => i,
+                Err(ThreadError::StaleThread) => return Ok(()),
+                Err(e) => return Err(SchedError::Thread(e)),
+            };
             if slots[idx].state == ThreadState::Blocked {
                 slots[idx].last_wait_outcome = Some(outcome);
                 slots[idx].wait_binding = None;
                 slots[idx].state = ThreadState::Ready;
-                self.enqueue_ready_with_slots(slots, idx)?;
+                if let Err(e) = self.enqueue_ready_with_slots(slots, idx) {
+                    // Roll back Thread state on Scheduler failure so `Blocked` and `WaitSlot` stay consistent!
+                    slots[idx].state = ThreadState::Blocked;
+                    slots[idx].last_wait_outcome = None;
+                    return Err(e);
+                }
             }
             Ok(())
         })?

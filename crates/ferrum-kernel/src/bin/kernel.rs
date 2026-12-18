@@ -261,16 +261,23 @@ pub extern "C" fn ferrum_irq_maybe_preempt(
     if (frame.rflags & (1 << 9)) == 0 {
         return;
     }
-    if !KERNEL_SCHEDULER.is_active() || !KERNEL_SCHEDULER.take_reschedule_pending() {
+    if !KERNEL_SCHEDULER.is_active() || !KERNEL_SCHEDULER.reschedule_pending() {
         return;
     }
-    if let Ok(Some((prev_rsp_ptr, next_rsp))) =
-        KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, true, ThreadState::Ready)
-    {
-        // SAFETY: `IF=0`, no locks held (`check_may_schedule()` passed), and both contexts
-        // point to valid kernel stacks.
-        unsafe {
-            ferrum_context_switch(prev_rsp_ptr, next_rsp);
+    match KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, true, ThreadState::Ready) {
+        Ok(Some((prev_rsp_ptr, next_rsp))) => {
+            let _ = KERNEL_SCHEDULER.take_reschedule_pending();
+            // SAFETY: `IF=0`, no locks held (`check_may_schedule()` passed), and both contexts
+            // point to valid kernel stacks.
+            unsafe {
+                ferrum_context_switch(prev_rsp_ptr, next_rsp);
+            }
+        }
+        Ok(None) => {
+            let _ = KERNEL_SCHEDULER.take_reschedule_pending();
+        }
+        Err(_) => {
+            // Preserve `reschedule_pending` when scheduling is deferred (e.g., lock held or preempt disabled).
         }
     }
 }
@@ -278,12 +285,15 @@ pub extern "C" fn ferrum_irq_maybe_preempt(
 #[cfg(feature = "test-wp08-sched")]
 #[unsafe(naked)]
 unsafe extern "C" fn ferrum_thread_trampoline() -> ! {
+    // Entered via `ret` from `ferrum_context_switch` with `RSP = stack_top - 8`
+    // (`RSP % 16 == 8`, exact System V AMD64 entry alignment). Tail-jumping (`jmp`)
+    // preserves `RSP % 16 == 8` at entry to `ferrum_thread_trampoline_rust`.
     core::arch::naked_asm!(
         "mov rdi, r12",
         "mov rsi, r13",
         "mov rdx, r14",
         "mov rcx, r15",
-        "call {entry}",
+        "jmp {entry}",
         entry = sym ferrum_thread_trampoline_rust,
     );
 }
@@ -1058,13 +1068,16 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     {
         use core::sync::atomic::{AtomicUsize, Ordering as AtOrd};
         use ferrum_kernel::arch::x86_64::context::ferrum_context_switch;
-        use ferrum_kernel::cap::RevocationAuthority;
-        use ferrum_kernel::domain::{DomainKind, DomainManager};
-        use ferrum_kernel::proc::ProcessManager;
+        use ferrum_kernel::cap::{
+            CapError, CapScope, RIGHT_READ, RIGHT_USE, ResourceIdentity, ResourceKind,
+            ResourceRights, RevocationAuthority,
+        };
+        use ferrum_kernel::domain::{DomainError, DomainKind, DomainManager};
+        use ferrum_kernel::proc::{ProcessManager, ProcessState};
         use ferrum_kernel::sched::{KERNEL_SCHEDULER, KERNEL_THREADS, WaitBlockResult};
         use ferrum_kernel::sync::{WaitOutcome, WaitQueue};
         use ferrum_kernel::thread::{
-            KernelStackDescriptor, ThreadAddressSpace, ThreadPriority, ThreadState,
+            KernelStackDescriptor, ThreadAddressSpace, ThreadError, ThreadPriority, ThreadState,
         };
 
         #[repr(C, align(16))]
@@ -1072,6 +1085,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
 
         static mut STACK_A: AlignedStack = AlignedStack([0; 16 * 1024]);
         static mut STACK_B: AlignedStack = AlignedStack([0; 16 * 1024]);
+        static mut STACK_P: AlignedStack = AlignedStack([0; 16 * 1024]);
         static WP08_WAITQ: WaitQueue = WaitQueue::new();
         static WORKER_A_STAGE: AtomicUsize = AtomicUsize::new(0);
         static WORKER_B_STAGE: AtomicUsize = AtomicUsize::new(0);
@@ -1150,40 +1164,54 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             22
         }
 
+        fn user_dummy(_arg: usize) -> i32 {
+            0
+        }
+
         KERNEL_SCHEDULER.init().expect("init scheduler");
-        let _kw = WP08_DOMAINS
+
+        // 1. KernelWorker isolation + Domain identity separation checks.
+        let kw = WP08_DOMAINS
             .create_kernel_worker_context()
             .expect("kernel worker ctx");
-        let pid = WP08_PROCS.begin_create(1).expect("begin proc");
-        WP08_PROCS.initialize_process(pid).expect("init proc");
-        let dom = WP08_DOMAINS
-            .create_domain(DomainKind::User, Some(0))
-            .expect("create domain");
-        WP08_PROCS
-            .attach_domain(&WP08_DOMAINS, pid, dom)
-            .expect("attach domain");
+        let dom_a = WP08_DOMAINS
+            .create_domain(DomainKind::User, None)
+            .expect("create dom_a");
+        let dom_b = WP08_DOMAINS
+            .create_domain(DomainKind::User, None)
+            .expect("create dom_b");
+        let res = ResourceIdentity {
+            kind: ResourceKind::Channel,
+            id: 77,
+            generation: 1,
+        };
+        let rights =
+            ResourceRights::new(ResourceKind::Channel, RIGHT_USE | RIGHT_READ).expect("rights");
+        let (h_a, _c_a) = WP08_DOMAINS
+            .grant_root(&WP08_REV, dom_a, res, rights, CapScope::Full)
+            .expect("grant dom_a");
+        if WP08_DOMAINS.lookup_lease(dom_b, h_a) != Err(DomainError::Cap(CapError::WrongDomain)) {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 cross-domain handle accepted");
+        }
+        if KERNEL_THREADS.allocate_thread(&WP08_DOMAINS, dom_a, None, ThreadPriority::Normal)
+            != Err(ThreadError::IncompatibleDomainKind)
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 kernel worker allowed user domain");
+        }
 
+        // 2. Allocate both real Kernel worker Threads under `kw.domain_id` (`KernelWorker`).
         let ta = KERNEL_THREADS
-            .allocate_thread(
-                &WP08_DOMAINS,
-                dom,
-                Some(pid.as_process_ref()),
-                ThreadPriority::Normal,
-            )
+            .allocate_thread(&WP08_DOMAINS, kw.domain_id, None, ThreadPriority::Normal)
             .expect("alloc thread a");
         let tb = KERNEL_THREADS
-            .allocate_thread(
-                &WP08_DOMAINS,
-                dom,
-                Some(pid.as_process_ref()),
-                ThreadPriority::Normal,
-            )
+            .allocate_thread(&WP08_DOMAINS, kw.domain_id, None, ThreadPriority::Normal)
             .expect("alloc thread b");
 
-        let (bot_a, top_a, bot_b, top_b) = {
+        let (bot_a, top_a, bot_b, top_b, bot_p, top_p) = {
             let pa = core::ptr::addr_of!(STACK_A) as usize;
             let pb = core::ptr::addr_of!(STACK_B) as usize;
-            (pa, pa + 16 * 1024, pb, pb + 16 * 1024)
+            let pp = core::ptr::addr_of!(STACK_P) as usize;
+            (pa, pa + 16 * 1024, pb, pb + 16 * 1024, pp, pp + 16 * 1024)
         };
         KERNEL_THREADS
             .initialize_thread(
@@ -1214,16 +1242,11 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             )
             .expect("init b");
 
-        WP08_PROCS
-            .attach_thread(&KERNEL_THREADS, pid, ta)
-            .expect("attach a");
-        WP08_PROCS
-            .attach_thread(&KERNEL_THREADS, pid, tb)
-            .expect("attach b");
-        WP08_PROCS
-            .commit_process(&WP08_DOMAINS, &KERNEL_THREADS, &KERNEL_SCHEDULER, pid)
-            .expect("commit proc");
+        KERNEL_THREADS.mark_ready(ta).expect("mark a ready");
         KERNEL_THREADS.mark_ready(tb).expect("mark b ready");
+        KERNEL_SCHEDULER
+            .enqueue_ready(&KERNEL_THREADS, ta)
+            .expect("enqueue a");
         KERNEL_SCHEDULER
             .enqueue_ready(&KERNEL_THREADS, tb)
             .expect("enqueue b");
@@ -1271,11 +1294,54 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if stats.context_switches < 3 || stats.timer_preemptions == 0 {
             emit_fatal_and_halt(EVENT_STAGE, b"wp08 insufficient real switches");
         }
+        // 3. Staged Process lifecycle + termination after Thread stop.
+        let pid = WP08_PROCS.begin_create(1).expect("begin proc");
+        WP08_PROCS.initialize_process(pid).expect("init proc");
+        WP08_PROCS
+            .attach_domain(&WP08_DOMAINS, pid, dom_b)
+            .expect("attach dom_b");
+        let tp = KERNEL_THREADS
+            .allocate_thread(
+                &WP08_DOMAINS,
+                dom_b,
+                Some(pid.as_process_ref()),
+                ThreadPriority::Normal,
+            )
+            .expect("alloc proc thread");
+        KERNEL_THREADS
+            .initialize_thread(
+                tp,
+                KernelStackDescriptor {
+                    bottom: bot_p,
+                    top: top_p,
+                    backing: None,
+                },
+                ferrum_thread_trampoline,
+                user_dummy,
+                0,
+                ThreadAddressSpace::KernelOnly,
+            )
+            .expect("init proc thread");
+        WP08_PROCS
+            .attach_thread(&KERNEL_THREADS, pid, tp)
+            .expect("attach proc thread");
+        WP08_PROCS
+            .commit_process(&WP08_DOMAINS, &KERNEL_THREADS, &KERNEL_SCHEDULER, pid)
+            .expect("commit proc");
+
         let exit_status = WP08_PROCS
-            .exit_process(&WP08_DOMAINS, &KERNEL_THREADS, &WP08_REV, pid, 0)
+            .exit_process(
+                &WP08_DOMAINS,
+                &KERNEL_THREADS,
+                &KERNEL_SCHEDULER,
+                &WP08_REV,
+                &[&WP08_WAITQ],
+                pid,
+                0,
+            )
             .expect("exit proc");
-        if !exit_status.domains_reclaimed {
-            emit_fatal_and_halt(EVENT_STAGE, b"wp08 domain not reclaimed");
+        if exit_status.state != ProcessState::Exited || !exit_status.domains_reclaimed {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 process not exited/reclaimed");
         }
         emit_info(b"Wp08SchedVerified");
     }

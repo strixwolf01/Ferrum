@@ -59,27 +59,28 @@ fn wp08_process_staged_creation_rollback_quarantine_and_exit() {
         procs.commit_process(&domains, &threads, &sched, p_bad),
         Err(ProcessError::MissingDomain)
     );
-    let d_bad = domains.create_domain(DomainKind::User, Some(0)).unwrap();
+    let d_bad = domains.create_domain(DomainKind::User, None).unwrap();
     procs.attach_domain(&domains, p_bad, d_bad).unwrap();
     assert_eq!(
         procs.commit_process(&domains, &threads, &sched, p_bad),
         Err(ProcessError::MissingInitialThread)
     );
 
-    // Rollback cleanly releases uncommitted domain.
-    procs
+    // Rollback cleanly releases uncommitted domain and returns rollback report.
+    let rb = procs
         .abort_creation(&domains, &threads, &rev, p_bad, false)
         .unwrap();
+    assert_eq!(rb.count, 0);
     assert_eq!(domains.domain_state(d_bad), Err(DomainError::StaleDomain));
     assert_eq!(procs.discover_ready(p_bad), Err(ProcessError::StaleProcess));
 
     // 2. Uncertain cleanup quarantines Process slot.
     let p_q = procs.begin_create(11).unwrap();
     procs.initialize_process(p_q).unwrap();
-    assert_eq!(
+    assert!(matches!(
         procs.abort_creation(&domains, &threads, &rev, p_q, true),
         Err(ProcessError::Quarantined)
-    );
+    ));
     assert_eq!(
         procs.exit_status(p_q).unwrap().state,
         ProcessState::Quarantined
@@ -88,7 +89,7 @@ fn wp08_process_staged_creation_rollback_quarantine_and_exit() {
     // 3. Full staged commit -> Ready -> exit distinct from external resource quiescence.
     let pid = procs.begin_create(42).unwrap();
     procs.initialize_process(pid).unwrap();
-    let dom = domains.create_domain(DomainKind::User, Some(0)).unwrap();
+    let dom = domains.create_domain(DomainKind::User, None).unwrap();
     procs.attach_domain(&domains, pid, dom).unwrap();
     let (_s_hold, stack) = boxed_stack();
     let tid = threads
@@ -133,7 +134,7 @@ fn wp08_process_staged_creation_rollback_quarantine_and_exit() {
     let lease = domains.lookup_lease(dom, h).unwrap();
 
     let status = procs
-        .exit_process(&domains, &threads, &rev, pid, 7)
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 7)
         .unwrap();
     assert_eq!(status.state, ProcessState::Exited);
     assert_eq!(status.exit_code, Some(7));
@@ -159,7 +160,9 @@ fn wp08_domain_admission_barrier_drain_and_kernel_worker_isolation() {
     procs.initialize_process(pid).unwrap();
     assert_eq!(
         procs.attach_domain(&domains, pid, kw.domain_id),
-        Err(ProcessError::Domain(DomainError::AdmissionClosed))
+        Err(ProcessError::Domain(
+            DomainError::UserAuthorityForbiddenForKernelWorker
+        ))
     );
 
     let dom = domains.create_domain(DomainKind::User, None).unwrap();
@@ -264,7 +267,7 @@ fn wp08_thread_lifecycle_stack_validation_join_and_generation_retirement() {
     assert_eq!(threads.join(tid), Ok(55));
     assert_eq!(threads.join(tid), Err(ThreadError::AlreadyJoined));
 
-    let _reclaimed = threads.reclaim_exited(tid).unwrap().unwrap();
+    let _reclaimed = threads.reclaim_exited(tid).unwrap().stack.unwrap();
     assert_eq!(threads.thread_state(tid), Err(ThreadError::StaleThread));
 
     // Generation exhaustion retires slot permanently.
@@ -474,4 +477,201 @@ fn wp08_waitqueue_lost_wakeup_races_fifo_and_timeouts() {
         Err(SchedError::Sync(SyncError::InvalidWaitTransition))
     );
     assert_eq!(wq.consume_outcome(tok2), Ok(Some(WaitOutcome::TimedOut)));
+}
+
+#[test]
+fn wp08_domain_identity_isolation_and_slot_reuse() {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+
+    let d_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let d_b = domains.create_domain(DomainKind::User, None).unwrap();
+    assert_ne!(d_a.domain_id(), d_b.domain_id());
+
+    let res = ResourceIdentity {
+        kind: ResourceKind::Channel,
+        id: 10,
+        generation: 1,
+    };
+    let rights = ResourceRights::new(ResourceKind::Channel, RIGHT_USE | RIGHT_READ).unwrap();
+    let (h_a, c_a) = domains
+        .grant_root(&rev, d_a, res, rights, CapScope::Full)
+        .unwrap();
+    let (h_b, _c_b) = domains
+        .grant_root(&rev, d_b, res, rights, CapScope::Full)
+        .unwrap();
+    // Both occupy slot 0, gen 1 in their respective tables, yet have distinct DomainIds!
+    assert_ne!(h_a.domain_id, h_b.domain_id);
+    assert_eq!(
+        domains.lookup_lease(d_b, h_a),
+        Err(DomainError::Cap(crate::cap::CapError::WrongDomain))
+    );
+    let lease_a = domains.lookup_lease(d_a, h_a).unwrap();
+    let Err((DomainError::Cap(crate::cap::CapError::WrongDomain), returned_lease)) =
+        domains.release_lease(&rev, d_b, lease_a)
+    else {
+        panic!("expected WrongDomain with returned lease");
+    };
+    // Clean up `d_a` and reuse its slot -> new `DomainId` rejects old tokens.
+    assert_eq!(domains.release_lease(&rev, d_a, returned_lease), Ok(false));
+    assert_eq!(domains.drain_and_close(&rev, d_a), Ok(DomainState::Closed));
+    domains.retire_closed_domain(d_a).unwrap();
+
+    let d_a2 = domains.create_domain(DomainKind::User, None).unwrap();
+    assert_ne!(d_a2.domain_id(), d_a.domain_id());
+    assert_eq!(
+        domains.lookup_lease(d_a2, h_a),
+        Err(DomainError::Cap(crate::cap::CapError::WrongDomain))
+    );
+    let _ = c_a;
+}
+
+#[test]
+fn wp08_ownership_invariants_exit_lifecycle_and_failure_atomicity() {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let procs = Box::new(ProcessManager::new());
+    let sched = Box::new(Scheduler::new());
+    let wq = Box::new(WaitQueue::new());
+
+    // 1. Transactional `commit_process` fails cleanly when Scheduler is uninitialized.
+    let p1 = procs.begin_create(1).unwrap();
+    procs.initialize_process(p1).unwrap();
+    let d1 = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, p1, d1).unwrap();
+
+    // Domain cannot attach to a second Process.
+    let p2 = procs.begin_create(2).unwrap();
+    procs.initialize_process(p2).unwrap();
+    assert_eq!(
+        procs.attach_domain(&domains, p2, d1),
+        Err(ProcessError::Domain(DomainError::AlreadyOwned))
+    );
+    // Kernel worker Thread rejected under User Domain.
+    assert_eq!(
+        threads.allocate_thread(&domains, d1, None, ThreadPriority::Normal),
+        Err(ThreadError::IncompatibleDomainKind)
+    );
+
+    let (_s1, st1) = boxed_stack();
+    let t1 = threads
+        .allocate_thread(
+            &domains,
+            d1,
+            Some(p1.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t1,
+            st1,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, p1, t1).unwrap();
+    // Cannot attach the same Thread twice.
+    assert_eq!(
+        procs.attach_thread(&threads, p1, t1),
+        Err(ProcessError::Thread(ThreadError::AlreadyAttached))
+    );
+
+    // `commit_process` with uninitialized Scheduler leaves Process `Initialized` and Thread `Initialized`.
+    assert_eq!(
+        procs.commit_process(&domains, &threads, &sched, p1),
+        Err(ProcessError::Sched(SchedError::NotInitialized))
+    );
+    assert_eq!(procs.discover_ready(p1), Err(ProcessError::NotReady));
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Initialized));
+
+    // `abort_creation` returns `ProcessRollbackReport` containing `t1`'s `KernelStackDescriptor`!
+    let rb = procs
+        .abort_creation(&domains, &threads, &rev, p2, false)
+        .unwrap();
+    assert_eq!(rb.count, 0);
+
+    // Now initialize Scheduler and commit `p1`.
+    sched.init().unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, p1)
+        .unwrap();
+    // Post-publication `attach_domain` / `attach_thread` rejected on `Ready` Process.
+    let d_extra = domains.create_domain(DomainKind::User, None).unwrap();
+    assert!(matches!(
+        procs.attach_domain(&domains, p1, d_extra),
+        Err(ProcessError::InvalidStateTransition { .. })
+    ));
+
+    // Dispatch `t1` to `Running`, then call `exit_process`:
+    // Process stays `Exiting` (and `domains_reclaimed == false`) while `t1` is still executing!
+    assert_eq!(
+        sched.step_dispatch_for_test(&threads, false, ThreadState::Ready),
+        Ok(Some(t1))
+    );
+    let st_exiting = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[&wq], p1, 9)
+        .unwrap();
+    assert_eq!(st_exiting.state, ProcessState::Exiting);
+    assert!(!st_exiting.domains_reclaimed);
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Exiting));
+
+    // Once `t1` leaves CPU at safe scheduling boundary (`prepare_switch -> Exited`),
+    // retrying `exit_process` transitions Process to `Exited` and reclaims `d1`.
+    assert_eq!(
+        sched.step_dispatch_for_test(&threads, false, ThreadState::Exited),
+        Ok(None)
+    );
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Exited));
+    let st_exited = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[&wq], p1, 9)
+        .unwrap();
+    assert_eq!(st_exited.state, ProcessState::Exited);
+    assert!(st_exited.domains_reclaimed);
+
+    // 2. WaitQueue wake failure atomicity: uninitialized Scheduler must NOT consume `WaitSlot`.
+    let sched_uninit = Box::new(Scheduler::new());
+    let wq2 = Box::new(WaitQueue::new());
+    let sched_ok = Box::new(Scheduler::new());
+    sched_ok.init().unwrap();
+    let kw = domains.create_kernel_worker_context().unwrap();
+    let (_sw, stw) = boxed_stack();
+    let tw = threads
+        .allocate_thread(&domains, kw.domain_id, None, ThreadPriority::Normal)
+        .unwrap();
+    threads
+        .initialize_thread(
+            tw,
+            stw,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads.mark_ready(tw).unwrap();
+    sched_ok.enqueue_ready(&threads, tw).unwrap();
+    assert_eq!(
+        sched_ok.step_dispatch_for_test(&threads, false, ThreadState::Ready),
+        Ok(Some(tw))
+    );
+    let tok_w = wq2.register_waiter().unwrap();
+    assert!(matches!(
+        sched_ok.prepare_block_on_wait(&threads, &wq2, tok_w, 10),
+        Ok(WaitBlockResult::SwitchRequired { .. })
+    ));
+    // Attempt wake with uninitialized `sched_uninit` -> fails cleanly WITHOUT consuming `WaitSlot`!
+    assert_eq!(
+        sched_uninit.wake_one_waiter(&threads, &wq2),
+        Err(SchedError::NotInitialized)
+    );
+    assert_eq!(threads.thread_state(tw), Ok(ThreadState::Blocked));
+    assert_eq!(wq2.poll_outcome(tok_w), Ok(None));
+    // Retry with `sched_ok` succeeds!
+    assert_eq!(sched_ok.wake_one_waiter(&threads, &wq2), Ok(true));
+    assert_eq!(threads.thread_state(tw), Ok(ThreadState::Ready));
+    assert_eq!(wq2.consume_outcome(tok_w), Ok(Some(WaitOutcome::Woken)));
 }

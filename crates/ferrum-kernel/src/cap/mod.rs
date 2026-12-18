@@ -12,6 +12,8 @@ pub mod handle;
 mod tests;
 pub mod transfer;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::sync::{LockRank, SyncError, TaskLock};
 
 pub use capability::{
@@ -190,20 +192,34 @@ impl DomainAuthorityInner {
 /// Per-Execution-Domain authority boundary owning one primary [`HandleTable`]
 /// and one [`CapabilitySpace`] under [`TaskLock`] (`LockRank::CAP_DOMAIN`).
 pub struct DomainAuthority {
-    domain_id: DomainId,
+    domain_id: AtomicU32,
     inner: TaskLock<DomainAuthorityInner>,
 }
 
 impl DomainAuthority {
     pub const fn new(domain_id: DomainId) -> Self {
         Self {
-            domain_id,
+            domain_id: AtomicU32::new(domain_id.0),
             inner: TaskLock::new(LockRank::CAP_DOMAIN, DomainAuthorityInner::new(domain_id)),
         }
     }
 
-    pub const fn domain_id(&self) -> DomainId {
-        self.domain_id
+    pub fn domain_id(&self) -> DomainId {
+        DomainId(self.domain_id.load(Ordering::Acquire))
+    }
+
+    /// Rebinds an empty/closed `DomainAuthority` to `new_id` when a managed
+    /// Domain slot is allocated or reused. Preserves any `Retired` slots.
+    pub(crate) fn rebind_domain_id(&self, new_id: DomainId) -> Result<(), CapError> {
+        let mut guard = self.inner.try_lock()?;
+        if guard.handles.live_count() != 0 {
+            return Err(CapError::InProgress);
+        }
+        self.domain_id.store(new_id.0, Ordering::Release);
+        guard.domain_id = new_id;
+        guard.handles.set_domain_id(new_id);
+        guard.caps.set_domain_id(new_id);
+        Ok(())
     }
 
     pub(crate) fn with_inner<R>(
@@ -253,7 +269,7 @@ impl DomainAuthority {
         rights: ResourceRights,
         scope: CapScope,
     ) -> Result<(HandleToken, CapToken), CapError> {
-        if source_handle.domain_id != self.domain_id || source_cap.domain_id != self.domain_id {
+        if source_handle.domain_id != self.domain_id() || source_cap.domain_id != self.domain_id() {
             return Err(CapError::WrongDomain);
         }
         self.with_inner(|dom| {
@@ -380,7 +396,7 @@ impl DomainAuthority {
         handle: HandleToken,
         cap: CapToken,
     ) -> Result<usize, CapError> {
-        if handle.domain_id != self.domain_id || cap.domain_id != self.domain_id {
+        if handle.domain_id != self.domain_id() || cap.domain_id != self.domain_id() {
             return Err(CapError::WrongDomain);
         }
         self.with_inner(|dom| {
@@ -413,9 +429,9 @@ impl DomainAuthority {
         required_scope: &CapScope,
         effect: &mut E,
     ) -> Result<E::Output, CapError> {
-        if lease.domain_id != self.domain_id
-            || handle.domain_id != self.domain_id
-            || cap.domain_id != self.domain_id
+        if lease.domain_id != self.domain_id()
+            || handle.domain_id != self.domain_id()
+            || cap.domain_id != self.domain_id()
         {
             return Err(CapError::WrongDomain);
         }

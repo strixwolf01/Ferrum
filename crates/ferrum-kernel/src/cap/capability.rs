@@ -675,6 +675,10 @@ impl CapabilitySpace {
         }
     }
 
+    pub(crate) fn set_domain_id(&mut self, domain_id: DomainId) {
+        self.domain_id = domain_id;
+    }
+
     pub(crate) fn insert(
         &mut self,
         resource: ResourceIdentity,

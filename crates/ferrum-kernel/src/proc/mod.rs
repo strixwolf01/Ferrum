@@ -7,10 +7,12 @@
 //! Process execution exit (`Exited`) remains distinct from Domain/resource reclamation.
 
 use crate::cap::RevocationAuthority;
-use crate::domain::{DomainError, DomainKind, DomainManager, DomainState, ManagedDomainId};
+use crate::domain::{DomainError, DomainManager, DomainState, ManagedDomainId};
 use crate::sched::{SchedError, Scheduler};
-use crate::sync::{LockRank, SyncError, TaskLock};
-use crate::thread::{ProcessRef, ThreadError, ThreadId, ThreadManager, ThreadState};
+use crate::sync::{LockRank, SyncError, TaskLock, WaitQueue};
+use crate::thread::{
+    ProcessRef, ReclaimedThreadResources, ThreadError, ThreadId, ThreadManager, ThreadState,
+};
 
 pub const MAX_PROCESSES: usize = 16;
 pub const MAX_DOMAINS_PER_PROCESS: usize = 4;
@@ -49,6 +51,13 @@ pub struct ProcessExitStatus {
     pub exit_code: Option<i32>,
     pub domains_reclaimed: bool,
     pub has_quarantined_resources: bool,
+}
+
+/// Move-only rollback inventory returned by [`ProcessManager::abort_creation`]
+/// so no `KernelStackDescriptor` or `FrameExtentHandle` is silently dropped.
+pub struct ProcessRollbackReport {
+    pub reclaimed_threads: [Option<ReclaimedThreadResources>; MAX_THREADS_PER_PROCESS],
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,23 +210,17 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Stage 3: Attaches an Execution Domain to an uncommitted Process (`PROC-002` allows >1).
+    /// Stage 3: Attaches an Execution Domain to an uncommitted (`Initialized`) Process.
+    /// Rejects post-publication (`Ready`) attachment and enforces single-Process ownership per Domain.
     pub fn attach_domain(
         &self,
         domains: &DomainManager,
         id: ProcessId,
         domain: ManagedDomainId,
     ) -> Result<(), ProcessError> {
-        let state = domains.domain_state(domain)?;
-        if state != DomainState::Active || domains.domain_kind(domain)? != DomainKind::User {
-            return Err(ProcessError::Domain(DomainError::AdmissionClosed));
-        }
         let mut slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
-        if !matches!(
-            slots[idx].state,
-            ProcessState::Initialized | ProcessState::Ready
-        ) {
+        if slots[idx].state != ProcessState::Initialized {
             return Err(ProcessError::InvalidStateTransition {
                 from: slots[idx].state,
                 to: ProcessState::Initialized,
@@ -226,31 +229,31 @@ impl ProcessManager {
         if slots[idx].domain_count >= MAX_DOMAINS_PER_PROCESS {
             return Err(ProcessError::CapacityExceeded);
         }
+        if slots[idx].domains[..slots[idx].domain_count]
+            .iter()
+            .flatten()
+            .any(|d| *d == domain)
+        {
+            return Err(ProcessError::Domain(DomainError::AlreadyOwned));
+        }
+        domains.bind_owner_process(domain, id.as_process_ref())?;
         let d_pos = slots[idx].domain_count;
         slots[idx].domains[d_pos] = Some(domain);
         slots[idx].domain_count += 1;
         Ok(())
     }
 
-    /// Stage 4: Attaches a prepared (`Initialized`) Thread to the Process before commit.
+    /// Stage 4: Attaches a prepared (`Initialized`) Thread to an uncommitted Process,
+    /// validating Process association, Domain compatibility, and single-Process ownership.
     pub fn attach_thread(
         &self,
         threads: &ThreadManager,
         id: ProcessId,
         thread: ThreadId,
     ) -> Result<(), ProcessError> {
-        if threads.thread_state(thread)? != ThreadState::Initialized {
-            return Err(ProcessError::Thread(ThreadError::InvalidStateTransition {
-                from: threads.thread_state(thread)?,
-                to: ThreadState::Ready,
-            }));
-        }
         let mut slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
-        if !matches!(
-            slots[idx].state,
-            ProcessState::Initialized | ProcessState::Ready
-        ) {
+        if slots[idx].state != ProcessState::Initialized {
             return Err(ProcessError::InvalidStateTransition {
                 from: slots[idx].state,
                 to: ProcessState::Ready,
@@ -259,14 +262,41 @@ impl ProcessManager {
         if slots[idx].thread_count >= MAX_THREADS_PER_PROCESS {
             return Err(ProcessError::CapacityExceeded);
         }
+        let proc_ref = id.as_process_ref();
+        threads.with_slots(|t_slots| {
+            let t_idx = ThreadManager::validate_slot(t_slots, thread)?;
+            if t_slots[t_idx].state != ThreadState::Initialized {
+                return Err(ProcessError::Thread(ThreadError::InvalidStateTransition {
+                    from: t_slots[t_idx].state,
+                    to: ThreadState::Ready,
+                }));
+            }
+            if t_slots[t_idx].attached_to_process {
+                return Err(ProcessError::Thread(ThreadError::AlreadyAttached));
+            }
+            if t_slots[t_idx].process != Some(proc_ref) {
+                return Err(ProcessError::Thread(ThreadError::ProcessNotReady));
+            }
+            let t_dom = t_slots[t_idx].domain;
+            if !slots[idx].domains[..slots[idx].domain_count]
+                .iter()
+                .flatten()
+                .any(|d| *d == t_dom)
+            {
+                return Err(ProcessError::Thread(ThreadError::IncompatibleDomainKind));
+            }
+            t_slots[t_idx].attached_to_process = true;
+            Ok(())
+        })??;
         let t_pos = slots[idx].thread_count;
         slots[idx].threads[t_pos] = Some(thread);
         slots[idx].thread_count += 1;
         Ok(())
     }
 
-    /// Stage 5 (Single Commit/Publication Point): validates attached Domain & initial Thread,
-    /// publishes `ProcessState::Ready`, marks the initial Thread `Ready`, and enqueues it.
+    /// Stage 5 (Single Atomic Commit/Publication Point):
+    /// Validates attached Domains, initial Thread, Scheduler readiness, and Run Queue
+    /// capacity BEFORE publishing `ProcessState::Ready`.
     pub fn commit_process(
         &self,
         domains: &DomainManager,
@@ -297,22 +327,14 @@ impl ProcessManager {
             }
         }
         let initial_thread = slots[idx].threads[0].ok_or(ProcessError::MissingInitialThread)?;
-        if threads.thread_state(initial_thread)? != ThreadState::Initialized {
-            return Err(ProcessError::Thread(ThreadError::InvalidStateTransition {
-                from: threads.thread_state(initial_thread)?,
-                to: ThreadState::Ready,
-            }));
-        }
-
-        // Single commit point: publish Process `Ready`, then make initial Thread runnable.
+        sched.commit_initialized_thread(threads, initial_thread)?;
         slots[idx].state = ProcessState::Ready;
-        threads.mark_ready(initial_thread)?;
-        sched.enqueue_ready(threads, initial_thread)?;
         Ok(())
     }
 
-    /// Pre-commit rollback: releases proven resources (uncommitted Threads, attached Domains)
-    /// and quarantines the Process slot if any cleanup is uncertain.
+    /// Pre-commit rollback: releases proven resources (returning any move-only
+    /// [`ReclaimedThreadResources`] explicitly to the caller) and quarantines the
+    /// Process slot if any cleanup is uncertain.
     pub fn abort_creation(
         &self,
         domains: &DomainManager,
@@ -320,7 +342,7 @@ impl ProcessManager {
         revocation: &RevocationAuthority,
         id: ProcessId,
         inject_uncertain_cleanup: bool,
-    ) -> Result<(), ProcessError> {
+    ) -> Result<ProcessRollbackReport, ProcessError> {
         let mut slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
         if !matches!(
@@ -333,13 +355,21 @@ impl ProcessManager {
             });
         }
 
+        let mut report = ProcessRollbackReport {
+            reclaimed_threads: [const { None }; MAX_THREADS_PER_PROCESS],
+            count: 0,
+        };
         let mut quarantine = inject_uncertain_cleanup;
         for t in slots[idx].threads[..slots[idx].thread_count]
             .iter()
             .flatten()
         {
-            if threads.abort_uncommitted(*t).is_err() {
-                quarantine = true;
+            match threads.abort_uncommitted(*t) {
+                Ok(res) => {
+                    report.reclaimed_threads[report.count] = Some(res);
+                    report.count += 1;
+                }
+                Err(_) => quarantine = true,
             }
         }
         for d in slots[idx].domains[..slots[idx].domain_count]
@@ -370,7 +400,7 @@ impl ProcessManager {
             slots[idx].state = ProcessState::Retired;
             slots[idx].generation = u32::MAX;
         }
-        Ok(())
+        Ok(report)
     }
 
     /// Queries externally visible Process status (`None` / `NotReady` before commit).
@@ -384,15 +414,20 @@ impl ProcessManager {
     }
 
     /// Coordinated Process exit (`AC-02 §7`):
-    /// 1. closes Process admission (`Ready -> Exiting`),
-    /// 2. requests exit on associated Threads,
-    /// 3. closes/drains Domains without blocking,
-    /// 4. records execution exit (`Exited`) independently of external resource reclamation.
+    /// 1. closes Process and Domain admission (`Ready -> Exiting`),
+    /// 2. terminates `Allocated|Initialized|Ready|Blocked` Threads (cancelling bound
+    ///    wait registrations) and marks `Running` Threads `Exiting`,
+    /// 3. keeps Process `Exiting` (and Domains undestroyed) while any Thread can still execute,
+    /// 4. once all owned Threads are `Exited`, drains/closes Domains and records `Exited`
+    ///    independently of external resource quiescence.
+    #[allow(clippy::too_many_arguments)]
     pub fn exit_process(
         &self,
         domains: &DomainManager,
         threads: &ThreadManager,
+        sched: &Scheduler,
         revocation: &RevocationAuthority,
+        wait_queues: &[&WaitQueue],
         id: ProcessId,
         exit_code: i32,
     ) -> Result<ProcessExitStatus, ProcessError> {
@@ -400,21 +435,53 @@ impl ProcessManager {
         let idx = Self::validate_slot(&slots, id)?;
         if !matches!(
             slots[idx].state,
-            ProcessState::Ready | ProcessState::Exiting
+            ProcessState::Ready | ProcessState::Exiting | ProcessState::Exited
         ) {
             return Err(ProcessError::InvalidStateTransition {
                 from: slots[idx].state,
                 to: ProcessState::Exited,
             });
         }
+        if slots[idx].state == ProcessState::Exited {
+            return Ok(ProcessExitStatus {
+                state: ProcessState::Exited,
+                exit_code: slots[idx].exit_code,
+                domains_reclaimed: slots[idx].domains_reclaimed,
+                has_quarantined_resources: slots[idx].has_quarantined_resources,
+            });
+        }
+
         slots[idx].state = ProcessState::Exiting;
         slots[idx].exit_code = Some(exit_code);
 
+        // Close Domain admission immediately so no new authority/operations start.
+        for d in slots[idx].domains[..slots[idx].domain_count]
+            .iter()
+            .flatten()
+        {
+            let _ = domains.close_admission(*d);
+        }
+
+        let mut all_threads_exited = true;
         for t in slots[idx].threads[..slots[idx].thread_count]
             .iter()
             .flatten()
         {
-            let _ = threads.request_exit(*t, exit_code);
+            match sched.terminate_thread_with_wait_queues(threads, wait_queues, *t, exit_code) {
+                Ok(ThreadState::Exited) => {}
+                Ok(_) | Err(_) => {
+                    all_threads_exited = false;
+                }
+            }
+        }
+
+        if !all_threads_exited {
+            return Ok(ProcessExitStatus {
+                state: ProcessState::Exiting,
+                exit_code: Some(exit_code),
+                domains_reclaimed: false,
+                has_quarantined_resources: false,
+            });
         }
 
         let mut all_domains_closed = true;

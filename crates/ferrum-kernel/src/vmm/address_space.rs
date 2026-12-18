@@ -101,6 +101,7 @@ impl AddressSpaceHandle {
 struct AddressSpaceSlot {
     state: AddressSpaceState,
     generation: u32,
+    thread_refs: u16,
     root_frame: Option<FrameExtentHandle>,
     pt_frames: [Option<FrameExtentHandle>; MAX_PT_FRAMES_PER_SPACE],
     pt_len: usize,
@@ -113,6 +114,7 @@ impl AddressSpaceSlot {
         Self {
             state: AddressSpaceState::Empty,
             generation: 1,
+            thread_refs: 0,
             root_frame: None,
             pt_frames: [const { None }; MAX_PT_FRAMES_PER_SPACE],
             pt_len: 0,
@@ -872,6 +874,36 @@ impl VmmManager {
         Ok(())
     }
 
+    /// Retains a Thread execution reference on `handle`, preventing `destroy()`
+    /// while any Thread still references this Address Space (`AC-02 §4, §6`).
+    pub fn pin_for_thread(&mut self, handle: &AddressSpaceHandle) -> Result<(), VmmError> {
+        let idx = self.validate_handle(handle)?;
+        if self.spaces[idx].state != AddressSpaceState::Published {
+            return Err(VmmError::InvalidLifecycleState);
+        }
+        self.spaces[idx].thread_refs = self.spaces[idx]
+            .thread_refs
+            .checked_add(1)
+            .ok_or(VmmError::MappingCapacityExhausted)?;
+        Ok(())
+    }
+
+    /// Releases a Thread execution reference on `(slot_idx, generation)`.
+    pub fn unpin_for_thread(&mut self, slot_idx: u16, generation: u32) -> Result<(), VmmError> {
+        let idx = slot_idx as usize;
+        if idx >= MAX_ADDRESS_SPACES {
+            return Err(VmmError::InvalidLifecycleState);
+        }
+        if self.spaces[idx].generation != generation {
+            return Err(VmmError::InvalidLifecycleState);
+        }
+        self.spaces[idx].thread_refs = self.spaces[idx]
+            .thread_refs
+            .checked_sub(1)
+            .ok_or(VmmError::InvalidLifecycleState)?;
+        Ok(())
+    }
+
     /// Destroys an inactive Address Space, resolving mapping pins and verifying
     /// every PMM page-table reclamation result. Preserves unresolved handles in
     /// `Quarantined` rather than reusing the slot.
@@ -882,7 +914,7 @@ impl VmmManager {
         handle: AddressSpaceHandle,
     ) -> Result<(), VmmError> {
         let idx = self.validate_handle(&handle)?;
-        if self.active_slot == Some(idx) {
+        if self.active_slot == Some(idx) || self.spaces[idx].thread_refs > 0 {
             return Err(VmmError::AddressSpaceActive);
         }
         if !matches!(

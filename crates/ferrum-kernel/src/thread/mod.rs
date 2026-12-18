@@ -70,6 +70,11 @@ pub struct KernelStackDescriptor {
     pub backing: Option<FrameExtentHandle>,
 }
 
+pub struct ReclaimedThreadResources {
+    pub stack: Option<KernelStackDescriptor>,
+    pub address_space: ThreadAddressSpace,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitBinding {
     pub queue_addr: usize,
@@ -84,7 +89,9 @@ pub enum ThreadError {
     InvalidStateTransition { from: ThreadState, to: ThreadState },
     InvalidStackOrContext,
     DomainNotActive,
+    IncompatibleDomainKind,
     ProcessNotReady,
+    AlreadyAttached,
     NotExited,
     AlreadyJoined,
     AlreadyEnqueued,
@@ -100,10 +107,9 @@ impl From<SyncError> for ThreadError {
 pub(crate) struct ThreadSlot {
     pub(crate) state: ThreadState,
     pub(crate) generation: u32,
-    #[allow(dead_code)]
     pub(crate) process: Option<ProcessRef>,
-    #[allow(dead_code)]
     pub(crate) domain: ManagedDomainId,
+    pub(crate) attached_to_process: bool,
     pub(crate) address_space: ThreadAddressSpace,
     pub(crate) base_priority: ThreadPriority,
     pub(crate) effective_priority: ThreadPriority,
@@ -129,6 +135,7 @@ impl ThreadSlot {
                 slot_idx: 0,
                 generation: 0,
             },
+            attached_to_process: false,
             address_space: ThreadAddressSpace::KernelOnly,
             base_priority: ThreadPriority::Normal,
             effective_priority: ThreadPriority::Normal,
@@ -193,6 +200,10 @@ impl ThreadManager {
 
     /// Step 1 of Thread startup: allocates an `Allocated` Thread bound to `domain`
     /// without making it runnable or inheriting creator authority.
+    ///
+    /// Enforces domain-kind compatibility:
+    /// - `process.is_none()` (Kernel worker) requires `DomainKind::KernelWorker`.
+    /// - `process == Some(p)` requires `DomainKind::User` owned by `p`.
     pub fn allocate_thread(
         &self,
         domains: &DomainManager,
@@ -206,6 +217,24 @@ impl ThreadManager {
         if state != DomainState::Active {
             return Err(ThreadError::DomainNotActive);
         }
+        let kind = domains
+            .domain_kind(domain)
+            .map_err(|_| ThreadError::DomainNotActive)?;
+        match process {
+            None => {
+                if kind != crate::domain::DomainKind::KernelWorker {
+                    return Err(ThreadError::IncompatibleDomainKind);
+                }
+            }
+            Some(proc_ref) => {
+                if kind != crate::domain::DomainKind::User {
+                    return Err(ThreadError::IncompatibleDomainKind);
+                }
+                if domains.owner_process(domain).ok().flatten() != Some(proc_ref) {
+                    return Err(ThreadError::IncompatibleDomainKind);
+                }
+            }
+        }
         self.with_slots(|slots| {
             let Some(idx) = slots.iter().position(|s| s.state == ThreadState::Empty) else {
                 return Err(ThreadError::CapacityExceeded);
@@ -216,6 +245,7 @@ impl ThreadManager {
                 generation,
                 process,
                 domain,
+                attached_to_process: false,
                 address_space: ThreadAddressSpace::KernelOnly,
                 base_priority: priority,
                 effective_priority: priority,
@@ -266,6 +296,10 @@ impl ThreadManager {
                     from: slots[idx].state,
                     to: ThreadState::Initialized,
                 });
+            }
+            if matches!(address_space, ThreadAddressSpace::User(_)) && slots[idx].process.is_none()
+            {
+                return Err(ThreadError::IncompatibleDomainKind);
             }
             slots[idx].stack = Some(stack);
             slots[idx].ctx = ctx;
@@ -365,18 +399,16 @@ impl ThreadManager {
     }
 
     /// Reclaims a terminated (`Exited`) Thread slot and returns its move-only
-    /// [`KernelStackDescriptor`] for PMM/stack reclamation, advancing generation
-    /// (or permanently retiring at `u32::MAX`).
-    pub fn reclaim_exited(
-        &self,
-        id: ThreadId,
-    ) -> Result<Option<KernelStackDescriptor>, ThreadError> {
+    /// [`ReclaimedThreadResources`] (`KernelStackDescriptor` + `ThreadAddressSpace`)
+    /// for PMM/VMM reclamation, advancing generation (or permanently retiring at `u32::MAX`).
+    pub fn reclaim_exited(&self, id: ThreadId) -> Result<ReclaimedThreadResources, ThreadError> {
         self.with_slots(|slots| {
             let idx = Self::validate_slot(slots, id)?;
             if slots[idx].state != ThreadState::Exited {
                 return Err(ThreadError::NotExited);
             }
             let stack = slots[idx].stack.take();
+            let address_space = slots[idx].address_space;
             if let Some(next_gen) = slots[idx].generation.checked_add(1) {
                 slots[idx] = ThreadSlot::empty();
                 slots[idx].generation = next_gen;
@@ -385,16 +417,16 @@ impl ThreadManager {
                 slots[idx].state = ThreadState::Retired;
                 slots[idx].generation = u32::MAX;
             }
-            Ok(stack)
+            Ok(ReclaimedThreadResources {
+                stack,
+                address_space,
+            })
         })?
     }
 
     /// Reclaims an uncommitted (`Allocated` or `Initialized`) Thread slot during
     /// pre-commit Process/Thread startup rollback.
-    pub fn abort_uncommitted(
-        &self,
-        id: ThreadId,
-    ) -> Result<Option<KernelStackDescriptor>, ThreadError> {
+    pub fn abort_uncommitted(&self, id: ThreadId) -> Result<ReclaimedThreadResources, ThreadError> {
         self.with_slots(|slots| {
             let idx = Self::validate_slot(slots, id)?;
             if !matches!(
@@ -407,6 +439,7 @@ impl ThreadManager {
                 });
             }
             let stack = slots[idx].stack.take();
+            let address_space = slots[idx].address_space;
             if let Some(next_gen) = slots[idx].generation.checked_add(1) {
                 slots[idx] = ThreadSlot::empty();
                 slots[idx].generation = next_gen;
@@ -415,7 +448,10 @@ impl ThreadManager {
                 slots[idx].state = ThreadState::Retired;
                 slots[idx].generation = u32::MAX;
             }
-            Ok(stack)
+            Ok(ReclaimedThreadResources {
+                stack,
+                address_space,
+            })
         })?
     }
 

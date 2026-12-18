@@ -113,6 +113,10 @@ impl HandleTable {
         self.domain_id
     }
 
+    pub(crate) fn set_domain_id(&mut self, domain_id: DomainId) {
+        self.domain_id = domain_id;
+    }
+
     pub const fn live_count(&self) -> usize {
         self.live_count
     }

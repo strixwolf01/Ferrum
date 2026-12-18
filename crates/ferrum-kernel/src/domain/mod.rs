@@ -14,8 +14,10 @@ use crate::cap::{
     RevocationAuthority,
 };
 use crate::sync::{LockRank, SyncError, TaskLock};
+use crate::thread::ProcessRef;
 
 pub const MAX_DOMAINS: usize = 16;
+const MAX_DOMAIN_GENERATION: u32 = 0x0FFF_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedDomainId {
@@ -25,7 +27,7 @@ pub struct ManagedDomainId {
 
 impl ManagedDomainId {
     pub const fn domain_id(self) -> DomainId {
-        DomainId(1000 + self.slot_idx as u32)
+        DomainId(((self.generation & MAX_DOMAIN_GENERATION) << 4) | (self.slot_idx as u32 & 0xF))
     }
 }
 
@@ -54,6 +56,7 @@ pub enum DomainError {
     AdmissionClosed,
     DrainingInProgress { remaining_refs: u16 },
     IncompleteQuarantined,
+    AlreadyOwned,
     UserAuthorityForbiddenForKernelWorker,
     Cap(CapError),
     Sync(SyncError),
@@ -83,8 +86,7 @@ struct DomainMeta {
     state: DomainState,
     generation: u32,
     kind: DomainKind,
-    #[allow(dead_code)]
-    owner_process_slot: Option<u16>,
+    owner_process: Option<ProcessRef>,
 }
 
 impl DomainMeta {
@@ -93,7 +95,7 @@ impl DomainMeta {
             state: DomainState::Empty,
             generation: 1,
             kind: DomainKind::User,
-            owner_process_slot: None,
+            owner_process: None,
         }
     }
 }
@@ -138,7 +140,7 @@ impl DomainManager {
     pub fn create_domain(
         &self,
         kind: DomainKind,
-        owner_process_slot: Option<u16>,
+        owner_process: Option<ProcessRef>,
     ) -> Result<ManagedDomainId, DomainError> {
         let mut slots = self.slots.try_lock()?;
         let Some(idx) = slots.iter().position(|s| s.state == DomainState::Empty) else {
@@ -149,13 +151,46 @@ impl DomainManager {
             slot_idx: idx as u16,
             generation,
         };
+        self.authorities[idx].rebind_domain_id(id.domain_id())?;
         slots[idx] = DomainMeta {
             state: DomainState::Active,
             generation,
             kind,
-            owner_process_slot,
+            owner_process,
         };
         Ok(id)
+    }
+
+    /// Binds `proc_ref` as the sole owning Process of a `User` Domain.
+    pub fn bind_owner_process(
+        &self,
+        id: ManagedDomainId,
+        proc_ref: ProcessRef,
+    ) -> Result<(), DomainError> {
+        let mut slots = self.slots.try_lock()?;
+        let idx = Self::validate_slot(&slots, id)?;
+        if slots[idx].state != DomainState::Active {
+            return Err(DomainError::AdmissionClosed);
+        }
+        if slots[idx].kind != DomainKind::User {
+            return Err(DomainError::UserAuthorityForbiddenForKernelWorker);
+        }
+        if let Some(existing) = slots[idx].owner_process
+            && existing != proc_ref
+        {
+            return Err(DomainError::AlreadyOwned);
+        }
+        if slots[idx].owner_process.is_some() {
+            return Err(DomainError::AlreadyOwned);
+        }
+        slots[idx].owner_process = Some(proc_ref);
+        Ok(())
+    }
+
+    pub fn owner_process(&self, id: ManagedDomainId) -> Result<Option<ProcessRef>, DomainError> {
+        let slots = self.slots.try_lock()?;
+        let idx = Self::validate_slot(&slots, id)?;
+        Ok(slots[idx].owner_process)
     }
 
     /// Creates a separate Kernel worker authority context (`DOM-003`).
@@ -270,7 +305,7 @@ impl DomainManager {
 
         // Snapshot live/closing handle tokens under `CAP_DOMAIN` (`40`) without holding
         // `DomainAuthority` across arbitrary waits.
-        let dom_id = DomainId(0);
+        let dom_id = id.domain_id();
         let mut live_tokens = [HandleToken {
             domain_id: dom_id,
             slot_idx: 0,
@@ -343,13 +378,17 @@ impl DomainManager {
         if slots[idx].state != DomainState::Closed {
             return Err(DomainError::DrainingInProgress { remaining_refs: 1 });
         }
-        if let Some(next_gen) = slots[idx].generation.checked_add(1) {
+        if let Some(next_gen) = slots[idx]
+            .generation
+            .checked_add(1)
+            .filter(|&g| g <= MAX_DOMAIN_GENERATION)
+        {
             slots[idx] = DomainMeta::empty();
             slots[idx].generation = next_gen;
         } else {
             slots[idx] = DomainMeta::empty();
             slots[idx].state = DomainState::Retired;
-            slots[idx].generation = u32::MAX;
+            slots[idx].generation = MAX_DOMAIN_GENERATION;
         }
         Ok(())
     }
