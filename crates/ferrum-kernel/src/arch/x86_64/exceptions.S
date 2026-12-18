@@ -169,6 +169,8 @@ _irq_common:
     mov rbp, rsp
     and rsp, -16
     call ferrum_irq_dispatch
+    mov rdi, rbp
+    call ferrum_irq_maybe_preempt
     mov rsp, rbp
     pop r15
     pop r14

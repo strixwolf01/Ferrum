@@ -39,11 +39,12 @@ pub struct WaitToken {
 }
 
 #[derive(Clone, Copy)]
-struct WaitSlot {
-    state: WaitState,
-    generation: u32,
-    seq: u64,
-    deadline_ns: Option<u64>,
+pub(crate) struct WaitSlot {
+    pub(crate) state: WaitState,
+    pub(crate) generation: u32,
+    pub(crate) seq: u64,
+    pub(crate) deadline_ns: Option<u64>,
+    pub(crate) waiter_thread: Option<(u16, u32)>,
 }
 
 impl WaitSlot {
@@ -53,14 +54,15 @@ impl WaitSlot {
             generation: 1,
             seq: 0,
             deadline_ns: None,
+            waiter_thread: None,
         }
     }
 }
 
-struct WaitQueueInner {
-    slots: [WaitSlot; MAX_WAITERS],
-    active_waiters: usize,
-    next_seq: u64,
+pub(crate) struct WaitQueueInner {
+    pub(crate) slots: [WaitSlot; MAX_WAITERS],
+    pub(crate) active_waiters: usize,
+    pub(crate) next_seq: u64,
 }
 
 impl WaitQueueInner {
@@ -72,7 +74,7 @@ impl WaitQueueInner {
         }
     }
 
-    fn validate_slot(&self, token: WaitToken) -> Result<usize, SyncError> {
+    pub(crate) fn validate_slot(&self, token: WaitToken) -> Result<usize, SyncError> {
         let idx = token.slot_idx as usize;
         if idx >= MAX_WAITERS {
             return Err(SyncError::StaleWaitToken);
@@ -87,13 +89,14 @@ impl WaitQueueInner {
         Ok(idx)
     }
 
-    fn retire_slot(&mut self, idx: usize) {
+    pub(crate) fn retire_slot(&mut self, idx: usize) {
         if let Some(next_gen) = self.slots[idx].generation.checked_add(1) {
             self.slots[idx] = WaitSlot {
                 state: WaitState::Empty,
                 generation: next_gen,
                 seq: 0,
                 deadline_ns: None,
+                waiter_thread: None,
             };
         } else {
             self.slots[idx] = WaitSlot {
@@ -101,6 +104,7 @@ impl WaitQueueInner {
                 generation: u32::MAX,
                 seq: 0,
                 deadline_ns: None,
+                waiter_thread: None,
             };
         }
     }
@@ -116,6 +120,14 @@ impl WaitQueue {
         Self {
             inner: IrqLock::new(LockRank::WAIT_QUEUE, WaitQueueInner::new()),
         }
+    }
+
+    pub(crate) fn with_locked_inner<R>(
+        &self,
+        f: impl FnOnce(&mut WaitQueueInner) -> R,
+    ) -> Result<R, SyncError> {
+        let mut guard = self.inner.try_lock()?;
+        Ok(f(&mut guard))
     }
 
     /// Registers a waiter without a deadline.
@@ -143,6 +155,7 @@ impl WaitQueue {
             generation,
             seq: assigned_seq,
             deadline_ns,
+            waiter_thread: None,
         };
         guard.active_waiters += 1;
         Ok(WaitToken {

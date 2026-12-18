@@ -1,0 +1,33 @@
+# WP-08 Design — Process, Execution Domain, Thread & Scheduler
+
+**Status:** Implemented for review (`dev`); awaiting independent review and owner acceptance.  
+**Normative baseline:** [AC-02](../architecture/docs/CONTRACTS/02-process-execution.md), [AC-06](../architecture/docs/CONTRACTS/06-boot-platform-scheduler.md), [AC-01](../architecture/docs/CONTRACTS/01-identity-authority.md), [AC-03](../architecture/docs/CONTRACTS/03-memory.md), [FREEZE-01](../architecture/docs/CONTRACTS/FREEZE-01-kernel-core.md), [WP-06](WP-06-DESIGN.md), [WP-07](WP-07-DESIGN.md).
+
+---
+
+## 1. Ownership & Identity Model (`WP08-01` – `WP08-08`)
+
+| ID | Decision | Rationale & Invariants | Traceability |
+|---|---|---|---|
+| **WP08-01** | **Process (`ProcessManager`, `MAX_PROCESSES = 16`):** Lifecycle entity owning staged creation (`Allocated -> Initialized -> Ready -> Exiting -> Exited | Quarantined -> Retired`), logical `service_tag`, attached Domains (`MAX_DOMAINS_PER_PROCESS = 4`, never hardcoded 1:1), and Threads (`MAX_THREADS_PER_PROCESS = 8`). | `PROC-001`, `PROC-002`, `PROC-003`, `PROC-005` |
+| **WP08-02** | **Execution Domain (`DomainManager`, `MAX_DOMAINS = 16`):** Security/authority boundary wrapping WP-07 `DomainAuthority` (`HandleTable` + `CapabilitySpace`). Distinguishes `DomainKind::User` from `DomainKind::KernelWorker`; Kernel workers never inherit User authority (`DOM-003`). | `DOM-001`, `DOM-002`, `DOM-003` |
+| **WP08-03** | **Admission barrier & non-blocking drain:** `close_admission` rejects new grants/lookups (`AdmissionClosed`) before `drain_and_close` closes handles without waiting under lock, returning `DrainingInProgress` or `IncompleteQuarantined`. | AC-02 §8, `DOM-002` |
+| **WP08-04** | **Thread (`ThreadManager`, `MAX_THREADS = 32`):** Execution unit enforcing `Allocated -> Initialized -> Ready -> Running <-> Blocked -> Exiting -> Exited -> Empty|Retired`, 16-byte aligned >=16 KiB Kernel stacks, move-only `KernelStackDescriptor`, and separate exit/join/reclaim lifetimes. | AC-02 §4, §6, `PROC-004` |
+| **WP08-05** | **Single-Core Preemptive Scheduler (`Scheduler`, `MAX_RUN_QUEUE = 32`):** 3-priority (`High=0`, `Normal=1`, `Low=2`) round-robin with `DEFAULT_TIME_SLICE_TICKS = 2`, anti-starvation aging (`STARVATION_AGING_THRESHOLD = 4`), and an explicit Idle context. | `SCHED-001`, `SCHED-002`, `SCHED-003`, AC-06 §8 |
+| **WP08-06** | **x86_64 Context Switch & IRQ-Return Preemption:** `ferrum_context_switch` preserves callee-saved registers (`rbx, rbp, r12..r15`) and `RFLAGS` (`soft-float`, no SIMD). Hard-IRQ timer ticks only set `reschedule_pending` atomically; `ferrum_irq_maybe_preempt` switches at `_irq_common` return only when `frame.rflags.IF == 1`, `active_locks == 0`, `preempt_count == 0`, and `!in_hard_irq`. | AC-06 §4, §6.1, `IRQ-001` |
+| **WP08-07** | **Lost-Wakeup Prevention (`WaitQueue` <-> `Scheduler`):** `prepare_block_on_wait` holds `WAIT_QUEUE (30) -> THREAD (55) -> SCHEDULER (60)` across terminal-state/deadline recheck and `Blocked` commitment; `wake_one_waiter` / `cancel_waiter` / `expire_wait_deadlines` hold the same lock chain, guaranteeing single-winner outcomes and at-most-once Run Queue insertion. | AC-02 §5, `WAIT-001`, WP-06 |
+| **WP08-08** | **Global Acyclic Lock Rank Order:** `VMM (10) -> PMM (20) -> PROCESS (25) -> DOMAIN_MGR (28) -> WAIT_QUEUE (30) -> TRANSFER_COORD (35) -> CAP_DOMAIN (40) -> REVOCATION (50) -> THREAD (55) -> SCHEDULER (60)`. All locks are released before `ferrum_context_switch`. | AC-06 §6.1, `sync::rank` |
+
+---
+
+## 2. State Machines & Publication Points
+
+- **Process (`ProcessState`):** `Empty -> Allocated -> Initialized -> Ready (commit_process) -> Exiting -> Exited -> Empty|Retired`, plus pre-commit `abort_creation` (`Empty|Quarantined`).
+- **Domain (`DomainState`):** `Empty -> Active -> ClosingAdmission -> Draining -> Closed -> Empty|Retired`, plus `IncompleteQuarantined`.
+- **Thread (`ThreadState`):** `Empty -> Allocated -> Initialized -> Ready -> Running <-> Blocked -> Exiting -> Exited -> Empty|Retired`.
+
+---
+
+## 3. Deferred Scope (Explicit Non-Goals)
+
+WP-09 Channels/IPC, Syscall ABI, Ring 3 execution/user-mode return, ELF/executable image loading, SMP, priority inheritance, and device drivers are deferred to WP-09/WP-10+.

@@ -233,6 +233,7 @@ pub extern "C" fn ferrum_irq_dispatch(frame: &ferrum_kernel::arch::x86_64::idt::
         }
 
         let (tick, ns) = MONOTONIC_CLOCK.advance_tick();
+        ferrum_kernel::sched::KERNEL_SCHEDULER.on_timer_tick_from_irq();
         let _ = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem {
             kind: DeferredKind::TimerTick,
             irq,
@@ -243,6 +244,83 @@ pub extern "C" fn ferrum_irq_dispatch(frame: &ferrum_kernel::arch::x86_64::idt::
     }
 
     pic.send_eoi(irq);
+}
+
+/// Safe interrupt-return preemption boundary (`WP-08`).
+/// Runs with `IF=0` after `ferrum_irq_dispatch` completes (`hard_irq_depth == 0`).
+/// Only switches when the interrupted context had `IF=1`, no locks are held,
+/// `preempt_count == 0`, and `KERNEL_SCHEDULER` has a pending reschedule.
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_irq_maybe_preempt(
+    frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
+) {
+    use ferrum_kernel::arch::x86_64::context::ferrum_context_switch;
+    use ferrum_kernel::sched::{KERNEL_SCHEDULER, KERNEL_THREADS};
+    use ferrum_kernel::thread::ThreadState;
+
+    if (frame.rflags & (1 << 9)) == 0 {
+        return;
+    }
+    if !KERNEL_SCHEDULER.is_active() || !KERNEL_SCHEDULER.take_reschedule_pending() {
+        return;
+    }
+    if let Ok(Some((prev_rsp_ptr, next_rsp))) =
+        KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, true, ThreadState::Ready)
+    {
+        // SAFETY: `IF=0`, no locks held (`check_may_schedule()` passed), and both contexts
+        // point to valid kernel stacks.
+        unsafe {
+            ferrum_context_switch(prev_rsp_ptr, next_rsp);
+        }
+    }
+}
+
+#[cfg(feature = "test-wp08-sched")]
+#[unsafe(naked)]
+unsafe extern "C" fn ferrum_thread_trampoline() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, r12",
+        "mov rsi, r13",
+        "mov rdx, r14",
+        "mov rcx, r15",
+        "call {entry}",
+        entry = sym ferrum_thread_trampoline_rust,
+    );
+}
+
+#[cfg(feature = "test-wp08-sched")]
+extern "C" fn ferrum_thread_trampoline_rust(
+    entry_addr: usize,
+    arg: usize,
+    _slot_idx: usize,
+    _generation: usize,
+) -> ! {
+    use ferrum_kernel::arch::x86_64::context::{KernelThreadEntry, ferrum_context_switch};
+    use ferrum_kernel::sched::{KERNEL_SCHEDULER, KERNEL_THREADS};
+    use ferrum_kernel::thread::ThreadState;
+
+    // SAFETY: Scheduler locks were released prior to `ferrum_context_switch`; enable IF=1 for execution.
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+    // SAFETY: `entry_addr` was validated by `ThreadManager::initialize_thread`.
+    let entry: KernelThreadEntry = unsafe { core::mem::transmute(entry_addr) };
+    let exit_code = entry(arg);
+
+    // SAFETY: Disable IF before exiting and switching to next runnable/idle context.
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    let _ = KERNEL_SCHEDULER.request_current_exit(&KERNEL_THREADS, exit_code);
+    if let Ok(Some((prev_rsp_ptr, next_rsp))) =
+        KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Exited)
+    {
+        // SAFETY: `IF=0`, no locks held, switching away from exiting thread to next runnable or idle.
+        unsafe {
+            ferrum_context_switch(prev_rsp_ptr, next_rsp);
+        }
+    }
+    terminal_halt();
 }
 
 #[unsafe(no_mangle)]
@@ -974,6 +1052,232 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             }
         }
         emit_info(b"Wp07CapVerified");
+    }
+
+    #[cfg(feature = "test-wp08-sched")]
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+        use ferrum_kernel::arch::x86_64::context::ferrum_context_switch;
+        use ferrum_kernel::cap::RevocationAuthority;
+        use ferrum_kernel::domain::{DomainKind, DomainManager};
+        use ferrum_kernel::proc::ProcessManager;
+        use ferrum_kernel::sched::{KERNEL_SCHEDULER, KERNEL_THREADS, WaitBlockResult};
+        use ferrum_kernel::sync::{WaitOutcome, WaitQueue};
+        use ferrum_kernel::thread::{
+            KernelStackDescriptor, ThreadAddressSpace, ThreadPriority, ThreadState,
+        };
+
+        #[repr(C, align(16))]
+        struct AlignedStack([u8; 16 * 1024]);
+
+        static mut STACK_A: AlignedStack = AlignedStack([0; 16 * 1024]);
+        static mut STACK_B: AlignedStack = AlignedStack([0; 16 * 1024]);
+        static WP08_WAITQ: WaitQueue = WaitQueue::new();
+        static WORKER_A_STAGE: AtomicUsize = AtomicUsize::new(0);
+        static WORKER_B_STAGE: AtomicUsize = AtomicUsize::new(0);
+        static WP08_DOMAINS: DomainManager = DomainManager::new();
+        static WP08_PROCS: ProcessManager = ProcessManager::new();
+        static WP08_REV: RevocationAuthority = RevocationAuthority::new();
+
+        fn worker_a(_arg: usize) -> i32 {
+            // 1. Run until a real timer-IRQ preemption occurs (`STAGE` advances).
+            let start_ticks = MONOTONIC_CLOCK.ticks();
+            while MONOTONIC_CLOCK.ticks() <= start_ticks + 1 {
+                STORM_DETECTOR.record_drain_progress(0);
+                // SAFETY: `IF=1` in kernel thread; wait for timer IRQ.
+                unsafe {
+                    core::arch::asm!("hlt", options(nomem, nostack));
+                }
+            }
+            // 2. Register on `WP08_WAITQ` before publishing `STAGE = 1` so `worker_b`
+            //    can never miss the registration (signal-before-block or wake-from-Blocked).
+            let tok = WP08_WAITQ.register_waiter().expect("register waiter");
+            WORKER_A_STAGE.store(1, AtOrd::Release);
+            match KERNEL_SCHEDULER
+                .prepare_block_on_wait(
+                    &KERNEL_THREADS,
+                    &WP08_WAITQ,
+                    tok,
+                    MONOTONIC_CLOCK.now().as_nanos(),
+                )
+                .expect("prepare block")
+            {
+                WaitBlockResult::Immediate(WaitOutcome::Woken) => {}
+                WaitBlockResult::Immediate(other) => {
+                    emit_fatal_and_halt(
+                        EVENT_STAGE,
+                        match other {
+                            WaitOutcome::Cancelled => b"wp08 unexpected cancel",
+                            WaitOutcome::TimedOut => b"wp08 unexpected timeout",
+                            WaitOutcome::Woken => b"unreachable",
+                        },
+                    );
+                }
+                WaitBlockResult::SwitchRequired {
+                    prev_rsp_ptr,
+                    next_rsp,
+                } => {
+                    // SAFETY: Disable IF across context_switch; scheduler unlocks before returning.
+                    unsafe {
+                        core::arch::asm!("cli", options(nomem, nostack));
+                        ferrum_context_switch(prev_rsp_ptr, next_rsp);
+                        core::arch::asm!("sti", options(nomem, nostack));
+                    }
+                    let outcome = WP08_WAITQ.consume_outcome(tok).expect("consume");
+                    if outcome != Some(WaitOutcome::Woken) {
+                        emit_fatal_and_halt(EVENT_STAGE, b"wp08 wait outcome not woken");
+                    }
+                }
+            }
+            WORKER_A_STAGE.store(2, AtOrd::Release);
+            11
+        }
+
+        fn worker_b(_arg: usize) -> i32 {
+            WORKER_B_STAGE.store(1, AtOrd::Release);
+            // Wait briefly for worker_a to block, then wake it via `wake_one_waiter`.
+            let mut spins = 0usize;
+            while WORKER_A_STAGE.load(AtOrd::Acquire) < 1 && spins < 32 {
+                STORM_DETECTOR.record_drain_progress(0);
+                // SAFETY: `IF=1` in kernel thread.
+                unsafe {
+                    core::arch::asm!("hlt", options(nomem, nostack));
+                }
+                spins += 1;
+            }
+            let _ = KERNEL_SCHEDULER.wake_one_waiter(&KERNEL_THREADS, &WP08_WAITQ);
+            WORKER_B_STAGE.store(2, AtOrd::Release);
+            22
+        }
+
+        KERNEL_SCHEDULER.init().expect("init scheduler");
+        let _kw = WP08_DOMAINS
+            .create_kernel_worker_context()
+            .expect("kernel worker ctx");
+        let pid = WP08_PROCS.begin_create(1).expect("begin proc");
+        WP08_PROCS.initialize_process(pid).expect("init proc");
+        let dom = WP08_DOMAINS
+            .create_domain(DomainKind::User, Some(0))
+            .expect("create domain");
+        WP08_PROCS
+            .attach_domain(&WP08_DOMAINS, pid, dom)
+            .expect("attach domain");
+
+        let ta = KERNEL_THREADS
+            .allocate_thread(
+                &WP08_DOMAINS,
+                dom,
+                Some(pid.as_process_ref()),
+                ThreadPriority::Normal,
+            )
+            .expect("alloc thread a");
+        let tb = KERNEL_THREADS
+            .allocate_thread(
+                &WP08_DOMAINS,
+                dom,
+                Some(pid.as_process_ref()),
+                ThreadPriority::Normal,
+            )
+            .expect("alloc thread b");
+
+        let (bot_a, top_a, bot_b, top_b) = {
+            let pa = core::ptr::addr_of!(STACK_A) as usize;
+            let pb = core::ptr::addr_of!(STACK_B) as usize;
+            (pa, pa + 16 * 1024, pb, pb + 16 * 1024)
+        };
+        KERNEL_THREADS
+            .initialize_thread(
+                ta,
+                KernelStackDescriptor {
+                    bottom: bot_a,
+                    top: top_a,
+                    backing: None,
+                },
+                ferrum_thread_trampoline,
+                worker_a,
+                0,
+                ThreadAddressSpace::KernelOnly,
+            )
+            .expect("init a");
+        KERNEL_THREADS
+            .initialize_thread(
+                tb,
+                KernelStackDescriptor {
+                    bottom: bot_b,
+                    top: top_b,
+                    backing: None,
+                },
+                ferrum_thread_trampoline,
+                worker_b,
+                0,
+                ThreadAddressSpace::KernelOnly,
+            )
+            .expect("init b");
+
+        WP08_PROCS
+            .attach_thread(&KERNEL_THREADS, pid, ta)
+            .expect("attach a");
+        WP08_PROCS
+            .attach_thread(&KERNEL_THREADS, pid, tb)
+            .expect("attach b");
+        WP08_PROCS
+            .commit_process(&WP08_DOMAINS, &KERNEL_THREADS, &KERNEL_SCHEDULER, pid)
+            .expect("commit proc");
+        KERNEL_THREADS.mark_ready(tb).expect("mark b ready");
+        KERNEL_SCHEDULER
+            .enqueue_ready(&KERNEL_THREADS, tb)
+            .expect("enqueue b");
+
+        // Trigger initial dispatch from idle bootstrap context (`IF=0` across `ferrum_context_switch`).
+        if let Ok(Some((prev_rsp_ptr, next_rsp))) =
+            KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Ready)
+        {
+            // SAFETY: Switching from idle/bootstrap stack into `ta`.
+            unsafe {
+                ferrum_context_switch(prev_rsp_ptr, next_rsp);
+            }
+        }
+
+        // Idle loop: wait with `IF=1` for timer IRQs and worker completion.
+        let mut idle_iters = 0usize;
+        loop {
+            STORM_DETECTOR.record_drain_progress(0);
+            let sa = KERNEL_THREADS.thread_state(ta);
+            let sb = KERNEL_THREADS.thread_state(tb);
+            if sa == Ok(ThreadState::Exited) && sb == Ok(ThreadState::Exited) {
+                break;
+            }
+            if idle_iters > 200 {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp08 threads did not complete");
+            }
+            idle_iters += 1;
+            // SAFETY: `IF=1` in idle loop; timer IRQ will wake/preempt.
+            unsafe {
+                core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+            }
+        }
+        // SAFETY: Workers completed; disable IF before final verification & halt.
+        unsafe {
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+
+        if KERNEL_THREADS.join(ta) != Ok(11) || KERNEL_THREADS.join(tb) != Ok(22) {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 unexpected join code");
+        }
+        if WORKER_A_STAGE.load(AtOrd::Acquire) != 2 || WORKER_B_STAGE.load(AtOrd::Acquire) != 2 {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 worker stages incomplete");
+        }
+        let stats = KERNEL_SCHEDULER.stats().expect("sched stats");
+        if stats.context_switches < 3 || stats.timer_preemptions == 0 {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 insufficient real switches");
+        }
+        let exit_status = WP08_PROCS
+            .exit_process(&WP08_DOMAINS, &KERNEL_THREADS, &WP08_REV, pid, 0)
+            .expect("exit proc");
+        if !exit_status.domains_reclaimed {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp08 domain not reclaimed");
+        }
+        emit_info(b"Wp08SchedVerified");
     }
 
     #[allow(unreachable_code)]
