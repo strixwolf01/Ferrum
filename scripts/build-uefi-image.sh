@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+LIMINE_TAG="v8.7.0-binary"
+LIMINE_EFI_URL="https://raw.githubusercontent.com/limine-bootloader/limine/${LIMINE_TAG}/BOOTX64.EFI"
+LIMINE_EFI_SHA256="51ca2b20ed14bbc678a396cdfb0c1d941acbc155cabebc9bfafabe4cdae1be73"
+
+PROFILE="${1:-debug}"
+if [[ "$PROFILE" == "release" ]]; then
+    cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --release --locked
+    KERNEL_ELF="$repo_root/target/x86_64-unknown-none/release/kernel"
+else
+    cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --locked
+    KERNEL_ELF="$repo_root/target/x86_64-unknown-none/debug/kernel"
+fi
+
+python3 scripts/check-kernel-elf.py "$KERNEL_ELF"
+
+OUT_DIR="$repo_root/target/uefi"
+CACHE_EFI="$OUT_DIR/BOOTX64-${LIMINE_TAG}.EFI"
+ESP_IMG="$OUT_DIR/ferrum-esp.img"
+mkdir -p "$OUT_DIR"
+
+if [[ ! -f "$CACHE_EFI" ]]; then
+    if [[ -f "/tmp/BOOTX64.EFI" ]]; then
+        cp "/tmp/BOOTX64.EFI" "$CACHE_EFI"
+    else
+        curl -fsSL "$LIMINE_EFI_URL" -o "$CACHE_EFI"
+    fi
+fi
+
+echo "${LIMINE_EFI_SHA256}  ${CACHE_EFI}" | sha256sum -c -
+
+rm -f "$ESP_IMG"
+truncate -s 64M "$ESP_IMG"
+mformat -i "$ESP_IMG" -F ::
+mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+mcopy -i "$ESP_IMG" "$CACHE_EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$ESP_IMG" "$repo_root/boot/limine.conf" ::/boot/limine/limine.conf
+mcopy -i "$ESP_IMG" "$KERNEL_ELF" ::/boot/kernel
+
+echo "UEFI ESP image built: $ESP_IMG"
+sha256sum "$KERNEL_ELF" "$ESP_IMG"
