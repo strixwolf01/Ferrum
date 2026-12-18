@@ -58,11 +58,13 @@ impl<T> TaskLock<T> {
         }
 
         preempt_disable()?;
+        let was_if = save_and_disable_local_if();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            restore_local_if(was_if);
             let _ = preempt_enable();
             return Err(SyncError::BusyOrRecursive);
         }
@@ -70,9 +72,11 @@ impl<T> TaskLock<T> {
         let lock_ptr = (self as *const Self) as usize;
         if let Err(e) = with_cpu_sync(|cpu| cpu.locks.acquire(self.rank, lock_ptr)) {
             self.locked.store(false, Ordering::Release);
+            restore_local_if(was_if);
             let _ = preempt_enable();
             return Err(e);
         }
+        restore_local_if(was_if);
 
         Ok(TaskLockGuard {
             lock: self,
@@ -106,8 +110,10 @@ impl<T> DerefMut for TaskLockGuard<'_, T> {
 impl<T> Drop for TaskLockGuard<'_, T> {
     fn drop(&mut self) {
         let lock_ptr = (self.lock as *const TaskLock<T>) as usize;
+        let was_if = save_and_disable_local_if();
         let _ = with_cpu_sync(|cpu| cpu.locks.release(lock_ptr));
         self.lock.locked.store(false, Ordering::Release);
+        restore_local_if(was_if);
         let _ = preempt_enable();
     }
 }

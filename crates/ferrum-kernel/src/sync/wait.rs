@@ -19,6 +19,7 @@ pub enum WaitState {
     Woken,
     Cancelled,
     TimedOut,
+    Retired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct WaitToken {
 struct WaitSlot {
     state: WaitState,
     generation: u32,
+    seq: u64,
     deadline_ns: Option<u64>,
 }
 
@@ -46,6 +48,7 @@ impl WaitSlot {
         Self {
             state: WaitState::Empty,
             generation: 1,
+            seq: 0,
             deadline_ns: None,
         }
     }
@@ -54,6 +57,7 @@ impl WaitSlot {
 struct WaitQueueInner {
     slots: [WaitSlot; MAX_WAITERS],
     active_waiters: usize,
+    next_seq: u64,
 }
 
 impl WaitQueueInner {
@@ -61,6 +65,7 @@ impl WaitQueueInner {
         Self {
             slots: [WaitSlot::empty(); MAX_WAITERS],
             active_waiters: 0,
+            next_seq: 1,
         }
     }
 
@@ -70,19 +75,31 @@ impl WaitQueueInner {
             return Err(SyncError::StaleWaitToken);
         }
         let slot = &self.slots[idx];
-        if slot.state == WaitState::Empty || slot.generation != token.generation {
+        if slot.state == WaitState::Empty
+            || slot.state == WaitState::Retired
+            || slot.generation != token.generation
+        {
             return Err(SyncError::StaleWaitToken);
         }
         Ok(idx)
     }
 
     fn retire_slot(&mut self, idx: usize) {
-        let next_gen = self.slots[idx].generation.wrapping_add(1).max(1);
-        self.slots[idx] = WaitSlot {
-            state: WaitState::Empty,
-            generation: next_gen,
-            deadline_ns: None,
-        };
+        if let Some(next_gen) = self.slots[idx].generation.checked_add(1) {
+            self.slots[idx] = WaitSlot {
+                state: WaitState::Empty,
+                generation: next_gen,
+                seq: 0,
+                deadline_ns: None,
+            };
+        } else {
+            self.slots[idx] = WaitSlot {
+                state: WaitState::Retired,
+                generation: u32::MAX,
+                seq: 0,
+                deadline_ns: None,
+            };
+        }
     }
 }
 
@@ -112,10 +129,16 @@ impl WaitQueue {
         let Some(idx) = guard.slots.iter().position(|s| s.state == WaitState::Empty) else {
             return Err(SyncError::WaiterCapacityExhausted);
         };
+        let Some(seq) = guard.next_seq.checked_add(1) else {
+            return Err(SyncError::WaiterCapacityExhausted);
+        };
+        let assigned_seq = guard.next_seq;
+        guard.next_seq = seq;
         let generation = guard.slots[idx].generation;
         guard.slots[idx] = WaitSlot {
             state: WaitState::Waiting,
             generation,
+            seq: assigned_seq,
             deadline_ns,
         };
         guard.active_waiters += 1;
@@ -127,7 +150,14 @@ impl WaitQueue {
 
     /// Enforces the no-block-while-locked contract (`WP06-07`) and checks whether
     /// `token` has already reached a terminal state (`Woken`, `Cancelled`, `TimedOut`).
-    pub fn commit_or_poll(&self, token: WaitToken) -> Result<Option<WaitOutcome>, SyncError> {
+    ///
+    /// **WP-08 boundary:** Returning `Ok(None)` does NOT commit a Thread to a
+    /// Scheduler blocked state. Callers must NOT sleep on `Ok(None)` without
+    /// WP-08's atomic scheduler handshake.
+    pub fn check_blocking_and_poll(
+        &self,
+        token: WaitToken,
+    ) -> Result<Option<WaitOutcome>, SyncError> {
         check_may_block()?;
         self.poll_outcome(token)
     }
@@ -141,7 +171,7 @@ impl WaitQueue {
             WaitState::Woken => Some(WaitOutcome::Woken),
             WaitState::Cancelled => Some(WaitOutcome::Cancelled),
             WaitState::TimedOut => Some(WaitOutcome::TimedOut),
-            WaitState::Empty => None,
+            WaitState::Empty | WaitState::Retired => None,
         })
     }
 
@@ -154,21 +184,28 @@ impl WaitQueue {
             WaitState::Woken => WaitOutcome::Woken,
             WaitState::Cancelled => WaitOutcome::Cancelled,
             WaitState::TimedOut => WaitOutcome::TimedOut,
-            WaitState::Empty => return Err(SyncError::StaleWaitToken),
+            WaitState::Empty | WaitState::Retired => return Err(SyncError::StaleWaitToken),
         };
         guard.retire_slot(idx);
         Ok(Some(outcome))
     }
 
-    /// Wakes the oldest `Waiting` waiter (`Waiting -> Woken`), returning `true` if one was woken.
+    /// Wakes the oldest `Waiting` waiter in FIFO registration order (`Waiting -> Woken`),
+    /// returning `true` if one was woken.
     pub fn wake_one(&self) -> Result<bool, SyncError> {
         let mut guard = self.inner.try_lock()?;
-        for slot in &mut guard.slots {
-            if slot.state == WaitState::Waiting {
-                slot.state = WaitState::Woken;
-                guard.active_waiters -= 1;
-                return Ok(true);
+        let mut oldest_idx: Option<usize> = None;
+        let mut oldest_seq = u64::MAX;
+        for (idx, slot) in guard.slots.iter().enumerate() {
+            if slot.state == WaitState::Waiting && slot.seq < oldest_seq {
+                oldest_seq = slot.seq;
+                oldest_idx = Some(idx);
             }
+        }
+        if let Some(idx) = oldest_idx {
+            guard.slots[idx].state = WaitState::Woken;
+            guard.active_waiters -= 1;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -221,6 +258,21 @@ impl WaitQueue {
 
     pub fn active_waiting_count(&self) -> Result<usize, SyncError> {
         Ok(self.inner.try_lock()?.active_waiters)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_max_generation_for_test(&self, slot_idx: usize) {
+        if let Ok(mut guard) = self.inner.try_lock()
+            && slot_idx < MAX_WAITERS
+            && guard.slots[slot_idx].state == WaitState::Empty
+        {
+            guard.slots[slot_idx].generation = u32::MAX;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_state_for_test(&self, slot_idx: usize) -> WaitState {
+        self.inner.try_lock().unwrap().slots[slot_idx].state
     }
 }
 

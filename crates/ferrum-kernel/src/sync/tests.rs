@@ -87,23 +87,42 @@ fn sync_task_lock_rank_recursion_and_guard_drop() {
         assert_eq!(low.try_lock().err(), Some(SyncError::BusyOrRecursive));
         assert_eq!(preempt_count(), 1);
 
-        // Increasing rank (10 -> 20) succeeds.
+        // Increasing rank (10 -> 20) succeeds and keeps prior IF=1 intact during critical section.
+        assert!(host_if_enabled());
+        assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 1);
         let g2 = high.try_lock().unwrap();
         assert_eq!(*g2, 20);
         assert_eq!(preempt_count(), 2);
+        assert!(host_if_enabled());
+        assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 2);
 
-        // Equal rank (20 -> 20) rejected in Debug without leaking preempt_count.
+        // Equal rank (20 -> 20) rejected in Debug without leaking preempt_count, locks, or IF.
         #[cfg(debug_assertions)]
         {
             assert_eq!(equal.try_lock().err(), Some(SyncError::RankViolation));
             assert_eq!(preempt_count(), 2);
+            assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 2);
             assert!(!equal.is_locked());
+            assert!(host_if_enabled());
         }
         #[cfg(not(debug_assertions))]
         let _ = &equal;
     }
     assert_eq!(preempt_count(), 0);
+    assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 0);
+    assert!(!low.is_locked() && !high.is_locked());
     assert!(preemptible());
+
+    // TaskLock entered with IF=0 preserves IF=0 throughout critical section and after drop.
+    set_host_if(false);
+    {
+        let _g = low.try_lock().unwrap();
+        assert!(!host_if_enabled());
+        assert!(low.is_locked());
+    }
+    assert!(!host_if_enabled());
+    assert!(!low.is_locked());
+    set_host_if(true);
 
     // Decreasing rank (20 -> 10) rejected in Debug.
     {
@@ -223,7 +242,7 @@ fn sync_wait_queue_lifecycle_races_and_capacity() {
     let t1 = wq.register_waiter().unwrap();
     assert_eq!(wq.poll_outcome(t1), Ok(None));
     assert!(wq.wake_one().unwrap());
-    assert_eq!(wq.commit_or_poll(t1), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(wq.check_blocking_and_poll(t1), Ok(Some(WaitOutcome::Woken)));
     assert_eq!(wq.consume_outcome(t1), Ok(Some(WaitOutcome::Woken)));
     // Second consume rejected as stale (no double completion).
     assert_eq!(wq.consume_outcome(t1), Err(SyncError::StaleWaitToken));
@@ -252,7 +271,10 @@ fn sync_wait_queue_lifecycle_races_and_capacity() {
     let lock = TaskLock::new(LockRank::VMM, ());
     {
         let _g = lock.try_lock().unwrap();
-        assert_eq!(wq.commit_or_poll(t5), Err(SyncError::BlockingWhileLocked));
+        assert_eq!(
+            wq.check_blocking_and_poll(t5),
+            Err(SyncError::BlockingWhileLocked)
+        );
     }
     wq.cancel(t5).unwrap();
     assert_eq!(wq.consume_outcome(t5), Ok(Some(WaitOutcome::Cancelled)));
@@ -321,4 +343,60 @@ fn sync_pmm_vmm_rank_order_and_reentrancy() {
         VmmError::SyncViolation(SyncError::RankViolation),
         VmmError::SyncViolation(SyncError::RankViolation)
     );
+}
+
+#[test]
+fn sync_wait_queue_fifo_slot_reuse_and_generation_retirement() {
+    let wq = WaitQueue::new();
+
+    // 1. FIFO wake order across out-of-order slot reuse:
+    // Register t1 (slot 0), t2 (slot 1), t3 (slot 2). Cancel t1, consume t1 -> slot 0 becomes Empty.
+    // Register t4 -> reuses slot 0, but has a newer sequence number than t2 and t3!
+    let t1 = wq.register_waiter().unwrap();
+    let t2 = wq.register_waiter().unwrap();
+    let t3 = wq.register_waiter().unwrap();
+    wq.cancel(t1).unwrap();
+    assert_eq!(wq.consume_outcome(t1), Ok(Some(WaitOutcome::Cancelled)));
+
+    let t4 = wq.register_waiter().unwrap();
+    // `wake_one` MUST wake t2 (oldest), NOT t4 (which occupies slot 0).
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.poll_outcome(t2), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(wq.poll_outcome(t4), Ok(None));
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.poll_outcome(t3), Ok(Some(WaitOutcome::Woken)));
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.poll_outcome(t4), Ok(Some(WaitOutcome::Woken)));
+
+    for tok in [t2, t3, t4] {
+        assert_eq!(wq.consume_outcome(tok), Ok(Some(WaitOutcome::Woken)));
+    }
+
+    // 2. Generation exhaustion permanently retires slot 0 and keeps old token stale.
+    let wq_ret = WaitQueue::new();
+    wq_ret.force_max_generation_for_test(0);
+    let t_max = wq_ret.register_waiter().unwrap();
+    assert!(wq_ret.wake_one().unwrap());
+    assert_eq!(wq_ret.consume_outcome(t_max), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(wq_ret.slot_state_for_test(0), WaitState::Retired);
+    assert_eq!(wq_ret.poll_outcome(t_max), Err(SyncError::StaleWaitToken));
+    assert_eq!(
+        wq_ret.consume_outcome(t_max),
+        Err(SyncError::StaleWaitToken)
+    );
+
+    // Retired slot 0 is never reused: only MAX_WAITERS - 1 registrations succeed.
+    let mut others: [Option<WaitToken>; MAX_WAITERS - 1] = [None; MAX_WAITERS - 1];
+    for slot in &mut others {
+        *slot = Some(wq_ret.register_waiter().unwrap());
+    }
+    assert_eq!(
+        wq_ret.register_waiter(),
+        Err(SyncError::WaiterCapacityExhausted)
+    );
+    assert_eq!(wq_ret.wake_all().unwrap(), MAX_WAITERS - 1);
+    for t in others.into_iter().flatten() {
+        assert_eq!(wq_ret.consume_outcome(t), Ok(Some(WaitOutcome::Woken)));
+    }
+    assert_eq!(wq_ret.slot_state_for_test(0), WaitState::Retired);
 }

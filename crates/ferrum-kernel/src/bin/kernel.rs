@@ -873,7 +873,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         let wq = WaitQueue::new();
         let tok = wq.register_waiter().expect("register waiter");
         if !wq.wake_one().expect("wake_one")
-            || wq.commit_or_poll(tok) != Ok(Some(WaitOutcome::Woken))
+            || wq.check_blocking_and_poll(tok) != Ok(Some(WaitOutcome::Woken))
             || wq.consume_outcome(tok) != Ok(Some(WaitOutcome::Woken))
         {
             emit_fatal_and_halt(EVENT_STAGE, b"wp06 waitqueue failed");
