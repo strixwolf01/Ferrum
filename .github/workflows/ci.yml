@@ -51,3 +51,36 @@ jobs:
 
       - name: Validate Cargo metadata
         run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+  qemu-runtime:
+    name: QEMU/OVMF UEFI runtime verification
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-none
+
+      - name: Install QEMU, OVMF, and mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools
+          qemu-system-x86_64 --version
+          dpkg-query -W qemu-system-x86 ovmf mtools
+
+      - name: Run QEMU/OVMF boot, exception, NMI, and serial checks
+        run: python3 scripts/verify-qemu-runtime.py
+
+      - name: Upload runtime serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wp02-qemu-serial-logs
+          path: target/uefi/*.log
+          if-no-files-found: warn

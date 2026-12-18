@@ -78,6 +78,7 @@ fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
             let _ = (*core::ptr::addr_of!(EARLY_COM1)).write_record(&rec);
         }
     }
+    #[allow(unreachable_code)]
     terminal_halt();
 }
 
@@ -85,11 +86,17 @@ fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
 pub extern "C" fn ferrum_exception_fatal(
     frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
 ) -> ! {
-    let mut msg = *b"fatal exception vec=000";
+    let mut msg = *b"fatal exception vec=000 err=00000000";
     let v = (frame.vector & 0xff) as u8;
     msg[20] = b'0' + (v / 100);
     msg[21] = b'0' + ((v / 10) % 10);
     msg[22] = b'0' + (v % 10);
+    let err = frame.error_code as u32;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in 0..8 {
+        let nibble = ((err >> ((7 - i) * 4)) & 0xf) as usize;
+        msg[28 + i] = HEX[nibble];
+    }
     emit_fatal_and_halt(EVENT_EXCEPTION, &msg);
 }
 
@@ -99,6 +106,7 @@ pub extern "C" fn ferrum_nmi_emergency(
 ) -> ! {
     // NMI-safe emergency slot only: no normal locks, no serial polling, no GS.
     let _ = NMI_EMERGENCY.record_nmi(frame.rip, frame.rsp);
+    #[allow(unreachable_code)]
     terminal_halt();
 }
 
@@ -156,6 +164,26 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         emit_fatal_and_halt(EVENT_STAGE, b"exception ready state failed");
     }
     emit_info(b"ExceptionReady");
+
+    #[cfg(feature = "test-fault-ud2")]
+    // SAFETY: Controlled QEMU test-only #UD injection after ExceptionReady.
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn));
+    }
+
+    #[cfg(feature = "test-fault-gp")]
+    // SAFETY: Controlled QEMU test-only #GP(0x1230) injection via invalid DS selector.
+    unsafe {
+        core::arch::asm!("mov ax, 0x1230", "mov ds, ax", options(noreturn));
+    }
+
+    #[cfg(feature = "test-fault-df")]
+    // SAFETY: Controlled QEMU test-only #DF injection by setting unmapped RSP then ud2.
+    unsafe {
+        core::arch::asm!("mov rsp, 0", "ud2", options(noreturn));
+    }
+
+    #[allow(unreachable_code)]
     terminal_halt();
 }
 

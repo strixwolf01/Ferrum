@@ -12,6 +12,9 @@ workspace = true
 
 [features]
 kernel-image = []
+test-fault-ud2 = ["kernel-image"]
+test-fault-gp = ["kernel-image"]
+test-fault-df = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

@@ -9,11 +9,12 @@ LIMINE_EFI_URL="https://raw.githubusercontent.com/limine-bootloader/limine/${LIM
 LIMINE_EFI_SHA256="51ca2b20ed14bbc678a396cdfb0c1d941acbc155cabebc9bfafabe4cdae1be73"
 
 PROFILE="${1:-debug}"
+FEATURES="${FERRUM_KERNEL_FEATURES:-kernel-image}"
 if [[ "$PROFILE" == "release" ]]; then
-    cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --release --locked
+    cargo build --package ferrum-kernel --bin kernel --features "$FEATURES" --target x86_64-unknown-none --release --locked
     KERNEL_ELF="$repo_root/target/x86_64-unknown-none/release/kernel"
 else
-    cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --locked
+    cargo build --package ferrum-kernel --bin kernel --features "$FEATURES" --target x86_64-unknown-none --locked
     KERNEL_ELF="$repo_root/target/x86_64-unknown-none/debug/kernel"
 fi
 
