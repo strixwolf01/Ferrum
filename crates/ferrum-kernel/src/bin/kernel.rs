@@ -279,8 +279,8 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     }
     emit_info(b"BootContractValidated");
 
-    let Ok(cpu_caps) = ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu() else {
-        emit_fatal_and_halt(EVENT_STAGE, b"cpu validation failed");
+    let Ok(cpu_caps) = ferrum_kernel::arch::x86_64::cpu::ensure_nx_enabled() else {
+        emit_fatal_and_halt(EVENT_STAGE, b"cpu validation or NX activation failed");
     };
     if ferrum_kernel::arch::x86_64::gdt_tss::validate_kernel_gdt_and_tss().is_err() {
         emit_fatal_and_halt(EVENT_STAGE, b"gdt/tss validation failed");
@@ -547,7 +547,6 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         return None;
                     }
                     let b1 = pmm.allocate_frames(1, 1).ok()?;
-                    let b1_phys = b1.start_phys();
                     let vr = VirtRange::from_base_pages(0x0040_0000, 1).ok()?;
                     vmm.map_user_range(
                         pmm,
@@ -555,7 +554,8 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         &hw_tlb,
                         &h,
                         vr,
-                        b1_phys,
+                        &b1,
+                        0,
                         MapPermissions::USER_RW,
                     )
                     .ok()?;
@@ -568,8 +568,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         &hw_tlb,
                         &h,
                         kr,
-                        b1_phys,
-                        MapPermissions::KERNEL_RW,
+                        &b1,
+                        0,
+                        MapPermissions::USER_RW,
                     ) != Err(VmmError::ProtectedKernelRange)
                     {
                         return None;
@@ -592,17 +593,17 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     vmm.protect_user_range(&mut hhdm_mem, &hw_tlb, &h, vr, MapPermissions::USER_R)
                         .ok()?;
 
-                    // Active unmap + invlpg -> safe PMM Freed.
-                    let inv = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr).ok()?;
-                    if !inv
-                        || vmm.reclaim_unmapped_backing(pmm, b1, inv).ok()? != ReclaimOutcome::Freed
+                    // Active unmap + invlpg + VMM-bound reclaim -> safe PMM Freed.
+                    if vmm
+                        .unmap_and_reclaim_backing(pmm, &mut hhdm_mem, &hw_tlb, &h, vr, b1)
+                        .ok()?
+                        != ReclaimOutcome::Freed
                     {
                         return None;
                     }
 
                     // Inactive unmap -> Quarantined.
                     let b2 = pmm.allocate_frames(1, 1).ok()?;
-                    let b2_phys = b2.start_phys();
                     let vr2 = VirtRange::from_base_pages(0x0050_0000, 1).ok()?;
                     vmm.map_user_range(
                         pmm,
@@ -610,20 +611,21 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         &hw_tlb,
                         &h,
                         vr2,
-                        b2_phys,
+                        &b2,
+                        0,
                         MapPermissions::USER_RW,
                     )
                     .ok()?;
                     vmm.deactivate_to_kernel(&hw_tlb).ok()?;
-                    let inv2 = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr2).ok()?;
-                    if inv2
-                        || vmm.reclaim_unmapped_backing(pmm, b2, inv2).ok()?
-                            != ReclaimOutcome::Quarantined
+                    if vmm
+                        .unmap_and_reclaim_backing(pmm, &mut hhdm_mem, &hw_tlb, &h, vr2, b2)
+                        .ok()?
+                        != ReclaimOutcome::Quarantined
                     {
                         return None;
                     }
 
-                    vmm.destroy(pmm, h).ok()?;
+                    vmm.destroy(pmm, &mut hhdm_mem, h).ok()?;
                     Some(())
                 })
                 .ok()
@@ -650,13 +652,16 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     &hw_tlb,
                     &h,
                     vr,
-                    b1.start_phys(),
+                    &b1,
+                    0,
                     MapPermissions::USER_RW,
                 )
                 .ok()?;
                 vmm.publish(&hhdm_mem, &h).ok()?;
                 vmm.activate(&hw_tlb, &h).ok()?;
-                let _ = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr).ok()?;
+                let _ = vmm
+                    .unmap_user_range(pmm, &mut hhdm_mem, &hw_tlb, &h, vr)
+                    .ok()?;
                 // Hardware access after invlpg must trigger #PF (NotPresent)!
                 // SAFETY: Intentionally triggers controlled #PF after unmap + invlpg.
                 unsafe {
@@ -666,6 +671,41 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             })
         });
         emit_fatal_and_halt(EVENT_STAGE, b"wp05 pf did not trigger");
+    }
+
+    #[cfg(feature = "test-wp05-nx")]
+    {
+        use ferrum_kernel::vmm::MapPermissions;
+        let _ = KERNEL_VMM.with_vmm(|vmm| {
+            KERNEL_PMM.with_allocator(|pmm| {
+                let h = vmm.create_address_space(pmm, &mut hhdm_mem).ok()?;
+                let b1 = pmm.allocate_frames(1, 1).ok()?;
+                let vr = VirtRange::from_base_pages(0x0040_0000, 1).ok()?;
+                vmm.map_user_range(
+                    pmm,
+                    &mut hhdm_mem,
+                    &hw_tlb,
+                    &h,
+                    vr,
+                    &b1,
+                    0,
+                    MapPermissions::USER_RW,
+                )
+                .ok()?;
+                vmm.publish(&hhdm_mem, &h).ok()?;
+                vmm.activate(&hw_tlb, &h).ok()?;
+                // Write `ret` (0xC3) into RW+NX page, then attempt instruction fetch.
+                // Hardware NX enforcement traps with #PF ProtectionViolation (P=1, I/D=1 -> 0x11).
+                // SAFETY: Controlled NX fault verification on active CR3.
+                unsafe {
+                    core::ptr::write_volatile(0x0040_0000u64 as *mut u8, 0xC3);
+                    let f: extern "C" fn() = core::mem::transmute(0x0040_0000usize);
+                    f();
+                }
+                Some(())
+            })
+        });
+        emit_fatal_and_halt(EVENT_STAGE, b"wp05 nx fault did not trigger");
     }
 
     #[cfg(feature = "test-wp04-pmm")]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Build-then-publish Address Space lifecycle, 4-level page-table management,
-//! CR3/TLB protocol, and VMM->PMM reclamation integration (`WP-05`, `AC-03`).
+//! CR3/TLB protocol, failure-safe transactions, and VMM->PMM reclamation (`WP-05`, `AC-03`).
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -20,6 +20,7 @@ pub const MAX_ADDRESS_SPACES: usize = 16;
 pub const MAX_MAPPINGS_PER_SPACE: usize = 64;
 pub const MAX_PT_FRAMES_PER_SPACE: usize = 64;
 pub const MAX_KERNEL_PT_FRAMES: usize = 256;
+pub const MAX_PAGES_PER_TX: usize = 64;
 
 static NEXT_VMM_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -49,6 +50,10 @@ pub struct MappingRecord {
     pub phys_start: u64,
     pub perms: MapPermissions,
     pub active: bool,
+    pub backing_allocator_id: u32,
+    pub backing_slot_idx: u16,
+    pub backing_generation: u32,
+    pub pin_held: bool,
 }
 
 impl MappingRecord {
@@ -61,6 +66,10 @@ impl MappingRecord {
             phys_start: 0,
             perms: MapPermissions::KERNEL_R,
             active: false,
+            backing_allocator_id: 0,
+            backing_slot_idx: 0,
+            backing_generation: 0,
+            pin_held: false,
         }
     }
 }
@@ -153,7 +162,7 @@ impl VmmManager {
     }
 
     /// Initializes the Kernel-owned 4-level root page table from `BootContract` and `layout`,
-    /// then switches `CR3` to it. Rolls back all PMM frames if any mapping fails.
+    /// then switches `CR3` to it. Fails closed if hardware NX is not enabled.
     pub fn init_kernel_space(
         &mut self,
         pmm: &mut PmmAllocator,
@@ -166,9 +175,12 @@ impl VmmManager {
         if self.initialized {
             return Err(VmmError::AlreadyInitialized);
         }
+        if !nx_enabled {
+            return Err(VmmError::NxNotSupported);
+        }
         let vmm_id = alloc_vmm_id(&NEXT_VMM_ID)?;
         self.phys_addr_width = contract.phys_addr_width;
-        self.nx_enabled = nx_enabled;
+        self.nx_enabled = true;
 
         let root = pmm.allocate_frames(1, 1)?;
         let root_phys = root.start_phys();
@@ -181,19 +193,16 @@ impl VmmManager {
         self.kernel_root_phys = root_phys;
         self.kernel_pt_len = 0;
 
-        // Map Kernel .text (RX), .rodata (R), .data/.bss (RW).
         if let Err(e) = self.map_kernel_segments(pmm, mem, layout) {
             self.rollback_kernel_init(pmm);
             return Err(e);
         }
 
-        // Map HHDM RAM / boot / firmware regions with KERNEL_RW (writable + NX).
         if let Err(e) = self.map_hhdm_regions(pmm, mem, contract, layout.hhdm_offset) {
             self.rollback_kernel_init(pmm);
             return Err(e);
         }
 
-        // Publish and activate Kernel-owned CR3.
         self.vmm_id = vmm_id;
         self.initialized = true;
         self.active_slot = None;
@@ -376,7 +385,10 @@ impl VmmManager {
             }
         };
         // SAFETY: `parent_phys` is exclusively held by `VmmManager`.
-        unsafe { mem.page_mut(parent_phys) }?.entries[index] = pte;
+        if let Err(e) = unsafe { mem.page_mut(parent_phys) }.map(|p| p.entries[index] = pte) {
+            let _ = pmm.rollback_unpublished(child);
+            return Err(e);
+        }
         pt_frames[*pt_len] = Some(child);
         *pt_len += 1;
         Ok(child_phys)
@@ -401,7 +413,6 @@ impl VmmManager {
         let root_phys = root.start_phys();
         let root_range = root.range();
 
-        // Copy Kernel upper-half PML4 entries [256..512] into the new private PML4.
         let copy_res = (|| -> Result<(), VmmError> {
             let mut upper = [PageTableEntry::EMPTY; 256];
             // SAFETY: `kernel_root_phys` is valid and owned by `VmmManager`.
@@ -432,7 +443,8 @@ impl VmmManager {
         })
     }
 
-    /// Maps a user-half virtual range in `handle` (rejects protected Kernel upper-half).
+    /// Maps a user-half virtual range backed by a validated, pinned PMM [`FrameExtentHandle`].
+    /// Rejects Kernel upper-half ranges, supervisor-only permissions, overlaps, and invalid extents.
     #[allow(clippy::too_many_arguments)]
     pub fn map_user_range(
         &mut self,
@@ -441,16 +453,36 @@ impl VmmManager {
         tlb: &dyn HardwareTlb,
         handle: &AddressSpaceHandle,
         vrange: VirtRange,
-        phys_start: u64,
+        backing: &FrameExtentHandle,
+        backing_offset_frames: u64,
         perms: MapPermissions,
     ) -> Result<(), VmmError> {
         if vrange.is_kernel_half() {
             return Err(VmmError::ProtectedKernelRange);
         }
-        perms.validate()?;
-        if (phys_start & (PAGE_SIZE - 1)) != 0 {
-            return Err(VmmError::MisalignedAddress);
+        if !perms.user {
+            return Err(VmmError::SupervisorPermissionInUserSpace);
         }
+        perms.validate()?;
+
+        let pages = vrange.page_count();
+        if pages > MAX_PAGES_PER_TX as u64 {
+            return Err(VmmError::InvalidRange);
+        }
+        let end_frame_offset = backing_offset_frames
+            .checked_add(pages)
+            .ok_or(VmmError::ArithmeticOverflow)?;
+        if end_frame_offset > backing.frame_count() {
+            return Err(VmmError::InvalidRange);
+        }
+        let offset_bytes = backing_offset_frames
+            .checked_mul(PAGE_SIZE)
+            .ok_or(VmmError::ArithmeticOverflow)?;
+        let phys_start = backing
+            .start_phys()
+            .checked_add(offset_bytes)
+            .ok_or(VmmError::ArithmeticOverflow)?;
+
         let idx = self.validate_handle(handle)?;
         if !matches!(
             self.spaces[idx].state,
@@ -461,17 +493,18 @@ impl VmmManager {
         if self.spaces[idx].mapping_len >= MAX_MAPPINGS_PER_SPACE {
             return Err(VmmError::MappingCapacityExhausted);
         }
-
-        let pages = vrange.page_count();
-        let total_bytes = pages
-            .checked_mul(PAGE_SIZE)
-            .ok_or(VmmError::ArithmeticOverflow)?;
-        let phys_end = phys_start
-            .checked_add(total_bytes)
-            .ok_or(VmmError::ArithmeticOverflow)?;
-        if phys_end > self.phys_addr_width.exclusive_limit() {
-            return Err(VmmError::PhysAddressOutOfRange);
+        for m in self.spaces[idx]
+            .mappings
+            .iter()
+            .take(self.spaces[idx].mapping_len)
+        {
+            if m.active && m.vrange.overlaps(vrange) {
+                return Err(VmmError::AlreadyMapped);
+            }
         }
+
+        // Validate and pin the backing extent before mutating any page table.
+        pmm.pin(backing)?;
 
         let root_phys = handle.root_phys.start();
         let width = self.phys_addr_width;
@@ -523,14 +556,15 @@ impl VmmManager {
             })();
 
             if let Err(e) = res {
-                // Roll back any pages already inserted in this failed map call.
                 for r in 0..mapped_pages {
-                    let _ = Self::clear_leaf_pte(
+                    let _ = Self::write_existing_leaf_pte(
                         mem,
                         root_phys,
                         vrange.start() + (r as u64) * PAGE_SIZE,
+                        PageTableEntry::EMPTY,
                     );
                 }
+                let _ = pmm.unpin(backing);
                 return Err(e);
             }
         }
@@ -541,6 +575,10 @@ impl VmmManager {
             phys_start,
             perms,
             active: true,
+            backing_allocator_id: backing.allocator_id(),
+            backing_slot_idx: backing.slot_idx(),
+            backing_generation: backing.generation(),
+            pin_held: true,
         };
         self.spaces[idx].mapping_len += 1;
 
@@ -552,8 +590,8 @@ impl VmmManager {
         Ok(())
     }
 
-    /// Changes permissions on an existing user-half mapping (`W^X` enforced).
-    /// Executes `invlpg` on every page before returning if the space is active.
+    /// Failure-safe multi-page permission transition (`W^X` and user-only enforced).
+    /// Restores all modified PTEs on partial failure or quarantines the Address Space.
     pub fn protect_user_range(
         &mut self,
         mem: &mut dyn PhysPageAccessor,
@@ -565,7 +603,14 @@ impl VmmManager {
         if vrange.is_kernel_half() {
             return Err(VmmError::ProtectedKernelRange);
         }
+        if !new_perms.user {
+            return Err(VmmError::SupervisorPermissionInUserSpace);
+        }
         new_perms.validate()?;
+        let pages = vrange.page_count();
+        if pages > MAX_PAGES_PER_TX as u64 {
+            return Err(VmmError::InvalidRange);
+        }
         let idx = self.validate_handle(handle)?;
         if !matches!(
             self.spaces[idx].state,
@@ -582,17 +627,35 @@ impl VmmManager {
             .ok_or(VmmError::NotMapped)?;
 
         let root_phys = handle.root_phys.start();
-        let pages = vrange.page_count();
-        for p in 0..pages {
-            let vaddr_u64 = vrange.start() + p * PAGE_SIZE;
-            let phys = self.spaces[idx].mappings[rec_idx].phys_start + p * PAGE_SIZE;
+        let mut old_ptes = [PageTableEntry::EMPTY; MAX_PAGES_PER_TX];
+        for (p_idx, old_slot) in old_ptes.iter_mut().take(pages as usize).enumerate() {
+            let vaddr_u64 = vrange.start() + (p_idx as u64) * PAGE_SIZE;
+            *old_slot = Self::read_existing_leaf_pte(mem, root_phys, vaddr_u64)?;
+        }
+
+        let is_active = self.active_slot == Some(idx);
+        for (done, p_slot) in old_ptes.iter().take(pages as usize).enumerate() {
+            let vaddr_u64 = vrange.start() + (done as u64) * PAGE_SIZE;
+            let phys = p_slot.phys_addr();
             let leaf =
                 PageTableEntry::from_leaf(phys, new_perms, self.nx_enabled, self.phys_addr_width)?;
-            Self::write_existing_leaf_pte(mem, root_phys, vaddr_u64, leaf)?;
+            if let Err(e) = Self::write_existing_leaf_pte(mem, root_phys, vaddr_u64, leaf) {
+                for (r_idx, orig) in old_ptes.iter().take(done).enumerate() {
+                    let r_vaddr = vrange.start() + (r_idx as u64) * PAGE_SIZE;
+                    if Self::write_leaf_pte_restore(mem, root_phys, r_vaddr, *orig).is_err() {
+                        self.spaces[idx].state = AddressSpaceState::Quarantined;
+                        return Err(e);
+                    }
+                    if is_active {
+                        tlb.invlpg(r_vaddr);
+                    }
+                }
+                return Err(e);
+            }
         }
         self.spaces[idx].mappings[rec_idx].perms = new_perms;
 
-        if self.active_slot == Some(idx) {
+        if is_active {
             for p in 0..pages {
                 tlb.invlpg(vrange.start() + p * PAGE_SIZE);
             }
@@ -600,11 +663,11 @@ impl VmmManager {
         Ok(())
     }
 
-    /// Unmaps a user-half range and executes `invlpg` if active.
-    /// Returns `tlb_invalidated = true` if active TLB entries were invalidated,
-    /// `false` if inactive (requiring CR3 flush or quarantine before PMM free).
+    /// Failure-safe multi-page unmap releasing this mapping's PMM pin only after
+    /// all PTEs are cleared and (if active) `invlpg` has completed.
     pub fn unmap_user_range(
         &mut self,
+        pmm: &mut PmmAllocator,
         mem: &mut dyn PhysPageAccessor,
         tlb: &dyn HardwareTlb,
         handle: &AddressSpaceHandle,
@@ -613,6 +676,10 @@ impl VmmManager {
         if vrange.is_kernel_half() {
             return Err(VmmError::ProtectedKernelRange);
         }
+        let pages = vrange.page_count();
+        if pages > MAX_PAGES_PER_TX as u64 {
+            return Err(VmmError::InvalidRange);
+        }
         let idx = self.validate_handle(handle)?;
         if !matches!(
             self.spaces[idx].state,
@@ -629,37 +696,87 @@ impl VmmManager {
             .ok_or(VmmError::NotMapped)?;
 
         let root_phys = handle.root_phys.start();
-        let pages = vrange.page_count();
-        for p in 0..pages {
-            Self::clear_leaf_pte(mem, root_phys, vrange.start() + p * PAGE_SIZE)?;
+        let mut old_ptes = [PageTableEntry::EMPTY; MAX_PAGES_PER_TX];
+        for (p_idx, old_slot) in old_ptes.iter_mut().take(pages as usize).enumerate() {
+            let vaddr_u64 = vrange.start() + (p_idx as u64) * PAGE_SIZE;
+            *old_slot = Self::read_existing_leaf_pte(mem, root_phys, vaddr_u64)?;
         }
-        self.spaces[idx].mappings[rec_idx].active = false;
 
         let is_active = self.active_slot == Some(idx);
+        for done in 0..(pages as usize) {
+            let vaddr_u64 = vrange.start() + (done as u64) * PAGE_SIZE;
+            if let Err(e) =
+                Self::write_existing_leaf_pte(mem, root_phys, vaddr_u64, PageTableEntry::EMPTY)
+            {
+                for (r_idx, orig) in old_ptes.iter().take(done).enumerate() {
+                    let r_vaddr = vrange.start() + (r_idx as u64) * PAGE_SIZE;
+                    if Self::write_leaf_pte_restore(mem, root_phys, r_vaddr, *orig).is_err() {
+                        self.spaces[idx].state = AddressSpaceState::Quarantined;
+                        return Err(e);
+                    }
+                    if is_active {
+                        tlb.invlpg(r_vaddr);
+                    }
+                }
+                return Err(e);
+            }
+        }
+
         if is_active {
             for p in 0..pages {
                 tlb.invlpg(vrange.start() + p * PAGE_SIZE);
             }
         }
+
+        let rec = &mut self.spaces[idx].mappings[rec_idx];
+        rec.active = false;
+        if rec.pin_held {
+            pmm.unpin_by_identity(
+                rec.backing_allocator_id,
+                rec.backing_slot_idx,
+                rec.backing_generation,
+            )?;
+            rec.pin_held = false;
+        }
         Ok(is_active)
     }
 
-    /// Submits backing frames for PMM reclamation after VMM unmap (`MEM-007`, `MEM-008`).
-    /// Only frames whose TLB invalidation completed (`tlb_invalidated == true`) are freed;
-    /// otherwise they are safely quarantined.
-    pub fn reclaim_unmapped_backing(
-        &self,
+    /// Atomically unmaps `vrange` from `handle`, verifies `backing` matches the
+    /// exact unmapped relationship, and submits VMM-derived reclamation proof to PMM
+    /// (freeing only if active TLB invalidation ran AND zero pins remain).
+    pub fn unmap_and_reclaim_backing(
+        &mut self,
         pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        tlb: &dyn HardwareTlb,
+        handle: &AddressSpaceHandle,
+        vrange: VirtRange,
         backing: FrameExtentHandle,
-        tlb_invalidated: bool,
-    ) -> Result<ReclaimOutcome, crate::pmm::PmmError> {
-        let evidence = if tlb_invalidated {
-            // First slice has no untrusted DMA authority; active-space unmap ran invlpg.
+    ) -> Result<ReclaimOutcome, VmmError> {
+        let idx = self.validate_handle(handle)?;
+        let rec = self.spaces[idx]
+            .mappings
+            .iter()
+            .take(self.spaces[idx].mapping_len)
+            .find(|m| m.active && m.vrange == vrange)
+            .copied()
+            .ok_or(VmmError::NotMapped)?;
+
+        if rec.backing_allocator_id != backing.allocator_id()
+            || rec.backing_slot_idx != backing.slot_idx()
+            || rec.backing_generation != backing.generation()
+        {
+            return Err(VmmError::InvalidHandle);
+        }
+
+        let tlb_invalidated = self.unmap_user_range(pmm, mem, tlb, handle, vrange)?;
+        let remaining_pins = pmm.pin_count(&backing)?;
+        let evidence = if tlb_invalidated && remaining_pins == 0 {
             ReclamationEvidence::from_trusted_vmm_teardown(true, true, true, true)
         } else {
             ReclamationEvidence::uncertain()
         };
-        pmm.reclaim_or_quarantine(backing, evidence)
+        Ok(pmm.reclaim_or_quarantine(backing, evidence)?)
     }
 
     /// Validates and transitions `PrivateBuilding -> Published` (`MEM-002`).
@@ -672,7 +789,6 @@ impl VmmManager {
         if self.spaces[idx].state != AddressSpaceState::PrivateBuilding {
             return Err(VmmError::InvalidLifecycleState);
         }
-        // Verify Kernel upper-half PML4 entries [256..512] match Kernel root.
         // SAFETY: Both PML4 frames are owned by `VmmManager`.
         let k_pml4 = unsafe { mem.page_ref(self.kernel_root_phys) }?;
         // SAFETY: `handle.root_phys` is owned by `self.spaces[idx]`.
@@ -687,6 +803,9 @@ impl VmmManager {
         {
             if m.active {
                 m.perms.validate()?;
+                if !m.perms.user {
+                    return Err(VmmError::SupervisorPermissionInUserSpace);
+                }
                 if m.vrange.is_kernel_half() {
                     return Err(VmmError::ProtectedKernelRange);
                 }
@@ -696,7 +815,7 @@ impl VmmManager {
         Ok(())
     }
 
-    /// Activates a `Published` Address Space in `CR3` (ordinary CR3 write flushes non-global TLB).
+    /// Activates a `Published` Address Space in `CR3`.
     pub fn activate(
         &mut self,
         tlb: &dyn HardwareTlb,
@@ -722,10 +841,13 @@ impl VmmManager {
         Ok(())
     }
 
-    /// Destroys an inactive Address Space and reclaims/quarantines its page-table frames.
+    /// Destroys an inactive Address Space, resolving mapping pins and verifying
+    /// every PMM page-table reclamation result. Preserves unresolved handles in
+    /// `Quarantined` rather than reusing the slot.
     pub fn destroy(
         &mut self,
         pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
         handle: AddressSpaceHandle,
     ) -> Result<(), VmmError> {
         let idx = self.validate_handle(&handle)?;
@@ -740,16 +862,72 @@ impl VmmManager {
         }
         self.spaces[idx].state = AddressSpaceState::Closing;
 
+        let root_phys = handle.root_phys.start();
+        // Resolve any remaining active mappings and their PMM pins first.
+        for i in 0..self.spaces[idx].mapping_len {
+            let mut m = self.spaces[idx].mappings[i];
+            if m.active {
+                let pages = m.vrange.page_count();
+                for p in 0..pages {
+                    if Self::write_existing_leaf_pte(
+                        mem,
+                        root_phys,
+                        m.vrange.start() + p * PAGE_SIZE,
+                        PageTableEntry::EMPTY,
+                    )
+                    .is_err()
+                    {
+                        self.spaces[idx].state = AddressSpaceState::Quarantined;
+                        return Err(VmmError::HardwareAccessFailed);
+                    }
+                }
+                m.active = false;
+                self.spaces[idx].mappings[i] = m;
+            }
+            if m.pin_held {
+                if let Err(e) = pmm.unpin_by_identity(
+                    m.backing_allocator_id,
+                    m.backing_slot_idx,
+                    m.backing_generation,
+                ) {
+                    self.spaces[idx].state = AddressSpaceState::Quarantined;
+                    return Err(VmmError::PmmError(e));
+                }
+                self.spaces[idx].mappings[i].pin_held = false;
+            }
+        }
+
         let evidence = ReclamationEvidence::from_trusted_vmm_teardown(true, true, true, true);
         for slot in &mut self.spaces[idx].pt_frames[..self.spaces[idx].pt_len] {
             if let Some(h) = slot.take() {
-                let _ = pmm.reclaim_or_quarantine(h, evidence);
+                match pmm.reclaim_or_quarantine(h, evidence) {
+                    Ok(ReclaimOutcome::Freed) => {}
+                    Ok(ReclaimOutcome::Quarantined) => {
+                        self.spaces[idx].state = AddressSpaceState::Quarantined;
+                        return Err(VmmError::InvalidLifecycleState);
+                    }
+                    Err(e) => {
+                        self.spaces[idx].state = AddressSpaceState::Quarantined;
+                        return Err(VmmError::PmmError(e));
+                    }
+                }
             }
         }
         self.spaces[idx].pt_len = 0;
         self.spaces[idx].mapping_len = 0;
+
         if let Some(root) = self.spaces[idx].root_frame.take() {
-            let _ = pmm.reclaim_or_quarantine(root, evidence);
+            match pmm.reclaim_or_quarantine(root, evidence) {
+                Ok(ReclaimOutcome::Freed) => {}
+                Ok(ReclaimOutcome::Quarantined) => {
+                    self.spaces[idx].state = AddressSpaceState::Quarantined;
+                    return Err(VmmError::InvalidLifecycleState);
+                }
+                Err(e) => {
+                    self.spaces[idx].state = AddressSpaceState::Quarantined;
+                    return Err(VmmError::PmmError(e));
+                }
+            }
         }
 
         let slot_gen = self.spaces[idx].generation;
@@ -767,39 +945,13 @@ impl VmmManager {
         Ok(self.spaces[idx].state)
     }
 
-    /// Software page-table lookup for diagnostics/testing.
     pub fn translate_software(
         &self,
         mem: &dyn PhysPageAccessor,
         root_phys: u64,
         vaddr_u64: u64,
     ) -> Result<PageTableEntry, VmmError> {
-        let vaddr = VirtAddr::new_aligned(vaddr_u64)?;
-        // SAFETY: `root_phys` is a valid VMM-owned PML4.
-        let pml4 = unsafe { mem.page_ref(root_phys) }?;
-        let e4 = pml4.entries[vaddr.pml4_index()];
-        if !e4.is_present() {
-            return Err(VmmError::NotMapped);
-        }
-        // SAFETY: `e4.phys_addr()` is a valid PDPT frame.
-        let pdpt = unsafe { mem.page_ref(e4.phys_addr()) }?;
-        let e3 = pdpt.entries[vaddr.pdpt_index()];
-        if !e3.is_present() {
-            return Err(VmmError::NotMapped);
-        }
-        // SAFETY: `e3.phys_addr()` is a valid PD frame.
-        let pd = unsafe { mem.page_ref(e3.phys_addr()) }?;
-        let e2 = pd.entries[vaddr.pd_index()];
-        if !e2.is_present() {
-            return Err(VmmError::NotMapped);
-        }
-        // SAFETY: `e2.phys_addr()` is a valid PT frame.
-        let pt = unsafe { mem.page_ref(e2.phys_addr()) }?;
-        let e1 = pt.entries[vaddr.pt_index()];
-        if !e1.is_present() {
-            return Err(VmmError::NotMapped);
-        }
-        Ok(e1)
+        Self::read_existing_leaf_pte(mem, root_phys, vaddr_u64)
     }
 
     pub fn stats(&self) -> VmmStats {
@@ -819,6 +971,63 @@ impl VmmManager {
             active_space_count,
             active_slot: self.active_slot,
         }
+    }
+
+    fn read_existing_leaf_pte(
+        mem: &dyn PhysPageAccessor,
+        root_phys: u64,
+        vaddr_u64: u64,
+    ) -> Result<PageTableEntry, VmmError> {
+        let vaddr = VirtAddr::new_aligned(vaddr_u64)?;
+        // SAFETY: Validated 4-level walk on VMM-owned tables.
+        let e4 = unsafe { mem.page_ref(root_phys) }?.entries[vaddr.pml4_index()];
+        if !e4.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PDPT frame.
+        let e3 = unsafe { mem.page_ref(e4.phys_addr()) }?.entries[vaddr.pdpt_index()];
+        if !e3.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PD frame.
+        let e2 = unsafe { mem.page_ref(e3.phys_addr()) }?.entries[vaddr.pd_index()];
+        if !e2.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PT frame.
+        let e1 = unsafe { mem.page_ref(e2.phys_addr()) }?.entries[vaddr.pt_index()];
+        if !e1.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        Ok(e1)
+    }
+
+    fn write_leaf_pte_restore(
+        mem: &mut dyn PhysPageAccessor,
+        root_phys: u64,
+        vaddr_u64: u64,
+        new_leaf: PageTableEntry,
+    ) -> Result<(), VmmError> {
+        let vaddr = VirtAddr::new_aligned(vaddr_u64)?;
+        // SAFETY: Validated 4-level walk on VMM-owned tables.
+        let e4 = unsafe { mem.page_ref(root_phys) }?.entries[vaddr.pml4_index()];
+        if !e4.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PDPT frame.
+        let e3 = unsafe { mem.page_ref(e4.phys_addr()) }?.entries[vaddr.pdpt_index()];
+        if !e3.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PD frame.
+        let e2 = unsafe { mem.page_ref(e3.phys_addr()) }?.entries[vaddr.pd_index()];
+        if !e2.is_present() {
+            return Err(VmmError::NotMapped);
+        }
+        // SAFETY: Validated PT frame.
+        let pt = unsafe { mem.page_mut(e2.phys_addr()) }?;
+        pt.entries[vaddr.pt_index()] = new_leaf;
+        Ok(())
     }
 
     fn write_existing_leaf_pte(
@@ -850,14 +1059,6 @@ impl VmmManager {
         }
         pt.entries[vaddr.pt_index()] = new_leaf;
         Ok(())
-    }
-
-    fn clear_leaf_pte(
-        mem: &mut dyn PhysPageAccessor,
-        root_phys: u64,
-        vaddr_u64: u64,
-    ) -> Result<(), VmmError> {
-        Self::write_existing_leaf_pte(mem, root_phys, vaddr_u64, PageTableEntry::EMPTY)
     }
 
     fn validate_handle(&self, handle: &AddressSpaceHandle) -> Result<usize, VmmError> {

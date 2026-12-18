@@ -21,6 +21,7 @@ test-wp03-timer-fail = ["kernel-image"]
 test-wp04-pmm = ["kernel-image"]
 test-wp05-vmm = ["kernel-image"]
 test-wp05-pf = ["kernel-image"]
+test-wp05-nx = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

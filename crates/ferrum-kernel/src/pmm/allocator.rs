@@ -562,6 +562,46 @@ impl PmmAllocator {
     /// Decrements the pin count on an allocated extent.
     pub fn unpin(&mut self, handle: &FrameExtentHandle) -> Result<u32, PmmError> {
         let idx = self.validate_handle(handle)?;
+        self.unpin_slot_idx(idx)
+    }
+
+    pub(crate) fn pin_count(&self, handle: &FrameExtentHandle) -> Result<u32, PmmError> {
+        let idx = self.validate_handle(handle)?;
+        match self.slots[idx].state {
+            ExtentSlotState::Allocated { pins, .. } => Ok(pins),
+            ExtentSlotState::Quarantined => Err(PmmError::ExtentQuarantined),
+            ExtentSlotState::Retired => Err(PmmError::SlotRetired),
+            ExtentSlotState::Empty => Err(PmmError::StaleHandle),
+        }
+    }
+
+    pub(crate) fn unpin_by_identity(
+        &mut self,
+        allocator_id: u32,
+        slot_idx: u16,
+        generation: u32,
+    ) -> Result<u32, PmmError> {
+        if !self.initialized {
+            return Err(PmmError::NotInitialized);
+        }
+        if allocator_id != self.allocator_id {
+            return Err(PmmError::ForeignAllocator);
+        }
+        let idx = slot_idx as usize;
+        if idx >= MAX_ALLOCATED_EXTENTS {
+            return Err(PmmError::InvalidHandle);
+        }
+        let slot = self.slots[idx];
+        if matches!(slot.state, ExtentSlotState::Retired) {
+            return Err(PmmError::SlotRetired);
+        }
+        if matches!(slot.state, ExtentSlotState::Empty) || slot.generation != generation {
+            return Err(PmmError::StaleHandle);
+        }
+        self.unpin_slot_idx(idx)
+    }
+
+    fn unpin_slot_idx(&mut self, idx: usize) -> Result<u32, PmmError> {
         match &mut self.slots[idx].state {
             ExtentSlotState::Allocated { pins, .. } => {
                 if *pins == 0 {

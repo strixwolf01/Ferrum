@@ -16,6 +16,7 @@ pub enum CpuError {
     PagingNotActive,
     UnsupportedFiveLevelPaging,
     InvalidNxState,
+    NxNotSupported,
     InterruptsEnabled,
     UnsupportedPcidState,
 }
@@ -98,6 +99,80 @@ pub const fn validate_cpu_snapshot(snap: &CpuSnapshot) -> Result<CpuCapabilities
     Ok(CpuCapabilities {
         nx_supported,
         nx_enabled,
+    })
+}
+
+/// Validates NX activation readback (`supported`, pre-`wrmsr` EFER, post-`wrmsr` EFER).
+pub const fn validate_nx_activation(
+    nx_supported: bool,
+    before_efer: u64,
+    after_efer: u64,
+) -> Result<bool, CpuError> {
+    let before_nxe = (before_efer & EFER_NXE) != 0;
+    if !nx_supported {
+        return if before_nxe || (after_efer & EFER_NXE) != 0 {
+            Err(CpuError::InvalidNxState)
+        } else {
+            Err(CpuError::NxNotSupported)
+        };
+    }
+    if (after_efer & EFER_NXE) == 0 {
+        return Err(CpuError::InvalidNxState);
+    }
+    Ok(true)
+}
+
+/// Probes the running x86_64 CPU, validates mandatory baseline invariants, and
+/// ensures NX (`IA32_EFER.NXE`) is enabled (activating it if supported but disabled).
+#[cfg(target_arch = "x86_64")]
+pub fn ensure_nx_enabled() -> Result<CpuCapabilities, CpuError> {
+    let caps = probe_and_validate_cpu()?;
+    if !caps.nx_supported {
+        return Err(CpuError::NxNotSupported);
+    }
+    if caps.nx_enabled {
+        return Ok(caps);
+    }
+    let efer_lo: u32;
+    let efer_hi: u32;
+    // SAFETY: MSR presence and NX support were verified by `probe_and_validate_cpu`.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0080u32,
+            out("eax") efer_lo,
+            out("edx") efer_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let before_efer = ((efer_hi as u64) << 32) | (efer_lo as u64);
+    let target_efer = before_efer | EFER_NXE;
+    let new_lo = target_efer as u32;
+    let new_hi = (target_efer >> 32) as u32;
+    let rb_lo: u32;
+    let rb_hi: u32;
+    // SAFETY: Setting IA32_EFER.NXE (bit 11) after CPUID NX verification, with readback.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0080u32,
+            in("eax") new_lo,
+            in("edx") new_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0080u32,
+            out("eax") rb_lo,
+            out("edx") rb_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let after_efer = ((rb_hi as u64) << 32) | (rb_lo as u64);
+    validate_nx_activation(caps.nx_supported, before_efer, after_efer)?;
+    Ok(CpuCapabilities {
+        nx_supported: true,
+        nx_enabled: true,
     })
 }
 
@@ -197,5 +272,35 @@ mod tests {
         let mut s = valid_snap();
         s.ext1_edx &= !EXT1_EDX_NX;
         assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::InvalidNxState));
+
+        // NX activation cases: supported+enabled, supported+disabled, unsupported, invalid NXE.
+        assert_eq!(
+            validate_nx_activation(
+                true,
+                EFER_LME | EFER_LMA | EFER_NXE,
+                EFER_LME | EFER_LMA | EFER_NXE
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_nx_activation(true, EFER_LME | EFER_LMA, EFER_LME | EFER_LMA | EFER_NXE),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_nx_activation(true, EFER_LME | EFER_LMA, EFER_LME | EFER_LMA),
+            Err(CpuError::InvalidNxState)
+        );
+        assert_eq!(
+            validate_nx_activation(false, EFER_LME | EFER_LMA, EFER_LME | EFER_LMA),
+            Err(CpuError::NxNotSupported)
+        );
+        assert_eq!(
+            validate_nx_activation(
+                false,
+                EFER_LME | EFER_LMA | EFER_NXE,
+                EFER_LME | EFER_LMA | EFER_NXE
+            ),
+            Err(CpuError::InvalidNxState)
+        );
     }
 }

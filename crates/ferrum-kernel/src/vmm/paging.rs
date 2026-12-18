@@ -30,6 +30,7 @@ pub enum VmmError {
     WxViolation,
     NxNotSupported,
     ProtectedKernelRange,
+    SupervisorPermissionInUserSpace,
     KernelUserOverlap,
     UnsupportedPageSize,
     InvalidPageTableEntry,
@@ -146,6 +147,10 @@ impl VirtRange {
 
     pub const fn is_kernel_half(self) -> bool {
         self.start >= KERNEL_HALF_BASE
+    }
+
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
     }
 }
 

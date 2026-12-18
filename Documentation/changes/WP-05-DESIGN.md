@@ -29,7 +29,7 @@ Using exact page-aligned linker boundaries (`__text_start..__text_end`, `__rodat
 - **Kernel `.rodata` (`[__rodata_start, __rodata_end)`):** Read-only, non-executable (`PRESENT | NO_EXECUTE` when NX enabled).
 - **Kernel `.requests` + `.data` + `.bss` (`[__data_start, __kernel_image_end)`):** Writable, non-executable (`PRESENT | WRITABLE | NO_EXECUTE`). Retains entry/IST stacks, GDT, TSS, IDT, `BOOT_CPU_LOCAL`, `DIAG_BUFFER`, `BOOT_CONTRACT`, `KERNEL_PMM`, and `KERNEL_VMM`.
 - **HHDM physical access (`hhdm_offset + phys`):** Maps `MemoryClass::Usable`, `BootloaderReclaimable`, and `FirmwareReclaimable` regions from `BootContract.memory_map` (inward/outward 4 KiB-aligned within validated `PhysAddrWidth`) with **writable, non-executable** permissions (`PRESENT | WRITABLE | NO_EXECUTE`).
-- **NX gating:** `NO_EXECUTE` (`1 << 63`) is enabled only after `CpuCapabilities` confirms `nx_supported && nx_enabled`.
+- **NX gating:** `ensure_nx_enabled()` validates `CPUID` NX support, activates `IA32_EFER.NXE` (bit 11) via `wrmsr` + readback if supported but disabled, and `VmmManager::init_kernel_space` fails closed (`VmmError::NxNotSupported`) before switching CR3 if `nx_enabled == false`. Writable pages are never mapped without hardware NX enforcement.
 - **Immutability:** All upper-half mappings (`vaddr >= 0xFFFF_8000_0000_0000`) are established in the Kernel root Address Space and copied (via shared upper-half PML4 entries `256..512`) into every secondary Address Space. Ordinary `map`, `unmap`, `protect`, and `destroy` reject upper-half addresses (`VmmError::ProtectedKernelRange`). Guard pages are not claimed except where unmapped virtual gaps exist outside mapped ranges.
 
 ---
@@ -52,10 +52,10 @@ Using exact page-aligned linker boundaries (`__text_start..__text_end`, `__rodat
 - **Active vs Inactive mutation:**
   - Active space `unmap` / `protect` executes `invlpg [vaddr]` for every modified 4 KiB page before returning.
   - Inactive space `unmap` / `protect` defers invalidation until its next ordinary CR3 load flushes non-global TLB entries.
-- **PMM Reclamation Integration (`MEM-007`, `MEM-008`):**
-  - `unmap` removes PTEs, performs `invlpg` (if active), clears mapping metadata, and issues `ReclamationEvidence::from_trusted_vmm_teardown(unmapped=true, tlb_invalidated=true, pins_released=true, dma_quiescent=true)` via crate-internal `pub(crate)` constructor to `KERNEL_PMM` (`dma_quiescent` holds because the first slice grants zero untrusted DMA authority).
-  - If an inactive space is unmapped without CR3 reload or any proof condition is unverified/metadata is exhausted, VMM supplies `ReclamationEvidence::uncertain()`, causing PMM to **quarantine** the frames rather than freeing them.
-  - Active Address Space destruction is rejected (`VmmError::AddressSpaceActive`).
+- **Backing Reference & Pins:** `map_user_range` accepts only a validated PMM `&FrameExtentHandle` (plus `backing_offset_frames`), verifies containment, rejects supervisor-only permissions (`SupervisorPermissionInUserSpace`) and overlaps (`AlreadyMapped`), and calls `pmm.pin(backing)` so mapped extents cannot be rolled back or freed while any mapping references them.
+- **Failure-Safe Transactions:** Multi-page `protect_user_range` and `unmap_user_range` pre-read all target PTEs (`MAX_PAGES_PER_TX = 64`), roll back modified PTEs + `invlpg` on partial failure, or transition to `AddressSpaceState::Quarantined` (retaining pins) if rollback fails.
+- **PMM Reclamation Integration (`MEM-007`, `MEM-008`):** `unmap_and_reclaim_backing` binds the exact `AddressSpace`, `MappingRecord`, and `FrameExtentHandle`, unmaps, unpins, and submits `ReclamationEvidence::from_trusted_vmm_teardown(true, true, true, true)` only when active TLB invalidation ran AND `pin_count == 0` (no public boolean proof bypass exists). Inactive or uncertain teardown submits `ReclamationEvidence::uncertain()` (`Quarantined`).
+- **Destruction Ownership:** `destroy` rejects active spaces (`AddressSpaceActive`), unmaps/unpins remaining mappings, checks every PMM reclamation result on intermediate/root page-table frames, and transitions to `Quarantined` (preserving unresolved handles) if any PMM reclamation fails or quarantines.
 
 ---
 
