@@ -34,25 +34,17 @@ compile_error!(
 compile_error!("Ferrum Kernel image requires the x86_64-unknown-none target");
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ferrum_kernel::diag::buffer::{
     DIAG_BUFFER, EVENT_EXCEPTION, EVENT_PANIC, EVENT_STAGE, LEVEL_INFO, NMI_EMERGENCY,
 };
 use ferrum_kernel::diag::serial::{COM1_PORT, Com1, X86PortIo};
+use ferrum_kernel::init_state::{INIT_STATE, InitState};
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
 core::arch::global_asm!(include_str!("../arch/x86_64/exceptions.S"));
 
-/// Monotonic WP-02 initialization states (WP02-37).
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BootStage {
-    EntryStabilized = 1,
-    BootContractValidated = 2,
-}
-
-static BOOT_STAGE: AtomicU8 = AtomicU8::new(BootStage::EntryStabilized as u8);
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
 static mut EARLY_COM1: Com1<X86PortIo> = Com1::new(X86PortIo, COM1_PORT);
 
@@ -77,6 +69,7 @@ fn emit_info(msg: &[u8]) {
 }
 
 fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
+    INIT_STATE.mark_failed();
     if let Some(rec) = DIAG_BUFFER.record_fatal(event_id, msg)
         && SERIAL_READY.load(Ordering::Acquire)
     {
@@ -119,10 +112,20 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         }
     }
 
+    if INIT_STATE.advance(InitState::EntryStabilized).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"entry stabilization state failed");
+    }
+    emit_info(b"EntryStabilized");
+
     if ferrum_kernel::boot::publish_from_limine_requests(None).is_err() {
         emit_fatal_and_halt(EVENT_STAGE, b"boot contract validation failed");
     }
-    BOOT_STAGE.store(BootStage::BootContractValidated as u8, Ordering::Release);
+    if INIT_STATE
+        .advance(InitState::BootContractValidated)
+        .is_err()
+    {
+        emit_fatal_and_halt(EVENT_STAGE, b"boot contract state failed");
+    }
     emit_info(b"BootContractValidated");
 
     if ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu().is_err() {
@@ -141,7 +144,18 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     if ferrum_kernel::arch::x86_64::idt::install_final_idt().is_err() {
         emit_fatal_and_halt(EVENT_STAGE, b"final idt install failed");
     }
+    if INIT_STATE
+        .advance(InitState::ArchitectureInitialized)
+        .is_err()
+    {
+        emit_fatal_and_halt(EVENT_STAGE, b"arch init state failed");
+    }
     emit_info(b"ArchitectureInitialized");
+
+    if INIT_STATE.advance(InitState::ExceptionReady).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"exception ready state failed");
+    }
+    emit_info(b"ExceptionReady");
     terminal_halt();
 }
 
