@@ -23,6 +23,7 @@ test-wp05-vmm = ["kernel-image"]
 test-wp05-pf = ["kernel-image"]
 test-wp05-nx = ["kernel-image"]
 test-wp05-ro-write = ["kernel-image"]
+test-wp06-sync = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

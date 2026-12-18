@@ -3,7 +3,6 @@
 //! Build-then-publish Address Space lifecycle, 4-level page-table management,
 //! CR3/TLB protocol, failure-safe transactions, and VMM->PMM reclamation (`WP-05`, `AC-03`).
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::boot::{BootContract, MemoryClass, PhysAddrWidth, PhysRange};
@@ -11,6 +10,7 @@ use crate::pmm::{
     FrameExtentHandle, KERNEL_PMM, PmmAllocator, PreservedReclaim, ReclaimOutcome,
     ReclamationEvidence,
 };
+use crate::sync::{LockRank, SyncError, TaskLock};
 
 use super::paging::{
     HardwareTlb, KERNEL_HALF_BASE, MapPermissions, PAGE_SIZE, PageTableEntry, PhysPageAccessor,
@@ -1178,39 +1178,19 @@ fn alloc_vmm_id(counter: &AtomicU32) -> Result<u32, VmmError> {
 const VMM_UNINIT: u8 = 0;
 const VMM_INITING: u8 = 1;
 const VMM_READY: u8 = 2;
-const VMM_BUSY: u8 = 3;
 
-struct VmmAccessGuard<'a> {
-    state: &'a AtomicU8,
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    was_if: bool,
-}
-
-impl Drop for VmmAccessGuard<'_> {
-    fn drop(&mut self) {
-        self.state.store(VMM_READY, Ordering::Release);
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        crate::irq::restore_interrupts(self.was_if);
-    }
-}
-
-/// Static single-core Kernel VMM slot (`KERNEL_VMM`) enforcing non-reentrant access.
+/// Static single-core Kernel VMM slot (`KERNEL_VMM`),
+/// protected by a task-context-only [`TaskLock`] at [`LockRank::VMM`].
 pub struct VmmSlot {
-    state: AtomicU8,
-    inner: UnsafeCell<VmmManager>,
+    init_state: AtomicU8,
+    lock: TaskLock<VmmManager>,
 }
-
-// SAFETY: Exclusive mutable access to `inner` is enforced at runtime by atomic
-// `VMM_READY -> VMM_BUSY -> VMM_READY` CAS transitions (rejecting reentrant or
-// concurrent calls with `Err(VmmError::ReentrantOrBusy)`), plus local IRQ disable
-// on freestanding x86_64 (hard IRQs and NMIs never access VMM).
-unsafe impl Sync for VmmSlot {}
 
 impl VmmSlot {
     pub const fn new() -> Self {
         Self {
-            state: AtomicU8::new(VMM_UNINIT),
-            inner: UnsafeCell::new(VmmManager::uninit()),
+            init_state: AtomicU8::new(VMM_UNINIT),
+            lock: TaskLock::new(LockRank::VMM, VmmManager::uninit()),
         }
     }
 
@@ -1225,68 +1205,54 @@ impl VmmSlot {
         wp_enabled: bool,
     ) -> Result<VmmStats, VmmError> {
         if self
-            .state
+            .init_state
             .compare_exchange(VMM_UNINIT, VMM_INITING, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err(VmmError::AlreadyInitialized);
         }
-        let res = KERNEL_PMM.with_allocator(|pmm| {
-            // SAFETY: `VMM_INITING` grants exclusive initialization access.
-            unsafe {
-                (*self.inner.get())
-                    .init_kernel_space(pmm, mem, tlb, contract, layout, nx_enabled, wp_enabled)
+        // Acquire `TaskLock` (`LockRank::VMM = 10`) BEFORE `KERNEL_PMM` (`LockRank::PMM = 20`)
+        // to preserve strict `VMM -> PMM` lock ranking during initialization.
+        let mut vmm_guard = match self.lock.try_lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.init_state.store(VMM_UNINIT, Ordering::Release);
+                return Err(VmmError::SyncViolation(e));
             }
+        };
+        let res = KERNEL_PMM.with_allocator(|pmm| {
+            vmm_guard.init_kernel_space(pmm, mem, tlb, contract, layout, nx_enabled, wp_enabled)
         });
+        drop(vmm_guard);
         match res {
             Ok(Ok(stats)) => {
-                self.state.store(VMM_READY, Ordering::Release);
+                self.init_state.store(VMM_READY, Ordering::Release);
                 Ok(stats)
             }
             Ok(Err(e)) => {
-                self.state.store(VMM_UNINIT, Ordering::Release);
+                self.init_state.store(VMM_UNINIT, Ordering::Release);
                 Err(e)
             }
             Err(pmm_err) => {
-                self.state.store(VMM_UNINIT, Ordering::Release);
+                self.init_state.store(VMM_UNINIT, Ordering::Release);
                 Err(VmmError::PmmError(pmm_err))
             }
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        let s = self.state.load(Ordering::Acquire);
-        s == VMM_READY || s == VMM_BUSY
+        self.init_state.load(Ordering::Acquire) == VMM_READY
     }
 
     pub fn with_vmm<R>(&self, f: impl FnOnce(&mut VmmManager) -> R) -> Result<R, VmmError> {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        let was_if = crate::irq::save_and_disable_interrupts();
-
-        match self
-            .state
-            .compare_exchange(VMM_READY, VMM_BUSY, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                let _guard = VmmAccessGuard {
-                    state: &self.state,
-                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                    was_if,
-                };
-                // SAFETY: `VMM_READY -> VMM_BUSY` succeeded exclusively; `_guard` restores state & IF.
-                Ok(f(unsafe { &mut *self.inner.get() }))
-            }
-            Err(VMM_BUSY) => {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                crate::irq::restore_interrupts(was_if);
-                Err(VmmError::ReentrantOrBusy)
-            }
-            Err(_) => {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                crate::irq::restore_interrupts(was_if);
-                Err(VmmError::NotInitialized)
-            }
+        if self.init_state.load(Ordering::Acquire) != VMM_READY {
+            return Err(VmmError::NotInitialized);
         }
+        let mut guard = self.lock.try_lock().map_err(|e| match e {
+            SyncError::BusyOrRecursive | SyncError::RecursiveLock => VmmError::ReentrantOrBusy,
+            other => VmmError::SyncViolation(other),
+        })?;
+        Ok(f(&mut guard))
     }
 }
 

@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::boxed::Box;
+
+use super::*;
+use crate::boot::{
+    BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+    PhysAddrWidth, PhysRange, RawMemoryRegion, normalize_memory_map_into,
+};
+use crate::pmm::{FRAME_SIZE, PmmError, PmmSlot};
+use crate::vmm::VmmError;
+
+fn make_pmm_contract() -> Box<BootContract> {
+    let w = PhysAddrWidth::new(36).unwrap();
+    let mut uninit = Box::<BootContract>::new_uninit();
+    // SAFETY: `uninit.as_mut_ptr()` is valid and aligned for `BootContract`.
+    unsafe {
+        BootContract::init_empty_at(uninit.as_mut_ptr());
+    }
+    // SAFETY: `init_empty_at` initializes every field of `BootContract`.
+    let mut c = unsafe { uninit.assume_init() };
+    c.phys_addr_width = w;
+    c.bootloader = BootloaderInfo {
+        name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+        version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+        protocol_revision: 3,
+    };
+    c.kernel_image = KernelImageInfo {
+        phys_range: PhysRange::from_base_len(0x20_0000, 0x10_000, w).unwrap(),
+        virtual_base: 0xFFFF_FFFF_8000_0000,
+    };
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x100_0000, 64 * FRAME_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let mut diags = c.diagnostics;
+    normalize_memory_map_into(&raw, &[], w, &mut diags, &mut c.memory_map).unwrap();
+    c.diagnostics = diags;
+    c
+}
+
+#[test]
+fn sync_preemption_nesting_overflow_underflow_and_reschedule() {
+    assert!(preemptible());
+    assert_eq!(preempt_count(), 0);
+    assert_eq!(preempt_enable(), Err(SyncError::PreemptUnderflow));
+
+    assert_eq!(preempt_disable(), Ok(1));
+    assert!(!preemptible());
+    {
+        let _g = PreemptGuard::enter().unwrap();
+        assert_eq!(preempt_count(), 2);
+        request_reschedule();
+        assert!(reschedule_pending());
+    }
+    assert_eq!(preempt_count(), 1);
+    assert!(!preemptible());
+    assert_eq!(preempt_enable(), Ok(0));
+    assert!(preemptible());
+    assert!(reschedule_pending());
+    clear_reschedule();
+    assert!(!reschedule_pending());
+
+    // Overflow check on standalone PreemptState.
+    let p = PreemptState::new();
+    p.set_count_for_test(u32::MAX);
+    assert_eq!(p.disable(), Err(SyncError::PreemptOverflow));
+    p.set_count_for_test(3);
+    assert_eq!(p.count(), 3);
+    while p.count() > 0 {
+        p.enable().unwrap();
+    }
+    assert_eq!(p.enable(), Err(SyncError::PreemptUnderflow));
+}
+
+#[test]
+fn sync_task_lock_rank_recursion_and_guard_drop() {
+    let low = TaskLock::new(LockRank::VMM, 10u64);
+    let high = TaskLock::new(LockRank::PMM, 20u64);
+    let equal = TaskLock::new(LockRank::PMM, 30u64);
+
+    // Non-recursive & busy rejection restores preemption.
+    {
+        let mut g1 = low.try_lock().unwrap();
+        assert_eq!(preempt_count(), 1);
+        *g1 += 5;
+        assert_eq!(low.try_lock().err(), Some(SyncError::BusyOrRecursive));
+        assert_eq!(preempt_count(), 1);
+
+        // Increasing rank (10 -> 20) succeeds.
+        let g2 = high.try_lock().unwrap();
+        assert_eq!(*g2, 20);
+        assert_eq!(preempt_count(), 2);
+
+        // Equal rank (20 -> 20) rejected in Debug without leaking preempt_count.
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(equal.try_lock().err(), Some(SyncError::RankViolation));
+            assert_eq!(preempt_count(), 2);
+            assert!(!equal.is_locked());
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = &equal;
+    }
+    assert_eq!(preempt_count(), 0);
+    assert!(preemptible());
+
+    // Decreasing rank (20 -> 10) rejected in Debug.
+    {
+        let _g_high = high.try_lock().unwrap();
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(low.try_lock().err(), Some(SyncError::RankViolation));
+            assert!(!low.is_locked());
+            assert_eq!(preempt_count(), 1);
+        }
+    }
+    assert_eq!(preempt_count(), 0);
+    assert_eq!(*low.try_lock().unwrap(), 15);
+}
+
+#[test]
+fn sync_irq_lock_preserves_if_zero_and_one_and_rejects_hard_irq_task_lock() {
+    // IF=1 -> saved & disabled during lock, restored to 1 on drop.
+    set_host_if(true);
+    let irq_low = IrqLock::new(LockRank::VMM, 1u32);
+    let irq_high = IrqLock::new(LockRank::PMM, 2u32);
+    {
+        let g1 = irq_low.try_lock().unwrap();
+        assert!(!host_if_enabled());
+        {
+            let g2 = irq_high.try_lock().unwrap();
+            assert!(!host_if_enabled());
+            assert_eq!(*g2, 2);
+            // Busy rejection inside nested IF=0 keeps IF=0.
+            assert_eq!(irq_high.try_lock().err(), Some(SyncError::BusyOrRecursive));
+            assert!(!host_if_enabled());
+        }
+        // Inner guard saw IF=0 on entry -> IF stays 0 until outer drops!
+        assert!(!host_if_enabled());
+        let _ = *g1;
+    }
+    assert!(host_if_enabled());
+
+    // IF=0 -> remains 0 during and after drop.
+    set_host_if(false);
+    {
+        let _g = irq_low.try_lock().unwrap();
+        assert!(!host_if_enabled());
+    }
+    assert!(!host_if_enabled());
+    set_host_if(true);
+
+    // Hard IRQ context: TaskLock forbidden, IrqLock allowed.
+    let task_lock = TaskLock::new(LockRank::VMM, 7u32);
+    {
+        let _irq_ctx = enter_hard_irq();
+        assert_eq!(
+            task_lock.try_lock().err(),
+            Some(SyncError::ForbiddenInHardIrq)
+        );
+        let g = irq_low.try_lock().unwrap();
+        assert_eq!(*g, 1);
+    }
+    assert!(task_lock.try_lock().is_ok());
+}
+
+#[test]
+fn sync_no_block_while_locked_and_hooks() {
+    assert_eq!(check_may_block(), Ok(()));
+    assert_eq!(check_may_schedule(), Ok(()));
+    assert_eq!(check_may_user_copy(), Ok(()));
+    assert_eq!(check_may_wait_device(), Ok(()));
+
+    let lock = TaskLock::new(LockRank::VMM, ());
+    {
+        let _g = lock.try_lock().unwrap();
+        assert_eq!(check_may_block(), Err(SyncError::BlockingWhileLocked));
+        assert_eq!(check_may_schedule(), Err(SyncError::BlockingWhileLocked));
+        assert_eq!(check_may_user_copy(), Err(SyncError::BlockingWhileLocked));
+        assert_eq!(check_may_wait_device(), Err(SyncError::BlockingWhileLocked));
+    }
+    assert_eq!(check_may_block(), Ok(()));
+
+    let irq = IrqLock::new(LockRank::PMM, ());
+    {
+        let _g = irq.try_lock().unwrap();
+        assert_eq!(check_may_block(), Err(SyncError::BlockingWhileLocked));
+    }
+    assert_eq!(check_may_block(), Ok(()));
+}
+
+#[test]
+fn sync_nmi_and_fatal_isolation() {
+    let task = TaskLock::new(LockRank::VMM, 0u32);
+    let irq = IrqLock::new(LockRank::PMM, 0u32);
+
+    {
+        let _nmi = enter_nmi();
+        assert_eq!(
+            task.try_lock().err(),
+            Some(SyncError::ForbiddenInNmiOrFatal)
+        );
+        assert_eq!(irq.try_lock().err(), Some(SyncError::ForbiddenInNmiOrFatal));
+        assert_eq!(check_may_block(), Err(SyncError::ForbiddenInNmiOrFatal));
+    }
+
+    // Fatal context permanently forbids ordinary locks.
+    enter_fatal();
+    assert_eq!(
+        task.try_lock().err(),
+        Some(SyncError::ForbiddenInNmiOrFatal)
+    );
+    assert_eq!(irq.try_lock().err(), Some(SyncError::ForbiddenInNmiOrFatal));
+    assert_eq!(check_may_block(), Err(SyncError::ForbiddenInNmiOrFatal));
+}
+
+#[test]
+fn sync_wait_queue_lifecycle_races_and_capacity() {
+    let wq = WaitQueue::new();
+
+    // 1. Register -> wake before consume (Lost-Wakeup-free) -> consume once.
+    let t1 = wq.register_waiter().unwrap();
+    assert_eq!(wq.poll_outcome(t1), Ok(None));
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.commit_or_poll(t1), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(wq.consume_outcome(t1), Ok(Some(WaitOutcome::Woken)));
+    // Second consume rejected as stale (no double completion).
+    assert_eq!(wq.consume_outcome(t1), Err(SyncError::StaleWaitToken));
+
+    // 2. Wake vs Cancel race: wake wins -> cancel fails with InvalidWaitTransition.
+    let t2 = wq.register_waiter().unwrap();
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.cancel(t2), Err(SyncError::InvalidWaitTransition));
+    assert_eq!(wq.consume_outcome(t2), Ok(Some(WaitOutcome::Woken)));
+
+    // 3. Cancel vs Wake race: cancel wins -> wake_one finds no Waiting entry.
+    let t3 = wq.register_waiter().unwrap();
+    wq.cancel(t3).unwrap();
+    assert!(!wq.wake_one().unwrap());
+    assert_eq!(wq.consume_outcome(t3), Ok(Some(WaitOutcome::Cancelled)));
+
+    // 4. Timeout vs Wake race: timeout wins -> wake_one finds nothing.
+    let t4 = wq.register_waiter_with_deadline(Some(100)).unwrap();
+    assert_eq!(wq.expire_timeouts(99).unwrap(), 0);
+    assert_eq!(wq.expire_timeouts(100).unwrap(), 1);
+    assert!(!wq.wake_one().unwrap());
+    assert_eq!(wq.consume_outcome(t4), Ok(Some(WaitOutcome::TimedOut)));
+
+    // 5. Blocking-while-locked check on commit_or_poll.
+    let t5 = wq.register_waiter().unwrap();
+    let lock = TaskLock::new(LockRank::VMM, ());
+    {
+        let _g = lock.try_lock().unwrap();
+        assert_eq!(wq.commit_or_poll(t5), Err(SyncError::BlockingWhileLocked));
+    }
+    wq.cancel(t5).unwrap();
+    assert_eq!(wq.consume_outcome(t5), Ok(Some(WaitOutcome::Cancelled)));
+
+    // 6. Capacity exhaustion (MAX_WAITERS = 32) and slot reuse.
+    let mut tokens: [Option<WaitToken>; MAX_WAITERS] = [None; MAX_WAITERS];
+    for slot in &mut tokens {
+        *slot = Some(wq.register_waiter().unwrap());
+    }
+    assert_eq!(
+        wq.register_waiter(),
+        Err(SyncError::WaiterCapacityExhausted)
+    );
+    assert_eq!(wq.wake_all().unwrap(), MAX_WAITERS);
+    for t in tokens.into_iter().flatten() {
+        assert_eq!(wq.consume_outcome(t), Ok(Some(WaitOutcome::Woken)));
+    }
+    assert_eq!(wq.active_waiting_count().unwrap(), 0);
+    let reused = wq.register_waiter().unwrap();
+    wq.cancel(reused).unwrap();
+    assert_eq!(wq.consume_outcome(reused), Ok(Some(WaitOutcome::Cancelled)));
+}
+
+#[test]
+fn sync_pmm_vmm_rank_order_and_reentrancy() {
+    let contract = make_pmm_contract();
+    let pmm_slot = PmmSlot::new();
+    pmm_slot.init_from_contract(&contract).unwrap();
+
+    // Reentrant PMM access rejected and restores preemption.
+    let res = pmm_slot.with_allocator(|_| pmm_slot.with_allocator(|_| ()));
+    assert_eq!(res, Ok(Err(PmmError::ReentrantOrBusy)));
+    assert_eq!(preempt_count(), 0);
+    assert!(preemptible());
+
+    // Valid rank order: VMM (10) -> PMM (20).
+    let vmm_mock = TaskLock::new(LockRank::VMM, ());
+    {
+        let _vg = vmm_mock.try_lock().unwrap();
+        assert!(
+            pmm_slot
+                .with_allocator(|pmm| pmm.stats().free_frames > 0)
+                .unwrap()
+        );
+    }
+    assert_eq!(preempt_count(), 0);
+
+    // Reverse rank order: PMM (20) -> VMM (10) rejected in Debug!
+    #[cfg(debug_assertions)]
+    {
+        let rev = pmm_slot.with_allocator(|_| vmm_mock.try_lock().err());
+        assert_eq!(rev, Ok(Some(SyncError::RankViolation)));
+        assert_eq!(preempt_count(), 0);
+    }
+
+    // Hard IRQ cannot access PMM TaskLock.
+    {
+        let _irq_ctx = enter_hard_irq();
+        assert_eq!(
+            pmm_slot.with_allocator(|_| ()),
+            Err(PmmError::SyncViolation(SyncError::ForbiddenInHardIrq))
+        );
+    }
+    assert_eq!(preempt_count(), 0);
+    assert_eq!(
+        VmmError::SyncViolation(SyncError::RankViolation),
+        VmmError::SyncViolation(SyncError::RankViolation)
+    );
+}

@@ -3,6 +3,7 @@
 //! x86_64 4-level page-table types, W^X/NX validation, and hardware TLB primitives.
 
 use crate::boot::PhysAddrWidth;
+use crate::sync::SyncError;
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const KERNEL_HALF_BASE: u64 = 0xFFFF_8000_0000_0000;
@@ -50,6 +51,7 @@ pub enum VmmError {
     AddressSpaceActive,
     NotPublished,
     HardwareAccessFailed,
+    SyncViolation(SyncError),
 }
 
 impl From<crate::pmm::PmmError> for VmmError {

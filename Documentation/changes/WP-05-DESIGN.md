@@ -1,6 +1,6 @@
 # WP-05 Design — Virtual Memory and Address Space
 
-**Status:** Implemented for review (`dev`); awaiting independent review and owner acceptance.  
+**Status:** ACCEPTED / CLOSED (explicitly accepted by the project owner on 2026-12-18; implementation `9ebcc55f9f07888e89c6bed73dba87d4d4643155`, CI [Run #50339473712](https://github.com/strixwolf01/Ferrum/actions/runs/50339473712); see [WP-05 log](WP-05.md)).  
 **Normative baseline:** [AC-03](../architecture/docs/CONTRACTS/03-memory.md), [AC-06](../architecture/docs/CONTRACTS/06-boot-platform-scheduler.md), [FREEZE-01](../architecture/docs/CONTRACTS/FREEZE-01-kernel-core.md), [WP-04](WP-04.md).
 
 ---

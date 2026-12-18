@@ -2,10 +2,10 @@
 
 //! Bounded, no-heap Physical Memory Manager (`AC-03`: `MEM-001`, `MEM-007`, `MEM-008`, `MEM-009`).
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::boot::{BootContract, MemoryClass, PhysAddrWidth, PhysRange};
+use crate::sync::{LockRank, SyncError, TaskLock};
 
 pub const FRAME_SIZE: u64 = 4096;
 pub const MAX_FREE_EXTENTS: usize = 1024;
@@ -36,6 +36,7 @@ pub enum PmmError {
     PinOverflow,
     NotPinned,
     AccountingInconsistency,
+    SyncViolation(SyncError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1023,7 +1024,6 @@ impl PmmAllocator {
 const PMM_UNINIT: u8 = 0;
 const PMM_INITING: u8 = 1;
 const PMM_READY: u8 = 2;
-const PMM_BUSY: u8 = 3;
 
 fn alloc_monotonic_id(counter: &AtomicU32) -> Result<u32, PmmError> {
     for _ in 0..16 {
@@ -1041,37 +1041,18 @@ fn alloc_monotonic_id(counter: &AtomicU32) -> Result<u32, PmmError> {
     Err(PmmError::AllocatorIdExhausted)
 }
 
-struct PmmAccessGuard<'a> {
-    state: &'a AtomicU8,
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    was_if: bool,
-}
-
-impl Drop for PmmAccessGuard<'_> {
-    fn drop(&mut self) {
-        self.state.store(PMM_READY, Ordering::Release);
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        crate::irq::restore_interrupts(self.was_if);
-    }
-}
-
-/// Static single-core Kernel PMM publication slot (`KERNEL_PMM`).
+/// Static single-core Kernel PMM publication slot (`KERNEL_PMM`),
+/// protected by a task-context-only [`TaskLock`] at [`LockRank::PMM`].
 pub struct PmmSlot {
-    state: AtomicU8,
-    inner: UnsafeCell<PmmAllocator>,
+    init_state: AtomicU8,
+    lock: TaskLock<PmmAllocator>,
 }
-
-// SAFETY: Exclusive mutable access to `inner` is enforced at runtime by atomic
-// `PMM_READY -> PMM_BUSY -> PMM_READY` CAS transitions (rejecting reentrant or
-// concurrent access with `Err(PmmError::ReentrantOrBusy)`), plus local IRQ disable
-// on freestanding x86_64 (`MEM-009`: hard IRQs never access PMM).
-unsafe impl Sync for PmmSlot {}
 
 impl PmmSlot {
     pub const fn new() -> Self {
         Self {
-            state: AtomicU8::new(PMM_UNINIT),
-            inner: UnsafeCell::new(PmmAllocator::uninit()),
+            init_state: AtomicU8::new(PMM_UNINIT),
+            lock: TaskLock::new(LockRank::PMM, PmmAllocator::uninit()),
         }
     }
 
@@ -1079,62 +1060,43 @@ impl PmmSlot {
     /// allocator on the Entry Stack.
     pub fn init_from_contract(&self, contract: &BootContract) -> Result<PmmStats, PmmError> {
         if self
-            .state
+            .init_state
             .compare_exchange(PMM_UNINIT, PMM_INITING, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err(PmmError::AlreadyInitialized);
         }
-        // SAFETY: `state == PMM_INITING` grants exclusive initialization access.
-        let res = unsafe { (*self.inner.get()).init_from_boot_contract(contract) };
+        let res = match self.lock.try_lock() {
+            Ok(mut guard) => guard.init_from_boot_contract(contract),
+            Err(e) => Err(PmmError::SyncViolation(e)),
+        };
         match res {
             Ok(stats) => {
-                self.state.store(PMM_READY, Ordering::Release);
+                self.init_state.store(PMM_READY, Ordering::Release);
                 Ok(stats)
             }
             Err(e) => {
-                self.state.store(PMM_UNINIT, Ordering::Release);
+                self.init_state.store(PMM_UNINIT, Ordering::Release);
                 Err(e)
             }
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        let s = self.state.load(Ordering::Acquire);
-        s == PMM_READY || s == PMM_BUSY
+        self.init_state.load(Ordering::Acquire) == PMM_READY
     }
 
     /// Executes `f` with exclusive mutable access to the initialized allocator.
-    /// Rejects uninitialized, reentrant, or concurrent calls without spinning.
+    /// Enforces preemption-disabled `TaskLock` (`LockRank::PMM`) without spinning.
     pub fn with_allocator<R>(&self, f: impl FnOnce(&mut PmmAllocator) -> R) -> Result<R, PmmError> {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        let was_if = crate::irq::save_and_disable_interrupts();
-
-        match self
-            .state
-            .compare_exchange(PMM_READY, PMM_BUSY, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                let _guard = PmmAccessGuard {
-                    state: &self.state,
-                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                    was_if,
-                };
-                // SAFETY: `PMM_READY -> PMM_BUSY` succeeded exclusively; `_guard` restores
-                // `PMM_READY` and `IF` even on panic.
-                Ok(f(unsafe { &mut *self.inner.get() }))
-            }
-            Err(PMM_BUSY) => {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                crate::irq::restore_interrupts(was_if);
-                Err(PmmError::ReentrantOrBusy)
-            }
-            Err(_) => {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                crate::irq::restore_interrupts(was_if);
-                Err(PmmError::NotInitialized)
-            }
+        if self.init_state.load(Ordering::Acquire) != PMM_READY {
+            return Err(PmmError::NotInitialized);
         }
+        let mut guard = self.lock.try_lock().map_err(|e| match e {
+            SyncError::BusyOrRecursive | SyncError::RecursiveLock => PmmError::ReentrantOrBusy,
+            other => PmmError::SyncViolation(other),
+        })?;
+        Ok(f(&mut guard))
     }
 }
 

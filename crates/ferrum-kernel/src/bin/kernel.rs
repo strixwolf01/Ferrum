@@ -98,6 +98,7 @@ fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
 pub extern "C" fn ferrum_exception_fatal(
     frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
 ) -> ! {
+    ferrum_kernel::sync::enter_fatal();
     if frame.vector == 14 {
         let info = classify_page_fault(frame.error_code, read_cr2());
         let cls: &[u8] = match info.class {
@@ -191,6 +192,7 @@ fn emit_pmm_ready(total_frames: u64, free_frames: u64) {
 /// Never allocates, never acquires ordinary locks, and never writes to COM1.
 #[unsafe(no_mangle)]
 pub extern "C" fn ferrum_irq_dispatch(frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame) {
+    let _irq_ctx = ferrum_kernel::sync::enter_hard_irq();
     let vec = (frame.vector & 0xff) as u8;
     let Some(irq) = VectorTable::vector_to_pic_irq(vec) else {
         return;
@@ -791,6 +793,96 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         } else {
             emit_fatal_and_halt(EVENT_STAGE, b"wp04 pmm runtime test failed");
         }
+    }
+
+    #[cfg(feature = "test-wp06-sync")]
+    {
+        use ferrum_kernel::irq::{
+            interrupts_enabled, restore_interrupts, save_and_disable_interrupts,
+        };
+        use ferrum_kernel::pmm::PmmError;
+        use ferrum_kernel::sync::{
+            IrqLock, LockRank, SyncError, WaitOutcome, WaitQueue, check_may_block, enter_hard_irq,
+            preempt_count, preemptible,
+        };
+        use ferrum_kernel::vmm::VmmError;
+
+        let was_if_entry = save_and_disable_interrupts();
+        let irq_low = IrqLock::new(LockRank::VMM, 1u32);
+        let irq_high = IrqLock::new(LockRank::PMM, 2u32);
+
+        // 1. IF=0 preservation across IrqLock.
+        {
+            let g = irq_low.try_lock().expect("irq_low at IF=0");
+            assert!(!interrupts_enabled());
+            let _ = *g;
+        }
+        assert!(!interrupts_enabled());
+
+        // 2. IF=1 save/disable/restore across nested IrqLock guards.
+        restore_interrupts(true);
+        assert!(interrupts_enabled());
+        {
+            let _g1 = irq_low.try_lock().expect("irq_low at IF=1");
+            assert!(!interrupts_enabled());
+            {
+                let _g2 = irq_high.try_lock().expect("irq_high nested");
+                assert!(!interrupts_enabled());
+            }
+            assert!(!interrupts_enabled());
+        }
+        assert!(interrupts_enabled());
+
+        // 3. VMM -> PMM rank order, blocking-while-locked check, and reverse-rank rejection.
+        let vmm_pmm_ok = KERNEL_VMM
+            .with_vmm(|_vmm| {
+                if check_may_block() != Err(SyncError::BlockingWhileLocked) {
+                    return false;
+                }
+                KERNEL_PMM
+                    .with_allocator(|pmm| pmm.stats().free_frames > 0)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !vmm_pmm_ok || !preemptible() || preempt_count() != 0 {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp06 vmm->pmm sync failed");
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let rev = KERNEL_PMM.with_allocator(|_| KERNEL_VMM.with_vmm(|_| ()));
+            if rev != Ok(Err(VmmError::SyncViolation(SyncError::RankViolation))) {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp06 reverse rank not rejected");
+            }
+        }
+
+        // 4. Hard IRQ context rejects TaskLock (KERNEL_PMM) while allowing IrqLock.
+        {
+            let _irq_ctx = enter_hard_irq();
+            if KERNEL_PMM.with_allocator(|_| ())
+                != Err(PmmError::SyncViolation(SyncError::ForbiddenInHardIrq))
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp06 hard irq task lock not rejected");
+            }
+            if irq_low.try_lock().is_err() {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp06 hard irq IrqLock failed");
+            }
+        }
+
+        // 5. WaitQueue Lost-Wakeup-free cycle.
+        let wq = WaitQueue::new();
+        let tok = wq.register_waiter().expect("register waiter");
+        if !wq.wake_one().expect("wake_one")
+            || wq.commit_or_poll(tok) != Ok(Some(WaitOutcome::Woken))
+            || wq.consume_outcome(tok) != Ok(Some(WaitOutcome::Woken))
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp06 waitqueue failed");
+        }
+
+        if !was_if_entry {
+            let _ = save_and_disable_interrupts();
+        }
+        emit_info(b"Wp06SyncVerified");
     }
 
     #[allow(unreachable_code)]

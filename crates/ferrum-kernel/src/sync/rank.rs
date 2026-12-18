@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Global lock-rank ordering and Debug lockdep validation (`WP06-06`).
+//!
+//! Acquisition order is strictly increasing: `VMM (10) -> PMM (20) -> WAIT_QUEUE (30)`.
+//! Debug builds validate rank ordering and non-recursion in fixed-capacity storage;
+//! Release builds track only an `active_locks` counter.
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU16, Ordering};
+
+use super::SyncError;
+
+/// Maximum simultaneously held ordinary locks tracked in Debug builds.
+pub const MAX_HELD_LOCKS: usize = 8;
+
+/// Numeric acquisition rank (`WP06-06`). Lower ranks must be acquired before higher ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LockRank(pub u8);
+
+impl LockRank {
+    pub const VMM: Self = Self(10);
+    pub const PMM: Self = Self(20);
+    pub const WAIT_QUEUE: Self = Self(30);
+
+    pub const fn new(rank: u8) -> Self {
+        Self(rank)
+    }
+
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+struct HeldLock {
+    rank: LockRank,
+    lock_ptr: usize,
+}
+
+#[cfg(debug_assertions)]
+impl HeldLock {
+    const fn empty() -> Self {
+        Self {
+            rank: LockRank(0),
+            lock_ptr: 0,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+struct DebugLockStack {
+    entries: [HeldLock; MAX_HELD_LOCKS],
+    len: usize,
+}
+
+#[cfg(debug_assertions)]
+impl DebugLockStack {
+    const fn new() -> Self {
+        Self {
+            entries: [HeldLock::empty(); MAX_HELD_LOCKS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, rank: LockRank, lock_ptr: usize) -> Result<(), SyncError> {
+        for entry in &self.entries[..self.len] {
+            if entry.lock_ptr == lock_ptr {
+                return Err(SyncError::RecursiveLock);
+            }
+        }
+        if self.len > 0 && rank <= self.entries[self.len - 1].rank {
+            return Err(SyncError::RankViolation);
+        }
+        if self.len >= MAX_HELD_LOCKS {
+            return Err(SyncError::LockDepthOverflow);
+        }
+        self.entries[self.len] = HeldLock { rank, lock_ptr };
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self, lock_ptr: usize) -> Result<(), SyncError> {
+        if self.len == 0 || self.entries[self.len - 1].lock_ptr != lock_ptr {
+            return Err(SyncError::LockReleaseMismatch);
+        }
+        self.len -= 1;
+        self.entries[self.len] = HeldLock::empty();
+        Ok(())
+    }
+}
+
+/// Per-CPU lock-tracking state.
+pub struct LockTracker {
+    active_locks: AtomicU16,
+    #[cfg(debug_assertions)]
+    stack: UnsafeCell<DebugLockStack>,
+}
+
+// SAFETY: `active_locks` is atomic; in Debug builds `stack` is only accessed
+// on the single-core CPU with local interrupts disabled on freestanding x86_64
+// (or thread-locally in host tests).
+unsafe impl Sync for LockTracker {}
+
+impl LockTracker {
+    pub const fn new() -> Self {
+        Self {
+            active_locks: AtomicU16::new(0),
+            #[cfg(debug_assertions)]
+            stack: UnsafeCell::new(DebugLockStack::new()),
+        }
+    }
+
+    pub fn active_count(&self) -> u16 {
+        self.active_locks.load(Ordering::Relaxed)
+    }
+
+    pub fn acquire(&self, rank: LockRank, lock_ptr: usize) -> Result<(), SyncError> {
+        #[cfg(debug_assertions)]
+        {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            let was_if = crate::irq::save_and_disable_interrupts();
+            // SAFETY: Single-core CPU-local state (or host thread-local); local IRQ disabled
+            // on freestanding x86_64 so Hard IRQ cannot concurrently mutate `stack`.
+            let res = unsafe { (*self.stack.get()).push(rank, lock_ptr) };
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            crate::irq::restore_interrupts(was_if);
+            res?;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (rank, lock_ptr);
+
+        let cur = self.active_locks.load(Ordering::Relaxed);
+        let next = cur.checked_add(1).ok_or(SyncError::LockDepthOverflow)?;
+        self.active_locks.store(next, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn release(&self, lock_ptr: usize) -> Result<(), SyncError> {
+        #[cfg(debug_assertions)]
+        {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            let was_if = crate::irq::save_and_disable_interrupts();
+            // SAFETY: Single-core CPU-local state (or host thread-local); local IRQ disabled
+            // on freestanding x86_64.
+            let res = unsafe { (*self.stack.get()).pop(lock_ptr) };
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            crate::irq::restore_interrupts(was_if);
+            res?;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = lock_ptr;
+
+        let cur = self.active_locks.load(Ordering::Relaxed);
+        let next = cur.checked_sub(1).ok_or(SyncError::LockReleaseMismatch)?;
+        self.active_locks.store(next, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Default for LockTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
