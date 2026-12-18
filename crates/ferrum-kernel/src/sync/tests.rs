@@ -400,3 +400,75 @@ fn sync_wait_queue_fifo_slot_reuse_and_generation_retirement() {
     }
     assert_eq!(wq_ret.slot_state_for_test(0), WaitState::Retired);
 }
+
+#[test]
+fn sync_non_lifo_guard_destruction_preserves_rank_preemption_and_if() {
+    // 1–3. TaskLock non-LIFO drop: acquire A (rank 10) then B (rank 20), drop A first, then B.
+    let lock_a = TaskLock::new(LockRank::VMM, 1u32);
+    let lock_b = TaskLock::new(LockRank::PMM, 2u32);
+    let lock_c = TaskLock::new(LockRank::WAIT_QUEUE, 3u32);
+
+    let ga = lock_a.try_lock().unwrap();
+    let gb = lock_b.try_lock().unwrap();
+    assert_eq!(preempt_count(), 2);
+    assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 2);
+
+    // Drop outer guard `ga` first while `gb` (rank 20) remains held!
+    drop(ga);
+    assert!(!lock_a.is_locked());
+    assert!(lock_b.is_locked());
+    assert_eq!(preempt_count(), 1);
+    assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 1);
+
+    // Rank validation remains accurate: rank 10 (`lock_a`) <= held rank 20 (`lock_b`) is rejected in Debug,
+    // while higher rank 30 (`lock_c`) succeeds and drops cleanly.
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(lock_a.try_lock().err(), Some(SyncError::RankViolation));
+        assert!(!lock_a.is_locked());
+        assert_eq!(preempt_count(), 1);
+        assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 1);
+    }
+    {
+        let _gc = lock_c.try_lock().unwrap();
+        assert_eq!(preempt_count(), 2);
+    }
+    assert_eq!(preempt_count(), 1);
+
+    // Drop remaining inner guard `gb`.
+    drop(gb);
+    assert!(!lock_b.is_locked());
+    assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 0);
+    assert_eq!(preempt_count(), 0);
+    assert!(preemptible());
+
+    // 4–5. IrqLock non-LIFO drop with initial IF=1: IF stays 0 until FINAL guard drops!
+    let irq_a = IrqLock::new(LockRank::VMM, 10u32);
+    let irq_b = IrqLock::new(LockRank::PMM, 20u32);
+    set_host_if(true);
+    let ia = irq_a.try_lock().unwrap();
+    let ib = irq_b.try_lock().unwrap();
+    assert!(!host_if_enabled());
+    drop(ia);
+    assert!(!irq_a.is_locked());
+    assert!(irq_b.is_locked());
+    assert!(
+        !host_if_enabled(),
+        "IF must remain disabled while inner IrqLock is still held"
+    );
+    drop(ib);
+    assert!(!irq_b.is_locked());
+    assert!(host_if_enabled());
+    assert_eq!(with_cpu_sync(|cpu| cpu.active_locks()), 0);
+
+    // 6. IrqLock non-LIFO drop with initial IF=0: IF stays 0 throughout and after final drop.
+    set_host_if(false);
+    let ia0 = irq_a.try_lock().unwrap();
+    let ib0 = irq_b.try_lock().unwrap();
+    assert!(!host_if_enabled());
+    drop(ia0);
+    assert!(!host_if_enabled());
+    drop(ib0);
+    assert!(!host_if_enabled());
+    set_host_if(true);
+}

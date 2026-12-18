@@ -2,9 +2,12 @@
 
 //! Scheduler-independent bounded wait-state foundation (`WP06-09`).
 //!
-//! Prevents Lost Wakeup via `register_waiter*` -> condition recheck -> `poll_outcome`/`consume_outcome`.
-//! Single-winner terminal transitions (`Waiting -> {Woken, Cancelled, TimedOut}`) with generational
-//! [`WaitToken`]s prevent dangling waiter identities and double completion.
+//! Supplies bounded waiter registration, condition recheck (`check_blocking_and_poll`),
+//! single-winner terminal-state publication (`Waiting -> {Woken, Cancelled, TimedOut}`),
+//! and generational [`WaitToken`] outcome consumption. Does **not** itself make sleeping
+//! safe; actual lost-wakeup prevention requires WP-08's atomic Scheduler handshake
+//! synchronizing waiter-side blocked-state commitment with wake-side runnable-state
+//! publication.
 
 use super::lock::IrqLock;
 use super::rank::LockRank;

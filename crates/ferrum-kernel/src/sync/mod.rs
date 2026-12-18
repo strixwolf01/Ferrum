@@ -14,7 +14,7 @@ mod tests;
 pub mod wait;
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 pub use lock::{IrqLock, IrqLockGuard, TaskLock, TaskLockGuard};
 pub use preempt::{
@@ -49,6 +49,8 @@ pub struct CpuSyncState {
     hard_irq_depth: AtomicU32,
     nmi_depth: AtomicU32,
     fatal_active: AtomicBool,
+    irq_lock_depth: AtomicU16,
+    irq_lock_saved_if: AtomicBool,
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     sim_if: AtomicBool,
 }
@@ -61,8 +63,36 @@ impl CpuSyncState {
             hard_irq_depth: AtomicU32::new(0),
             nmi_depth: AtomicU32::new(0),
             fatal_active: AtomicBool::new(false),
+            irq_lock_depth: AtomicU16::new(0),
+            irq_lock_saved_if: AtomicBool::new(false),
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             sim_if: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn enter_irq_lock(&self) -> Result<(), SyncError> {
+        let was_if = save_and_disable_local_if();
+        let depth = self.irq_lock_depth.load(Ordering::Relaxed);
+        let Some(next) = depth.checked_add(1) else {
+            if depth == 0 {
+                restore_local_if(was_if);
+            }
+            return Err(SyncError::LockDepthOverflow);
+        };
+        if depth == 0 {
+            self.irq_lock_saved_if.store(was_if, Ordering::Relaxed);
+        }
+        self.irq_lock_depth.store(next, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn exit_irq_lock(&self) {
+        let depth = self.irq_lock_depth.load(Ordering::Relaxed);
+        let next = depth.saturating_sub(1);
+        self.irq_lock_depth.store(next, Ordering::Relaxed);
+        if next == 0 {
+            let saved = self.irq_lock_saved_if.load(Ordering::Relaxed);
+            restore_local_if(saved);
         }
     }
 

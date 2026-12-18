@@ -82,8 +82,14 @@ impl DebugLockStack {
     }
 
     fn pop(&mut self, lock_ptr: usize) -> Result<(), SyncError> {
-        if self.len == 0 || self.entries[self.len - 1].lock_ptr != lock_ptr {
+        let Some(pos) = self.entries[..self.len]
+            .iter()
+            .position(|e| e.lock_ptr == lock_ptr)
+        else {
             return Err(SyncError::LockReleaseMismatch);
+        };
+        for i in pos..(self.len - 1) {
+            self.entries[i] = self.entries[i + 1];
         }
         self.len -= 1;
         self.entries[self.len] = HeldLock::empty();

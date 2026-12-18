@@ -151,41 +151,42 @@ impl<T> IrqLock<T> {
 
     /// Acquires exclusive ownership with local interrupts disabled (`IF=0`).
     ///
-    /// Restores the saved `IF` state on any error.
+    /// Tracks `IrqLock` nesting in `CpuSyncState` so `IF` remains disabled until
+    /// the last `IrqLockGuard` is dropped (even under non-LIFO drop order) and
+    /// restores the exact saved `IF` on any error.
     pub fn try_lock(&self) -> Result<IrqLockGuard<'_, T>, SyncError> {
         if with_cpu_sync(|cpu| cpu.in_nmi_or_fatal()) {
             return Err(SyncError::ForbiddenInNmiOrFatal);
         }
 
-        let was_if = save_and_disable_local_if();
+        with_cpu_sync(|cpu| cpu.enter_irq_lock())?;
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            restore_local_if(was_if);
+            with_cpu_sync(|cpu| cpu.exit_irq_lock());
             return Err(SyncError::BusyOrRecursive);
         }
 
         let lock_ptr = (self as *const Self) as usize;
         if let Err(e) = with_cpu_sync(|cpu| cpu.locks.acquire(self.rank, lock_ptr)) {
             self.locked.store(false, Ordering::Release);
-            restore_local_if(was_if);
+            with_cpu_sync(|cpu| cpu.exit_irq_lock());
             return Err(e);
         }
 
         Ok(IrqLockGuard {
             lock: self,
-            was_if,
             _not_send: PhantomData,
         })
     }
 }
 
-/// RAII guard for [`IrqLock<T>`]. Releases ownership and restores exact prior `IF` on drop.
+/// RAII guard for [`IrqLock<T>`]. Releases ownership and restores exact prior `IF`
+/// when the outermost active `IrqLock` exits.
 pub struct IrqLockGuard<'a, T> {
     lock: &'a IrqLock<T>,
-    was_if: bool,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -210,6 +211,6 @@ impl<T> Drop for IrqLockGuard<'_, T> {
         let lock_ptr = (self.lock as *const IrqLock<T>) as usize;
         let _ = with_cpu_sync(|cpu| cpu.locks.release(lock_ptr));
         self.lock.locked.store(false, Ordering::Release);
-        restore_local_if(self.was_if);
+        with_cpu_sync(|cpu| cpu.exit_irq_lock());
     }
 }
