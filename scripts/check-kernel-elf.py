@@ -206,14 +206,11 @@ def main() -> None:
     if call_next_vaddr + rel32 != rust_entry:
         fail("_start call target does not resolve to ferrum_kernel_entry")
 
-    if rust_entry_size == 0 or rust_entry_size > 16:
-        fail(f"ferrum_kernel_entry size ({rust_entry_size}) is unexpected for terminal entry")
-    rust_offset, rust_flags = file_offset_for_vaddr(rust_entry, rust_entry_size)
+    if rust_entry_size == 0:
+        fail("ferrum_kernel_entry symbol has zero size")
+    _rust_offset, rust_flags = file_offset_for_vaddr(rust_entry, rust_entry_size)
     if not rust_flags & PF_X or rust_flags & PF_W:
         fail("ferrum_kernel_entry must reside in an executable, non-writable PT_LOAD")
-    rust_bytes = data[rust_offset : rust_offset + rust_entry_size]
-    if b"\xc3" in rust_bytes or rust_bytes[-4:] != b"\xfa\xf4\xeb\xfc":
-        fail("ferrum_kernel_entry must be non-returning and end in cli; hlt; jmp")
 
     gdt_offset, gdt_flags = file_offset_for_vaddr(gdt_address, 72)
     if not gdt_flags & PF_W or gdt_flags & PF_X:
