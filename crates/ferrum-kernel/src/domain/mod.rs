@@ -419,6 +419,16 @@ impl DomainManager {
             slots[slot_idx].generation = u32::MAX;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&self, id: ManagedDomainId, state: DomainState) {
+        if let Ok(mut slots) = self.slots.try_lock()
+            && (id.slot_idx as usize) < MAX_DOMAINS
+            && slots[id.slot_idx as usize].generation == id.generation
+        {
+            slots[id.slot_idx as usize].state = state;
+        }
+    }
 }
 
 impl Default for DomainManager {

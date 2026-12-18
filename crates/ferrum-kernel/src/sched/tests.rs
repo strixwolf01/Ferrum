@@ -174,7 +174,9 @@ fn wp08_domain_admission_barrier_drain_and_kernel_worker_isolation() {
         ))
     );
 
-    let dom = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
     let res = ResourceIdentity {
         kind: ResourceKind::Channel,
         id: 5,
@@ -1081,4 +1083,360 @@ fn wp08_rollback_preserves_resources_on_quarantine_and_retry() {
     };
     assert_eq!(report2.count, 0);
     assert_eq!(procs.exit_status(pid), Err(ProcessError::StaleProcess));
+}
+
+#[test]
+fn wp08_address_space_pin_rejects_foreign_vmm_root_mismatch_and_stale_generation() {
+    use crate::boot::{
+        BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+        PhysAddrWidth, PhysRange, RawMemoryRegion, normalize_memory_map_into,
+    };
+    use crate::pmm::PmmAllocator;
+    use crate::vmm::{
+        AddressSpacePin, HardwareTlb, KernelLayoutInfo, PAGE_SIZE, PageTable, PageTableEntry,
+        PhysPageAccessor, VirtRange, VmmError, VmmManager,
+    };
+    use std::collections::BTreeMap;
+
+    struct StubMem {
+        pages: BTreeMap<u64, Box<PageTable>>,
+    }
+    impl StubMem {
+        fn new() -> Self {
+            Self {
+                pages: BTreeMap::new(),
+            }
+        }
+    }
+    impl PhysPageAccessor for StubMem {
+        unsafe fn page_ref(&self, phys_addr: u64) -> Result<&PageTable, VmmError> {
+            self.pages
+                .get(&phys_addr)
+                .map(|b| b.as_ref())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+        unsafe fn page_mut(&mut self, phys_addr: u64) -> Result<&mut PageTable, VmmError> {
+            self.pages.entry(phys_addr).or_insert_with(|| {
+                Box::new(PageTable {
+                    entries: [PageTableEntry::EMPTY; 512],
+                })
+            });
+            self.pages
+                .get_mut(&phys_addr)
+                .map(|b| b.as_mut())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+    }
+    struct StubTlb(core::cell::Cell<u64>);
+    impl HardwareTlb for StubTlb {
+        fn read_cr3(&self) -> u64 {
+            self.0.get()
+        }
+        fn write_cr3(&self, phys_root: u64) {
+            self.0.set(phys_root);
+        }
+        fn invlpg(&self, _vaddr: u64) {}
+    }
+
+    let make_vmm = |phys_base: u64| {
+        let w = PhysAddrWidth::new(36).unwrap();
+        let mut uninit = Box::<BootContract>::new_uninit();
+        // SAFETY: valid uninit BootContract pointer.
+        unsafe {
+            BootContract::init_empty_at(uninit.as_mut_ptr());
+        }
+        // SAFETY: all fields initialized.
+        let mut contract = unsafe { uninit.assume_init() };
+        contract.phys_addr_width = w;
+        contract.hhdm_offset = Some(0xFFFF_8000_0000_0000);
+        contract.bootloader = BootloaderInfo {
+            name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+            version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+            protocol_revision: 3,
+        };
+        contract.kernel_image = KernelImageInfo {
+            phys_range: PhysRange::from_base_len(0x200_000, 0x10_000, w).unwrap(),
+            virtual_base: 0xFFFF_FFFF_8000_0000,
+        };
+        let raw = [RawMemoryRegion {
+            range: PhysRange::from_base_len(phys_base, 128 * PAGE_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        }];
+        let mut diags = contract.diagnostics;
+        normalize_memory_map_into(&raw, &[], w, &mut diags, &mut contract.memory_map).unwrap();
+        contract.diagnostics = diags;
+
+        let mut pmm = Box::new(PmmAllocator::uninit());
+        pmm.init_from_boot_contract(&contract).unwrap();
+        let mut mem = StubMem::new();
+        let tlb = StubTlb(core::cell::Cell::new(0));
+        let layout = KernelLayoutInfo {
+            text: VirtRange::from_base_pages(0xFFFF_FFFF_8000_0000, 2).unwrap(),
+            rodata: VirtRange::from_base_pages(0xFFFF_FFFF_8000_2000, 2).unwrap(),
+            data: VirtRange::from_base_pages(0xFFFF_FFFF_8000_4000, 2).unwrap(),
+            kernel_phys_base: 0x200_000,
+            kernel_virt_base: 0xFFFF_FFFF_8000_0000,
+            hhdm_offset: 0xFFFF_8000_0000_0000,
+        };
+        let mut vmm = Box::new(VmmManager::uninit());
+        vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, layout, true, true)
+            .unwrap();
+        (vmm, pmm, mem)
+    };
+
+    let (mut vmm1, mut pmm1, mut mem1) = make_vmm(0x400_000);
+    let (mut vmm2, mut pmm2, mut mem2) = make_vmm(0x800_000);
+
+    let as1 = vmm1.create_address_space(&mut pmm1, &mut mem1).unwrap();
+    vmm1.publish(&mem1, &as1).unwrap();
+    let as2 = vmm2.create_address_space(&mut pmm2, &mut mem2).unwrap();
+    vmm2.publish(&mem2, &as2).unwrap();
+
+    // Both managers allocated slot 1, generation 1, with distinct vmm_id and root_phys.
+    assert_eq!(as1.slot_idx(), as2.slot_idx());
+    assert_eq!(as1.generation(), as2.generation());
+    assert_ne!(as1.vmm_id(), as2.vmm_id());
+    assert_ne!(as1.root_phys().start(), as2.root_phys().start());
+
+    let p1a = vmm1.pin_for_thread(&as1).unwrap();
+    let p1b = vmm1.pin_for_thread(&as1).unwrap();
+    let p2 = vmm2.pin_for_thread(&as2).unwrap();
+
+    // 1. Cross-manager unpin rejected; original pin returned and neither manager's thread_refs changes.
+    let (err, p1a) = vmm2.unpin_for_thread(p1a).unwrap_err();
+    assert_eq!(err, VmmError::InvalidLifecycleState);
+    assert_eq!(p1a.vmm_id(), as1.vmm_id());
+    assert_eq!(p1a.slot_idx(), as1.slot_idx());
+    assert_eq!(p1a.generation(), as1.generation());
+    assert_eq!(p1a.root_phys(), as1.root_phys().start());
+
+    let (err2, p2) = vmm1.unpin_for_thread(p2).unwrap_err();
+    assert_eq!(err2, VmmError::InvalidLifecycleState);
+    assert_eq!(p2.vmm_id(), as2.vmm_id());
+
+    // Both AddressSpaces remain pinned and cannot be destroyed (thread_refs unchanged).
+    assert_eq!(vmm1.thread_refs_for_test(&as1), Some(2));
+    assert_eq!(vmm2.thread_refs_for_test(&as2), Some(1));
+
+    // 2. Root physical address mismatch rejected even when vmm_id/slot/generation match.
+    let bad_root_pin = AddressSpacePin::new_for_test(
+        as1.vmm_id(),
+        as1.slot_idx(),
+        as1.generation(),
+        as1.root_phys().start() ^ 0x1000,
+    );
+    let (err_root, bad_root_pin) = vmm1.unpin_for_thread(bad_root_pin).unwrap_err();
+    assert_eq!(err_root, VmmError::InvalidLifecycleState);
+    assert_eq!(bad_root_pin.root_phys(), as1.root_phys().start() ^ 0x1000);
+    assert_eq!(vmm1.thread_refs_for_test(&as1), Some(2));
+
+    // 3. Stale generation rejected without touching active thread_refs.
+    let stale_gen_pin = AddressSpacePin::new_for_test(
+        as1.vmm_id(),
+        as1.slot_idx(),
+        as1.generation() + 1,
+        as1.root_phys().start(),
+    );
+    let (err_gen, _) = vmm1.unpin_for_thread(stale_gen_pin).unwrap_err();
+    assert_eq!(err_gen, VmmError::InvalidLifecycleState);
+    assert_eq!(vmm1.thread_refs_for_test(&as1), Some(2));
+
+    // 4. Multi-thread sharing: unpinning only p1a keeps thread_refs == 1 until p1b is unpinned.
+    vmm1.unpin_for_thread(p1a).unwrap();
+    assert_eq!(vmm1.thread_refs_for_test(&as1), Some(1));
+    vmm1.unpin_for_thread(p1b).unwrap();
+    assert_eq!(vmm1.thread_refs_for_test(&as1), Some(0));
+    vmm1.destroy(&mut pmm1, &mut mem1, as1).unwrap();
+
+    // Unpinning p2 on owning vmm2 allows destroy on vmm2.
+    vmm2.unpin_for_thread(p2).unwrap();
+    assert_eq!(vmm2.thread_refs_for_test(&as2), Some(0));
+    vmm2.destroy(&mut pmm2, &mut mem2, as2).unwrap();
+}
+
+#[test]
+fn wp08_wait_queue_termination_failure_atomic_and_retryable() {
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let sched = Box::new(Scheduler::new());
+    sched.init().unwrap();
+    let wq = Box::new(WaitQueue::new());
+
+    let dom = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let (_s, st) = boxed_stack();
+    let t = threads
+        .allocate_thread(&domains, dom, None, ThreadPriority::Normal)
+        .unwrap();
+    threads
+        .initialize_thread(
+            t,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+
+    // Block thread on `wq`.
+    threads.mark_ready(t).unwrap();
+    sched.enqueue_ready(&threads, t).unwrap();
+    assert_eq!(
+        sched
+            .step_dispatch_for_test(&threads, false, ThreadState::Ready)
+            .unwrap(),
+        Some(t)
+    );
+    let tok1 = wq.register_waiter().unwrap();
+    assert!(matches!(
+        sched
+            .prepare_block_on_wait(&threads, &wq, tok1, 0xAAAA)
+            .unwrap(),
+        WaitBlockResult::SwitchRequired { .. }
+    ));
+    assert_eq!(wq.active_waiting_count().unwrap(), 1);
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Blocked);
+
+    // 1. Missing WaitQueue fails closed without clearing wait_binding or retiring WaitSlot.
+    assert_eq!(
+        sched.terminate_thread_with_wait_queues(&threads, &[], t, -1),
+        Err(SchedError::MissingWaitQueue)
+    );
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Blocked);
+    assert_eq!(wq.active_waiting_count().unwrap(), 1);
+
+    // 2. Contended WaitQueue lock fails closed without modifying Thread or WaitSlot.
+    let res_contended =
+        wq.with_locked_inner(|_| sched.terminate_thread_with_wait_queues(&threads, &[&wq], t, -1));
+    assert_eq!(
+        res_contended.unwrap(),
+        Err(SchedError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Blocked);
+    assert_eq!(wq.active_waiting_count().unwrap(), 1);
+
+    // 3. Stale WaitToken (consumed/retired via wake_one + consume_outcome) is rejected rather than silently ignored.
+    let t2_stack = boxed_stack();
+    let t2 = threads
+        .allocate_thread(&domains, dom, None, ThreadPriority::Normal)
+        .unwrap();
+    threads
+        .initialize_thread(
+            t2,
+            t2_stack.1,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads.mark_ready(t2).unwrap();
+    sched.enqueue_ready(&threads, t2).unwrap();
+    assert_eq!(
+        sched
+            .step_dispatch_for_test(&threads, false, ThreadState::Ready)
+            .unwrap(),
+        Some(t2)
+    );
+    let tok2 = wq.register_waiter().unwrap();
+    assert!(matches!(
+        sched
+            .prepare_block_on_wait(&threads, &wq, tok2, 0xBBBB)
+            .unwrap(),
+        WaitBlockResult::SwitchRequired { .. }
+    ));
+    assert_eq!(wq.active_waiting_count().unwrap(), 2);
+
+    // Wake and consume t's WaitToken so t's WaitSlot is retired while t's wait_binding still holds tok1.
+    assert!(wq.wake_one().unwrap());
+    assert_eq!(wq.consume_outcome(tok1).unwrap(), Some(WaitOutcome::Woken));
+    assert_eq!(wq.active_waiting_count().unwrap(), 1);
+    assert_eq!(
+        sched.terminate_thread_with_wait_queues(&threads, &[&wq], t, -1),
+        Err(SchedError::Sync(SyncError::StaleWaitToken))
+    );
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Blocked);
+
+    // 4. Legitimate termination of blocked t2 atomically transitions t2 -> Exited and decrements active_waiting_count.
+    assert_eq!(
+        sched
+            .terminate_thread_with_wait_queues(&threads, &[&wq], t2, -9)
+            .unwrap(),
+        ThreadState::Exited
+    );
+    assert_eq!(threads.thread_state(t2).unwrap(), ThreadState::Exited);
+    assert_eq!(threads.join(t2).unwrap(), -9);
+    assert_eq!(wq.active_waiting_count().unwrap(), 0);
+}
+
+#[test]
+fn wp08_process_exit_admission_failure_is_fail_closed_and_retryable() {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let procs = Box::new(ProcessManager::new());
+    let sched = Box::new(Scheduler::new());
+    sched.init().unwrap();
+
+    let pid = procs.begin_create(77).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let d1 = domains.create_domain(DomainKind::User, None).unwrap();
+    let d2 = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, d1).unwrap();
+    procs.attach_domain(&domains, pid, d2).unwrap();
+
+    let (_s, st) = boxed_stack();
+    let t = threads
+        .allocate_thread(
+            &domains,
+            d1,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, t).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    // Simulate `d2` failing `close_admission` (e.g., StaleDomain) during `exit_process`.
+    domains.set_state_for_test(d2, DomainState::Retired);
+    let err = procs.exit_process(&domains, &threads, &sched, &rev, &[], pid, 42);
+    assert_eq!(err, Err(ProcessError::Domain(DomainError::StaleDomain)));
+
+    // Process remains Exiting with exit_code=42, and Thread was NOT terminated!
+    // d1 already transitioned to ClosingAdmission, while d2 was Retired.
+    let status = procs.exit_status(pid).unwrap();
+    assert_eq!(status.state, ProcessState::Exiting);
+    assert_eq!(status.exit_code, Some(42));
+    assert!(!status.domains_reclaimed);
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Ready);
+    assert_eq!(
+        domains.domain_state(d1).unwrap(),
+        DomainState::ClosingAdmission
+    );
+
+    // Restore d2 and retry with a different code: succeeds, preserves original exit_code 42, terminates t, and retires both Domains.
+    domains.set_state_for_test(d2, DomainState::Active);
+    let retry = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 99)
+        .unwrap();
+    assert_eq!(retry.state, ProcessState::Exited);
+    assert_eq!(retry.exit_code, Some(42));
+    assert!(retry.domains_reclaimed);
+    assert_eq!(threads.thread_state(t).unwrap(), ThreadState::Exited);
+    assert_eq!(domains.domain_state(d1), Err(DomainError::StaleDomain));
+    assert_eq!(domains.domain_state(d2), Err(DomainError::StaleDomain));
 }

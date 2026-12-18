@@ -80,12 +80,17 @@ impl MappingRecord {
 /// explicitly returned to [`VmmManager::unpin_for_thread`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct AddressSpacePin {
+    vmm_id: u32,
     slot_idx: u16,
     generation: u32,
     root_phys: u64,
 }
 
 impl AddressSpacePin {
+    pub const fn vmm_id(&self) -> u32 {
+        self.vmm_id
+    }
+
     pub const fn slot_idx(&self) -> u16 {
         self.slot_idx
     }
@@ -96,6 +101,21 @@ impl AddressSpacePin {
 
     pub const fn root_phys(&self) -> u64 {
         self.root_phys
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(
+        vmm_id: u32,
+        slot_idx: u16,
+        generation: u32,
+        root_phys: u64,
+    ) -> Self {
+        Self {
+            vmm_id,
+            slot_idx,
+            generation,
+            root_phys,
+        }
     }
 }
 
@@ -119,6 +139,11 @@ impl AddressSpaceHandle {
 
     pub const fn slot_idx(&self) -> u16 {
         self.slot_idx
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn vmm_id(&self) -> u32 {
+        self.vmm_id
     }
 }
 
@@ -913,18 +938,26 @@ impl VmmManager {
             .checked_add(1)
             .ok_or(VmmError::MappingCapacityExhausted)?;
         Ok(AddressSpacePin {
+            vmm_id: self.vmm_id,
             slot_idx: handle.slot_idx,
             generation: handle.generation,
             root_phys: handle.root_phys.start(),
         })
     }
 
-    /// Releases a move-only [`AddressSpacePin`], returning it unconsumed on failure
-    /// so ownership is preserved for retry or quarantine.
+    /// Releases a move-only [`AddressSpacePin`], validating VMM identity, slot,
+    /// generation, and root physical address. Returns the unconsumed pin on any
+    /// failure without modifying either manager's `thread_refs`.
     pub fn unpin_for_thread(
         &mut self,
         pin: AddressSpacePin,
     ) -> Result<(), (VmmError, AddressSpacePin)> {
+        if !self.initialized {
+            return Err((VmmError::NotInitialized, pin));
+        }
+        if pin.vmm_id != self.vmm_id {
+            return Err((VmmError::InvalidLifecycleState, pin));
+        }
         let idx = pin.slot_idx as usize;
         if idx >= MAX_ADDRESS_SPACES {
             return Err((VmmError::InvalidLifecycleState, pin));
@@ -932,11 +965,28 @@ impl VmmManager {
         if self.spaces[idx].generation != pin.generation {
             return Err((VmmError::InvalidLifecycleState, pin));
         }
+        let actual_root = self.spaces[idx]
+            .root_frame
+            .as_ref()
+            .map(|h| h.range().start());
+        if actual_root != Some(pin.root_phys) {
+            return Err((VmmError::InvalidLifecycleState, pin));
+        }
         let Some(next) = self.spaces[idx].thread_refs.checked_sub(1) else {
             return Err((VmmError::InvalidLifecycleState, pin));
         };
         self.spaces[idx].thread_refs = next;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thread_refs_for_test(&self, handle: &AddressSpaceHandle) -> Option<u16> {
+        let idx = handle.slot_idx as usize;
+        if idx < MAX_ADDRESS_SPACES && self.spaces[idx].generation == handle.generation {
+            Some(self.spaces[idx].thread_refs)
+        } else {
+            None
+        }
     }
 
     /// Destroys an inactive Address Space, resolving mapping pins and verifying

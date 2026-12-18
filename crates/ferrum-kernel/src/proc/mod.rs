@@ -501,7 +501,7 @@ impl ProcessManager {
             if !slots[idx].domain_retired[i]
                 && let Some(d) = slots[idx].domains[i]
             {
-                let _ = domains.close_admission(d);
+                domains.close_admission(d)?;
             }
         }
 

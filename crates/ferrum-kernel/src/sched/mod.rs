@@ -743,20 +743,23 @@ impl Scheduler {
                 return Err(SchedError::MissingWaitQueue);
             };
             return q.with_locked_inner(|wq| {
-                if let Ok(w_idx) = wq.validate_slot(wb.token) {
-                    if wq.slots[w_idx].state == WaitState::Waiting {
-                        wq.active_waiters -= 1;
-                    }
-                    wq.retire_slot(w_idx);
+                let w_idx = wq.validate_slot(wb.token).map_err(SchedError::Sync)?;
+                if wq.slots[w_idx].waiter_thread != Some((id.slot_idx, id.generation)) {
+                    return Err(SchedError::Sync(SyncError::InvalidWaitTransition));
                 }
-                threads.with_slots(|slots| {
+                let res = threads.with_slots(|slots| {
                     let idx = ThreadManager::validate_slot(slots, id)?;
                     slots[idx].wait_binding = None;
                     slots[idx].enqueued = false;
                     slots[idx].exit_code = Some(exit_code);
                     slots[idx].state = ThreadState::Exited;
-                    Ok(ThreadState::Exited)
-                })?
+                    Ok::<ThreadState, SchedError>(ThreadState::Exited)
+                })??;
+                if wq.slots[w_idx].state == WaitState::Waiting {
+                    wq.active_waiters -= 1;
+                }
+                wq.retire_slot(w_idx);
+                Ok(res)
             })?;
         }
 
@@ -777,7 +780,7 @@ impl Scheduler {
                     slots[idx].enqueued = false;
                     slots[idx].exit_code = Some(exit_code);
                     slots[idx].state = ThreadState::Exited;
-                    Ok(ThreadState::Exited)
+                    Ok::<ThreadState, SchedError>(ThreadState::Exited)
                 }
                 ThreadState::Empty | ThreadState::Retired => {
                     Err(SchedError::Thread(ThreadError::StaleThread))
