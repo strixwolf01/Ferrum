@@ -9,6 +9,7 @@ pub mod allocator;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use allocator::PreservedReclaim;
 pub use allocator::{
     ExtentSlotState, FRAME_SIZE, FrameExtentHandle, KERNEL_PMM, MAX_ALLOCATED_EXTENTS,
     MAX_FREE_EXTENTS, PmmAllocator, PmmError, PmmSlot, PmmStats, ReclaimOutcome,

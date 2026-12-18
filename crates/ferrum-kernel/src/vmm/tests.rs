@@ -792,8 +792,213 @@ fn vmm_protect_and_unmap_per_page_and_rollback_failures() {
     let _ = b;
 }
 
+fn assert_quarantined_slot_unreusable(
+    vmm: &mut VmmManager,
+    pmm: &mut PmmAllocator,
+    mem: &mut MockPhysMem,
+) {
+    let mut extras = Vec::new();
+    for _ in 1..MAX_ADDRESS_SPACES {
+        extras.push(vmm.create_address_space(pmm, mem).unwrap());
+    }
+    assert_eq!(
+        vmm.create_address_space(pmm, mem),
+        Err(VmmError::AddressSpaceCapacityExhausted)
+    );
+    for e in extras {
+        vmm.destroy(pmm, mem, e).unwrap();
+    }
+}
+
 #[test]
 fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
+    let (mut pmm, mut vmm, mut mem, tlb) = setup_kernel_vmm();
+    let ur = VirtRange::from_base_pages(0x0040_0000, 1).unwrap();
+
+    // Case 1: PT-frame reclamation returns `Failed` (slot already quarantined in PMM).
+    {
+        let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+        let b = pmm.allocate_frames(1, 1).unwrap();
+        vmm.map_user_range(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let pt1 = vmm.pt_slot_idx(&as_h, 1).unwrap();
+        pmm.force_quarantine_slot_for_test(pt1 as usize);
+        let stats_before = pmm.stats();
+
+        assert_eq!(
+            vmm.destroy(&mut pmm, &mut mem, as_h),
+            Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+        );
+        // PT 0 was freed once; PT 1 (Failed) and PT 2 + root remain preserved in the slot.
+        assert_eq!(
+            vmm.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 2, true)
+        );
+        let stats_after = pmm.stats();
+        assert_eq!(stats_after.free_frames, stats_before.free_frames + 1);
+        assert_eq!(
+            stats_after.allocated_frames,
+            stats_before.allocated_frames - 1
+        );
+        assert_eq!(
+            stats_after.quarantined_frames,
+            stats_before.quarantined_frames
+        );
+        let _ = b;
+    }
+
+    // Case 2: PT-frame reclamation returns `Quarantined` (pinned PT frame in PMM).
+    {
+        let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+        let b = pmm.allocate_frames(1, 1).unwrap();
+        vmm.map_user_range(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let pt1 = vmm.pt_slot_idx(&as_h, 1).unwrap();
+        pmm.pin_slot_for_test(pt1 as usize);
+        let stats_before = pmm.stats();
+
+        assert_eq!(
+            vmm.destroy(&mut pmm, &mut mem, as_h),
+            Err(VmmError::InvalidLifecycleState)
+        );
+        // PT 0 was freed once; PT 1 (Quarantined) and PT 2 + root remain preserved in the slot.
+        assert_eq!(
+            vmm.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 2, true)
+        );
+        let stats_after = pmm.stats();
+        assert_eq!(stats_after.free_frames, stats_before.free_frames + 1);
+        assert_eq!(
+            stats_after.quarantined_frames,
+            stats_before.quarantined_frames + 1
+        );
+        assert_eq!(
+            stats_after.allocated_frames,
+            stats_before.allocated_frames - 2
+        );
+        let _ = b;
+    }
+
+    // Case 3: Root-frame reclamation returns `Quarantined` (pinned root frame in PMM).
+    {
+        let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+        let b = pmm.allocate_frames(1, 1).unwrap();
+        vmm.map_user_range(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let root_slot = vmm.root_slot_idx(&as_h).unwrap();
+        pmm.pin_slot_for_test(root_slot as usize);
+        let stats_before = pmm.stats();
+
+        assert_eq!(
+            vmm.destroy(&mut pmm, &mut mem, as_h),
+            Err(VmmError::InvalidLifecycleState)
+        );
+        // All 3 PTs were freed once; root (Quarantined) remains preserved in the slot.
+        assert_eq!(
+            vmm.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 0, true)
+        );
+        let stats_after = pmm.stats();
+        assert_eq!(stats_after.free_frames, stats_before.free_frames + 3);
+        assert_eq!(
+            stats_after.quarantined_frames,
+            stats_before.quarantined_frames + 1
+        );
+        assert_eq!(
+            stats_after.allocated_frames,
+            stats_before.allocated_frames - 4
+        );
+        let _ = b;
+    }
+
+    // Case 4: Root-frame reclamation returns `Failed` (root already quarantined in PMM).
+    {
+        let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+        let b = pmm.allocate_frames(1, 1).unwrap();
+        vmm.map_user_range(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let root_slot = vmm.root_slot_idx(&as_h).unwrap();
+        pmm.force_quarantine_slot_for_test(root_slot as usize);
+        let stats_before = pmm.stats();
+
+        assert_eq!(
+            vmm.destroy(&mut pmm, &mut mem, as_h),
+            Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+        );
+        // All 3 PTs were freed once; root (Failed) remains preserved in the slot.
+        assert_eq!(
+            vmm.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 0, true)
+        );
+        let stats_after = pmm.stats();
+        assert_eq!(stats_after.free_frames, stats_before.free_frames + 3);
+        assert_eq!(
+            stats_after.allocated_frames,
+            stats_before.allocated_frames - 3
+        );
+        assert_eq!(
+            stats_after.quarantined_frames,
+            stats_before.quarantined_frames
+        );
+        let _ = b;
+    }
+
+    // All 4 quarantined slots cannot be reused.
+    let mut extras = Vec::new();
+    for _ in 4..MAX_ADDRESS_SPACES {
+        extras.push(vmm.create_address_space(&mut pmm, &mut mem).unwrap());
+    }
+    assert_eq!(
+        vmm.create_address_space(&mut pmm, &mut mem),
+        Err(VmmError::AddressSpaceCapacityExhausted)
+    );
+    for e in extras {
+        vmm.destroy(&mut pmm, &mut mem, e).unwrap();
+    }
+}
+
+#[test]
+fn vmm_unmap_pin_release_failure_quarantines_and_blocks_reuse() {
     let (mut pmm, mut vmm, mut mem, tlb) = setup_kernel_vmm();
     let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
     let b = pmm.allocate_frames(1, 1).unwrap();
@@ -809,32 +1014,39 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         MapPermissions::USER_RW,
     )
     .unwrap();
+    vmm.publish(&mem, &as_h).unwrap();
+    vmm.activate(&tlb, &as_h).unwrap();
 
-    // Force-quarantine one of the intermediate PT frame slots in PMM so `destroy` fails
-    // specifically during page-table-frame reclamation (not backing unpin).
+    // Force-quarantine backing in PMM so `unpin_by_identity` fails after PTEs are cleared.
+    pmm.force_quarantine_slot_for_test(b.slot_idx() as usize);
     let slot_idx = as_h.slot_idx();
-    let pt_slot = vmm.pt_slot_idx(&as_h, 0).unwrap();
-    pmm.force_quarantine_slot_for_test(pt_slot as usize);
-
     assert_eq!(
-        vmm.destroy(&mut pmm, &mut mem, as_h),
+        vmm.unmap_user_range(&mut pmm, &mut mem, &tlb, &as_h, ur),
         Err(VmmError::PmmError(PmmError::ExtentQuarantined))
     );
-    let (state, unresolved_pts, _has_root) = vmm.slot_state_and_unresolved_counts(slot_idx);
-    assert_eq!(state, AddressSpaceState::Quarantined);
-    assert!(unresolved_pts >= 1);
 
-    // Quarantined slot cannot be reused by subsequent `create_address_space` calls.
-    let mut extras = Vec::new();
-    for _ in 1..MAX_ADDRESS_SPACES {
-        extras.push(vmm.create_address_space(&mut pmm, &mut mem).unwrap());
-    }
+    assert_eq!(vmm.space_state(&as_h), Ok(AddressSpaceState::Quarantined));
+    assert_eq!(vmm.unresolved_pin_count(slot_idx), 1);
+
+    // Quarantined space rejects activation, publication, mutation, and reclamation bypass.
+    vmm.deactivate_to_kernel(&tlb).unwrap();
+    assert_eq!(vmm.activate(&tlb, &as_h), Err(VmmError::NotPublished));
     assert_eq!(
-        vmm.create_address_space(&mut pmm, &mut mem),
-        Err(VmmError::AddressSpaceCapacityExhausted)
+        vmm.publish(&mem, &as_h),
+        Err(VmmError::InvalidLifecycleState)
     );
-    for e in extras {
-        vmm.destroy(&mut pmm, &mut mem, e).unwrap();
-    }
-    let _ = b;
+    assert_eq!(
+        vmm.protect_user_range(&mut mem, &tlb, &as_h, ur, MapPermissions::USER_R),
+        Err(VmmError::InvalidLifecycleState)
+    );
+    assert_eq!(
+        vmm.unmap_user_range(&mut pmm, &mut mem, &tlb, &as_h, ur),
+        Err(VmmError::InvalidLifecycleState)
+    );
+    assert_eq!(
+        vmm.unmap_and_reclaim_backing(&mut pmm, &mut mem, &tlb, &as_h, ur, b),
+        Err(VmmError::NotMapped)
+    );
+    assert!(pmm.stats().quarantined_frames >= 1);
+    assert_quarantined_slot_unreusable(&mut vmm, &mut pmm, &mut mem);
 }

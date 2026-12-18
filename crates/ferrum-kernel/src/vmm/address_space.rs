@@ -8,7 +8,8 @@ use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::boot::{BootContract, MemoryClass, PhysAddrWidth, PhysRange};
 use crate::pmm::{
-    FrameExtentHandle, KERNEL_PMM, PmmAllocator, ReclaimOutcome, ReclamationEvidence,
+    FrameExtentHandle, KERNEL_PMM, PmmAllocator, PreservedReclaim, ReclaimOutcome,
+    ReclamationEvidence,
 };
 
 use super::paging::{
@@ -755,15 +756,18 @@ impl VmmManager {
             }
         }
 
-        let rec = &mut self.spaces[idx].mappings[rec_idx];
-        rec.active = false;
+        self.spaces[idx].mappings[rec_idx].active = false;
+        let rec = self.spaces[idx].mappings[rec_idx];
         if rec.pin_held {
-            pmm.unpin_by_identity(
+            if let Err(e) = pmm.unpin_by_identity(
                 rec.backing_allocator_id,
                 rec.backing_slot_idx,
                 rec.backing_generation,
-            )?;
-            rec.pin_held = false;
+            ) {
+                self.spaces[idx].state = AddressSpaceState::Quarantined;
+                return Err(VmmError::PmmError(e));
+            }
+            self.spaces[idx].mappings[rec_idx].pin_held = false;
         }
         Ok(is_active)
     }
@@ -928,12 +932,13 @@ impl VmmManager {
         for slot in &mut self.spaces[idx].pt_frames[..self.spaces[idx].pt_len] {
             if let Some(h) = slot.take() {
                 match pmm.reclaim_or_quarantine_preserving(h, evidence) {
-                    Ok(ReclaimOutcome::Freed) => {}
-                    Ok(ReclaimOutcome::Quarantined) => {
+                    PreservedReclaim::Freed => {}
+                    PreservedReclaim::Quarantined(h_back) => {
+                        *slot = Some(h_back);
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
                         return Err(VmmError::InvalidLifecycleState);
                     }
-                    Err((e, h_back)) => {
+                    PreservedReclaim::Failed(e, h_back) => {
                         *slot = Some(h_back);
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
                         return Err(VmmError::PmmError(e));
@@ -946,12 +951,13 @@ impl VmmManager {
 
         if let Some(root) = self.spaces[idx].root_frame.take() {
             match pmm.reclaim_or_quarantine_preserving(root, evidence) {
-                Ok(ReclaimOutcome::Freed) => {}
-                Ok(ReclaimOutcome::Quarantined) => {
+                PreservedReclaim::Freed => {}
+                PreservedReclaim::Quarantined(root_back) => {
+                    self.spaces[idx].root_frame = Some(root_back);
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
                     return Err(VmmError::InvalidLifecycleState);
                 }
-                Err((e, root_back)) => {
+                PreservedReclaim::Failed(e, root_back) => {
                     self.spaces[idx].root_frame = Some(root_back);
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
                     return Err(VmmError::PmmError(e));
@@ -996,6 +1002,23 @@ impl VmmManager {
     pub(crate) fn pt_slot_idx(&self, handle: &AddressSpaceHandle, i: usize) -> Option<u16> {
         let idx = handle.slot_idx() as usize;
         self.spaces[idx].pt_frames[i].as_ref().map(|h| h.slot_idx())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_slot_idx(&self, handle: &AddressSpaceHandle) -> Option<u16> {
+        let idx = handle.slot_idx() as usize;
+        self.spaces[idx].root_frame.as_ref().map(|h| h.slot_idx())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unresolved_pin_count(&self, slot_idx: u16) -> usize {
+        let idx = slot_idx as usize;
+        self.spaces[idx]
+            .mappings
+            .iter()
+            .take(self.spaces[idx].mapping_len)
+            .filter(|m| m.pin_held)
+            .count()
     }
 
     pub fn translate_software(
