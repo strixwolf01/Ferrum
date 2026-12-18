@@ -9,9 +9,9 @@ pub mod paging;
 mod tests;
 
 pub use address_space::{
-    AddressSpaceHandle, AddressSpaceState, KERNEL_VMM, KernelLayoutInfo, MAX_ADDRESS_SPACES,
-    MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE, MAX_PT_FRAMES_PER_SPACE, MappingRecord,
-    VmmManager, VmmSlot, VmmStats,
+    AddressSpaceHandle, AddressSpacePin, AddressSpaceState, KERNEL_VMM, KernelLayoutInfo,
+    MAX_ADDRESS_SPACES, MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE, MAX_PT_FRAMES_PER_SPACE,
+    MappingRecord, VmmManager, VmmSlot, VmmStats,
 };
 pub use fault::{PageFaultClass, PageFaultInfo, classify_page_fault};
 pub use paging::{

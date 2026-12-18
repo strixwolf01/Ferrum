@@ -14,6 +14,7 @@ use crate::arch::x86_64::context::{
 use crate::domain::{DomainManager, DomainState, ManagedDomainId};
 use crate::pmm::FrameExtentHandle;
 use crate::sync::{IrqLock, LockRank, SyncError, WaitOutcome, WaitToken};
+use crate::vmm::AddressSpacePin;
 
 pub const MAX_THREADS: usize = 32;
 
@@ -50,26 +51,33 @@ pub enum ThreadPriority {
     Low = 2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AddressSpaceRef {
-    pub root_phys: u64,
-    pub slot_idx: u16,
-    pub generation: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Move-only Thread Address Space binding: either Kernel-only or a real
+/// VMM execution pin (`AddressSpacePin`) that blocks `AddressSpace::destroy`
+/// until the Thread is safely reclaimed.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ThreadAddressSpace {
     KernelOnly,
-    User(AddressSpaceRef),
+    User(AddressSpacePin),
+}
+
+/// Returned by `initialize_thread` on failure so the caller never loses
+/// ownership of `KernelStackDescriptor` or `AddressSpacePin`.
+#[derive(Debug)]
+pub struct ThreadInitError {
+    pub error: ThreadError,
+    pub stack: KernelStackDescriptor,
+    pub address_space: ThreadAddressSpace,
 }
 
 /// Move-only Kernel stack descriptor. Never reclaimed while the Thread can still execute.
+#[derive(Debug)]
 pub struct KernelStackDescriptor {
     pub bottom: usize,
     pub top: usize,
     pub backing: Option<FrameExtentHandle>,
 }
 
+#[derive(Debug)]
 pub struct ReclaimedThreadResources {
     pub stack: Option<KernelStackDescriptor>,
     pub address_space: ThreadAddressSpace,
@@ -268,7 +276,11 @@ impl ThreadManager {
     }
 
     /// Step 2 of Thread startup: validates stack, constructs initial x86_64 frame,
-    /// binds `address_space`, and transitions `Allocated -> Initialized` (still not runnable).
+    /// binds `address_space` (`AddressSpacePin` for User threads), and transitions
+    /// `Allocated -> Initialized` (still not runnable).
+    ///
+    /// On failure, returns the unconsumed `KernelStackDescriptor` and `ThreadAddressSpace`
+    /// inside [`ThreadInitError`] so no `AddressSpacePin` or stack backing is leaked.
     pub fn initialize_thread(
         &self,
         id: ThreadId,
@@ -277,8 +289,8 @@ impl ThreadManager {
         entry: KernelThreadEntry,
         arg: usize,
         address_space: ThreadAddressSpace,
-    ) -> Result<(), ThreadError> {
-        let ctx = init_kernel_thread_stack(
+    ) -> Result<(), ThreadInitError> {
+        let Some(ctx) = init_kernel_thread_stack(
             stack.bottom,
             stack.top,
             trampoline,
@@ -286,10 +298,17 @@ impl ThreadManager {
             arg,
             id.slot_idx as usize,
             id.generation as usize,
-        )
-        .ok_or(ThreadError::InvalidStackOrContext)?;
+        ) else {
+            return Err(ThreadInitError {
+                error: ThreadError::InvalidStackOrContext,
+                stack,
+                address_space,
+            });
+        };
 
-        self.with_slots(|slots| {
+        let mut stack_opt = Some(stack);
+        let mut as_opt = Some(address_space);
+        let lock_res = self.with_slots(|slots| {
             let idx = Self::validate_slot(slots, id)?;
             if slots[idx].state != ThreadState::Allocated {
                 return Err(ThreadError::InvalidStateTransition {
@@ -297,16 +316,24 @@ impl ThreadManager {
                     to: ThreadState::Initialized,
                 });
             }
-            if matches!(address_space, ThreadAddressSpace::User(_)) && slots[idx].process.is_none()
-            {
+            if matches!(as_opt, Some(ThreadAddressSpace::User(_))) && slots[idx].process.is_none() {
                 return Err(ThreadError::IncompatibleDomainKind);
             }
-            slots[idx].stack = Some(stack);
+            slots[idx].stack = stack_opt.take();
             slots[idx].ctx = ctx;
-            slots[idx].address_space = address_space;
+            slots[idx].address_space = as_opt.take().unwrap_or(ThreadAddressSpace::KernelOnly);
             slots[idx].state = ThreadState::Initialized;
             Ok(())
-        })?
+        });
+
+        match lock_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) | Err(error) => Err(ThreadInitError {
+                error,
+                stack: stack_opt.expect("stack preserved on error"),
+                address_space: as_opt.expect("address_space preserved on error"),
+            }),
+        }
     }
 
     /// Marks `Initialized -> Ready` after Process/startup commit validation.
@@ -408,7 +435,10 @@ impl ThreadManager {
                 return Err(ThreadError::NotExited);
             }
             let stack = slots[idx].stack.take();
-            let address_space = slots[idx].address_space;
+            let address_space = core::mem::replace(
+                &mut slots[idx].address_space,
+                ThreadAddressSpace::KernelOnly,
+            );
             if let Some(next_gen) = slots[idx].generation.checked_add(1) {
                 slots[idx] = ThreadSlot::empty();
                 slots[idx].generation = next_gen;
@@ -439,7 +469,10 @@ impl ThreadManager {
                 });
             }
             let stack = slots[idx].stack.take();
-            let address_space = slots[idx].address_space;
+            let address_space = core::mem::replace(
+                &mut slots[idx].address_space,
+                ThreadAddressSpace::KernelOnly,
+            );
             if let Some(next_gen) = slots[idx].generation.checked_add(1) {
                 slots[idx] = ThreadSlot::empty();
                 slots[idx].generation = next_gen;

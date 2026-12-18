@@ -7,7 +7,7 @@ use crate::cap::{
     RevocationAuthority,
 };
 use crate::domain::{DomainError, DomainKind, DomainManager, DomainState};
-use crate::proc::{ProcessError, ProcessManager, ProcessState};
+use crate::proc::{ProcessError, ProcessManager, ProcessRollbackOutcome, ProcessState};
 use crate::sched::{SchedError, Scheduler, WaitBlockResult};
 use crate::sync::{
     LockRank, SyncError, TaskLock, WaitOutcome, WaitQueue, enter_hard_irq, preempt_disable,
@@ -67,19 +67,22 @@ fn wp08_process_staged_creation_rollback_quarantine_and_exit() {
     );
 
     // Rollback cleanly releases uncommitted domain and returns rollback report.
-    let rb = procs
+    let ProcessRollbackOutcome::RolledBack(rb) = procs
         .abort_creation(&domains, &threads, &rev, p_bad, false)
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected RolledBack");
+    };
     assert_eq!(rb.count, 0);
     assert_eq!(domains.domain_state(d_bad), Err(DomainError::StaleDomain));
     assert_eq!(procs.discover_ready(p_bad), Err(ProcessError::StaleProcess));
 
-    // 2. Uncertain cleanup quarantines Process slot.
+    // 2. Uncertain cleanup quarantines Process slot AND returns report without dropping resources.
     let p_q = procs.begin_create(11).unwrap();
     procs.initialize_process(p_q).unwrap();
     assert!(matches!(
         procs.abort_creation(&domains, &threads, &rev, p_q, true),
-        Err(ProcessError::Quarantined)
+        Ok(ProcessRollbackOutcome::Quarantined(_))
     ));
     assert_eq!(
         procs.exit_status(p_q).unwrap().state,
@@ -136,13 +139,19 @@ fn wp08_process_staged_creation_rollback_quarantine_and_exit() {
     let status = procs
         .exit_process(&domains, &threads, &sched, &rev, &[], pid, 7)
         .unwrap();
-    assert_eq!(status.state, ProcessState::Exited);
+    assert_eq!(status.state, ProcessState::Exiting);
     assert_eq!(status.exit_code, Some(7));
     assert!(!status.domains_reclaimed);
 
-    // After releasing the lease, Domain drains cleanly.
+    // After releasing the lease, retrying `exit_process` drains, retires Domain, and marks `Exited`.
     assert_eq!(domains.release_lease(&rev, dom, lease), Ok(true));
-    assert_eq!(domains.drain_and_close(&rev, dom), Ok(DomainState::Closed));
+    let status2 = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 99)
+        .unwrap();
+    assert_eq!(status2.state, ProcessState::Exited);
+    assert_eq!(status2.exit_code, Some(7)); // original exit code preserved!
+    assert!(status2.domains_reclaimed);
+    assert_eq!(domains.domain_state(dom), Err(DomainError::StaleDomain));
 }
 
 #[test]
@@ -215,34 +224,40 @@ fn wp08_thread_lifecycle_stack_validation_join_and_generation_retirement() {
         .allocate_thread(&domains, dom, None, ThreadPriority::Normal)
         .unwrap();
     assert_eq!(
-        threads.initialize_thread(
-            tid,
-            KernelStackDescriptor {
-                bottom: 0x1001, // misaligned
-                top: 0x6001,
-                backing: None,
-            },
-            host_dummy_trampoline,
-            dummy_entry,
-            0,
-            ThreadAddressSpace::KernelOnly,
-        ),
-        Err(ThreadError::InvalidStackOrContext)
+        threads
+            .initialize_thread(
+                tid,
+                KernelStackDescriptor {
+                    bottom: 0x1001, // misaligned
+                    top: 0x6001,
+                    backing: None,
+                },
+                host_dummy_trampoline,
+                dummy_entry,
+                0,
+                ThreadAddressSpace::KernelOnly,
+            )
+            .unwrap_err()
+            .error,
+        ThreadError::InvalidStackOrContext
     );
     assert_eq!(
-        threads.initialize_thread(
-            tid,
-            KernelStackDescriptor {
-                bottom: 0x1000,
-                top: 0x2000, // < 16 KiB
-                backing: None,
-            },
-            host_dummy_trampoline,
-            dummy_entry,
-            0,
-            ThreadAddressSpace::KernelOnly,
-        ),
-        Err(ThreadError::InvalidStackOrContext)
+        threads
+            .initialize_thread(
+                tid,
+                KernelStackDescriptor {
+                    bottom: 0x1000,
+                    top: 0x2000, // < 16 KiB
+                    backing: None,
+                },
+                host_dummy_trampoline,
+                dummy_entry,
+                0,
+                ThreadAddressSpace::KernelOnly,
+            )
+            .unwrap_err()
+            .error,
+        ThreadError::InvalidStackOrContext
     );
     // Cannot mark Allocated -> Ready directly.
     assert!(matches!(
@@ -589,9 +604,12 @@ fn wp08_ownership_invariants_exit_lifecycle_and_failure_atomicity() {
     assert_eq!(threads.thread_state(t1), Ok(ThreadState::Initialized));
 
     // `abort_creation` returns `ProcessRollbackReport` containing `t1`'s `KernelStackDescriptor`!
-    let rb = procs
+    let ProcessRollbackOutcome::RolledBack(rb) = procs
         .abort_creation(&domains, &threads, &rev, p2, false)
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected RolledBack");
+    };
     assert_eq!(rb.count, 0);
 
     // Now initialize Scheduler and commit `p1`.
@@ -674,4 +692,393 @@ fn wp08_ownership_invariants_exit_lifecycle_and_failure_atomicity() {
     assert_eq!(sched_ok.wake_one_waiter(&threads, &wq2), Ok(true));
     assert_eq!(threads.thread_state(tw), Ok(ThreadState::Ready));
     assert_eq!(wq2.consume_outcome(tok_w), Ok(Some(WaitOutcome::Woken)));
+}
+
+#[test]
+fn wp08_process_exit_retry_multiple_domains_and_slot_retirement() {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let procs = Box::new(ProcessManager::new());
+    let sched = Box::new(Scheduler::new());
+    sched.init().unwrap();
+
+    let pid = procs.begin_create(50).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let d1 = domains.create_domain(DomainKind::User, None).unwrap();
+    let d2 = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, d1).unwrap();
+    procs.attach_domain(&domains, pid, d2).unwrap();
+
+    let (_s, st) = boxed_stack();
+    let t = threads
+        .allocate_thread(
+            &domains,
+            d1,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, t).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    // Grant handle + hold lease in d2 (while d1 is idle).
+    let res = ResourceIdentity {
+        kind: ResourceKind::Channel,
+        id: 88,
+        generation: 1,
+    };
+    let rights = ResourceRights::new(ResourceKind::Channel, RIGHT_USE | RIGHT_READ).unwrap();
+    let (h2, _c2) = domains
+        .grant_root(&rev, d2, res, rights, CapScope::Full)
+        .unwrap();
+    let lease2 = domains.lookup_lease(d2, h2).unwrap();
+
+    // First exit_process: d1 closes & retires, d2 remains DrainingInProgress -> Process stays Exiting!
+    let st1 = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, -5)
+        .unwrap();
+    assert_eq!(st1.state, ProcessState::Exiting);
+    assert!(!st1.domains_reclaimed);
+    assert_eq!(st1.exit_code, Some(-5));
+    assert_eq!(domains.domain_state(d1), Err(DomainError::StaleDomain));
+    assert_eq!(domains.domain_state(d2), Ok(DomainState::Draining));
+
+    // Release lease2, retry exit_process -> d2 drains & retires, Process transitions to Exited!
+    assert_eq!(domains.release_lease(&rev, d2, lease2), Ok(true));
+    let st2 = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 999)
+        .unwrap();
+    assert_eq!(st2.state, ProcessState::Exited);
+    assert!(st2.domains_reclaimed);
+    assert_eq!(st2.exit_code, Some(-5));
+    assert_eq!(domains.domain_state(d2), Err(DomainError::StaleDomain));
+
+    // Repeated call after full completion is idempotent.
+    let st3 = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 0)
+        .unwrap();
+    assert_eq!(st3, st2);
+}
+
+#[test]
+fn wp08_address_space_pin_ownership_multi_thread_and_rollback_quarantine() {
+    use crate::boot::{
+        BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+        PhysAddrWidth, PhysRange, RawMemoryRegion, normalize_memory_map_into,
+    };
+    use crate::pmm::PmmAllocator;
+    use crate::vmm::{
+        HardwareTlb, KernelLayoutInfo, PAGE_SIZE, PageTable, PageTableEntry, PhysPageAccessor,
+        VirtRange, VmmError, VmmManager,
+    };
+    use std::collections::BTreeMap;
+
+    struct StubMem {
+        pages: BTreeMap<u64, Box<PageTable>>,
+    }
+    impl StubMem {
+        fn new() -> Self {
+            Self {
+                pages: BTreeMap::new(),
+            }
+        }
+    }
+    impl PhysPageAccessor for StubMem {
+        unsafe fn page_ref(&self, phys_addr: u64) -> Result<&PageTable, VmmError> {
+            self.pages
+                .get(&phys_addr)
+                .map(|b| b.as_ref())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+        unsafe fn page_mut(&mut self, phys_addr: u64) -> Result<&mut PageTable, VmmError> {
+            self.pages.entry(phys_addr).or_insert_with(|| {
+                Box::new(PageTable {
+                    entries: [PageTableEntry::EMPTY; 512],
+                })
+            });
+            self.pages
+                .get_mut(&phys_addr)
+                .map(|b| b.as_mut())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+    }
+    struct StubTlb(core::cell::Cell<u64>);
+    impl HardwareTlb for StubTlb {
+        fn read_cr3(&self) -> u64 {
+            self.0.get()
+        }
+        fn write_cr3(&self, phys_root: u64) {
+            self.0.set(phys_root);
+        }
+        fn invlpg(&self, _vaddr: u64) {}
+    }
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let mut uninit = Box::<BootContract>::new_uninit();
+    // SAFETY: valid uninit BootContract pointer.
+    unsafe {
+        BootContract::init_empty_at(uninit.as_mut_ptr());
+    }
+    // SAFETY: all fields initialized.
+    let mut contract = unsafe { uninit.assume_init() };
+    contract.phys_addr_width = w;
+    contract.hhdm_offset = Some(0xFFFF_8000_0000_0000);
+    contract.bootloader = BootloaderInfo {
+        name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+        version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+        protocol_revision: 3,
+    };
+    contract.kernel_image = KernelImageInfo {
+        phys_range: PhysRange::from_base_len(0x200_000, 0x10_000, w).unwrap(),
+        virtual_base: 0xFFFF_FFFF_8000_0000,
+    };
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x400_000, 128 * PAGE_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let mut diags = contract.diagnostics;
+    normalize_memory_map_into(&raw, &[], w, &mut diags, &mut contract.memory_map).unwrap();
+    contract.diagnostics = diags;
+
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+    let mut mem = StubMem::new();
+    let tlb = StubTlb(core::cell::Cell::new(0));
+    let layout = KernelLayoutInfo {
+        text: VirtRange::from_base_pages(0xFFFF_FFFF_8000_0000, 2).unwrap(),
+        rodata: VirtRange::from_base_pages(0xFFFF_FFFF_8000_2000, 2).unwrap(),
+        data: VirtRange::from_base_pages(0xFFFF_FFFF_8000_4000, 2).unwrap(),
+        kernel_phys_base: 0x200_000,
+        kernel_virt_base: 0xFFFF_FFFF_8000_0000,
+        hhdm_offset: 0xFFFF_8000_0000_0000,
+    };
+    let mut vmm = Box::new(VmmManager::uninit());
+    vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, layout, true, true)
+        .unwrap();
+    let as_handle = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    vmm.publish(&mem, &as_handle).unwrap();
+
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let procs = Box::new(ProcessManager::new());
+    let sched = Box::new(Scheduler::new());
+    sched.init().unwrap();
+    let wq = Box::new(WaitQueue::new());
+
+    // 1. Two Threads share one AddressSpace -> pin blocks `destroy()`.
+    let pid = procs.begin_create(100).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let dom = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom).unwrap();
+
+    let pin_bad = vmm.pin_for_thread(&as_handle).unwrap();
+    let t1 = threads
+        .allocate_thread(
+            &domains,
+            dom,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    let t2 = threads
+        .allocate_thread(
+            &domains,
+            dom,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+
+    // Failed `initialize_thread` preserves `AddressSpacePin` without leaking!
+    let err_init = threads
+        .initialize_thread(
+            t1,
+            KernelStackDescriptor {
+                bottom: 0x1001,
+                top: 0x6001,
+                backing: None,
+            },
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::User(pin_bad),
+        )
+        .unwrap_err();
+    assert_eq!(err_init.error, ThreadError::InvalidStackOrContext);
+    let ThreadAddressSpace::User(returned_pin) = err_init.address_space else {
+        panic!("expected User(AddressSpacePin)");
+    };
+    vmm.unpin_for_thread(returned_pin).unwrap();
+
+    let pin1 = vmm.pin_for_thread(&as_handle).unwrap();
+    let pin2 = vmm.pin_for_thread(&as_handle).unwrap();
+    let (_s1, st1) = boxed_stack();
+    let (_s2, st2) = boxed_stack();
+    threads
+        .initialize_thread(
+            t1,
+            st1,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::User(pin1),
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t2,
+            st2,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::User(pin2),
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, t1).unwrap();
+    procs.attach_thread(&threads, pid, t2).unwrap();
+
+    // Multi-thread `commit_process` publishes BOTH `t1` and `t2` atomically!
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Ready));
+    assert_eq!(threads.thread_state(t2), Ok(ThreadState::Ready));
+    assert_eq!(sched.runnable_count(), Ok(2));
+
+    // `destroy` rejected while Threads hold AddressSpacePins.
+    assert_eq!(
+        vmm.destroy(&mut pmm, &mut mem, as_handle),
+        Err(VmmError::AddressSpaceActive)
+    );
+
+    // Block `t1` on `wq`, then test WaitQueue termination without supplying `wq` -> MissingWaitQueue!
+    assert_eq!(
+        sched.step_dispatch_for_test(&threads, false, ThreadState::Ready),
+        Ok(Some(t1))
+    );
+    let tok_b = wq.register_waiter().unwrap();
+    assert!(matches!(
+        sched.prepare_block_on_wait(&threads, &wq, tok_b, 10),
+        Ok(WaitBlockResult::SwitchRequired { .. })
+    ));
+    let st_missing = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[], pid, 3)
+        .unwrap();
+    assert_eq!(st_missing.state, ProcessState::Exiting);
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Blocked));
+
+    // Retry `exit_process` with `&[&wq]` while `t2` is Running -> `t1` Exits (`WaitSlot` retired!),
+    // `t2` becomes `Exiting`, Process stays `Exiting`.
+    let st_wait_done = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[&wq], pid, 3)
+        .unwrap();
+    assert_eq!(st_wait_done.state, ProcessState::Exiting);
+    assert_eq!(threads.thread_state(t1), Ok(ThreadState::Exited));
+    assert_eq!(wq.poll_outcome(tok_b), Err(SyncError::StaleWaitToken));
+
+    // `t2` finishes execution -> `exit_process` completes.
+    sched
+        .step_dispatch_for_test(&threads, false, ThreadState::Exited)
+        .unwrap();
+    let st_done = procs
+        .exit_process(&domains, &threads, &sched, &rev, &[&wq], pid, 3)
+        .unwrap();
+    assert_eq!(st_done.state, ProcessState::Exited);
+
+    // Reclaim both Threads and unpin both AddressSpacePins.
+    let r1 = threads.reclaim_exited(t1).unwrap();
+    let r2 = threads.reclaim_exited(t2).unwrap();
+    let ThreadAddressSpace::User(p1_out) = r1.address_space else {
+        panic!("expected pin1");
+    };
+    let ThreadAddressSpace::User(p2_out) = r2.address_space else {
+        panic!("expected pin2");
+    };
+    vmm.unpin_for_thread(p1_out).unwrap();
+    vmm.unpin_for_thread(p2_out).unwrap();
+
+    // Verify a fresh AddressSpace cannot be destroyed while pinned, and CAN be destroyed after unpin.
+    let as_h2 = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    vmm.publish(&mem, &as_h2).unwrap();
+    let p_h2 = vmm.pin_for_thread(&as_h2).unwrap();
+    vmm.unpin_for_thread(p_h2).unwrap();
+    vmm.destroy(&mut pmm, &mut mem, as_h2).unwrap();
+}
+
+#[test]
+fn wp08_rollback_preserves_resources_on_quarantine_and_retry() {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let threads = Box::new(ThreadManager::new());
+    let procs = Box::new(ProcessManager::new());
+
+    let pid = procs.begin_create(77).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let dom = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom).unwrap();
+
+    let (_s, st) = boxed_stack();
+    let tid = threads
+        .allocate_thread(
+            &domains,
+            dom,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            tid,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, tid).unwrap();
+
+    // Rollback with injected uncertainty returns `Quarantined(report)` WITH the reclaimed stack descriptor!
+    let ProcessRollbackOutcome::Quarantined(report) = procs
+        .abort_creation(&domains, &threads, &rev, pid, true)
+        .unwrap()
+    else {
+        panic!("expected Quarantined");
+    };
+    assert_eq!(report.count, 1);
+    assert!(
+        report.reclaimed_threads[0]
+            .as_ref()
+            .unwrap()
+            .stack
+            .is_some()
+    );
+    assert_eq!(
+        procs.exit_status(pid).unwrap().state,
+        ProcessState::Quarantined
+    );
+
+    // Retry rollback on `Quarantined` succeeds and retires Process slot!
+    let ProcessRollbackOutcome::RolledBack(report2) = procs
+        .abort_creation(&domains, &threads, &rev, pid, false)
+        .unwrap()
+    else {
+        panic!("expected RolledBack on retry");
+    };
+    assert_eq!(report2.count, 0);
+    assert_eq!(procs.exit_status(pid), Err(ProcessError::StaleProcess));
 }

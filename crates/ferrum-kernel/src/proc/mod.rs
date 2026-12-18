@@ -54,10 +54,17 @@ pub struct ProcessExitStatus {
 }
 
 /// Move-only rollback inventory returned by [`ProcessManager::abort_creation`]
-/// so no `KernelStackDescriptor` or `FrameExtentHandle` is silently dropped.
+/// so no `KernelStackDescriptor` or `AddressSpacePin` is silently dropped.
+#[derive(Debug)]
 pub struct ProcessRollbackReport {
     pub reclaimed_threads: [Option<ReclaimedThreadResources>; MAX_THREADS_PER_PROCESS],
     pub count: usize,
+}
+
+#[derive(Debug)]
+pub enum ProcessRollbackOutcome {
+    RolledBack(ProcessRollbackReport),
+    Quarantined(ProcessRollbackReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,8 +116,10 @@ struct ProcessSlot {
     generation: u32,
     service_tag: u64,
     domains: [Option<ManagedDomainId>; MAX_DOMAINS_PER_PROCESS],
+    domain_retired: [bool; MAX_DOMAINS_PER_PROCESS],
     domain_count: usize,
     threads: [Option<ThreadId>; MAX_THREADS_PER_PROCESS],
+    thread_aborted: [bool; MAX_THREADS_PER_PROCESS],
     thread_count: usize,
     exit_code: Option<i32>,
     domains_reclaimed: bool,
@@ -124,8 +133,10 @@ impl ProcessSlot {
             generation: 1,
             service_tag: 0,
             domains: [None; MAX_DOMAINS_PER_PROCESS],
+            domain_retired: [false; MAX_DOMAINS_PER_PROCESS],
             domain_count: 0,
             threads: [None; MAX_THREADS_PER_PROCESS],
+            thread_aborted: [false; MAX_THREADS_PER_PROCESS],
             thread_count: 0,
             exit_code: None,
             domains_reclaimed: false,
@@ -183,8 +194,10 @@ impl ProcessManager {
             generation,
             service_tag,
             domains: [None; MAX_DOMAINS_PER_PROCESS],
+            domain_retired: [false; MAX_DOMAINS_PER_PROCESS],
             domain_count: 0,
             threads: [None; MAX_THREADS_PER_PROCESS],
+            thread_aborted: [false; MAX_THREADS_PER_PROCESS],
             thread_count: 0,
             exit_code: None,
             domains_reclaimed: false,
@@ -295,8 +308,8 @@ impl ProcessManager {
     }
 
     /// Stage 5 (Single Atomic Commit/Publication Point):
-    /// Validates attached Domains, initial Thread, Scheduler readiness, and Run Queue
-    /// capacity BEFORE publishing `ProcessState::Ready`.
+    /// Validates all attached Domains, all attached initial Threads, Scheduler readiness,
+    /// and Run Queue capacity BEFORE publishing `ProcessState::Ready` and all attached Threads.
     pub fn commit_process(
         &self,
         domains: &DomainManager,
@@ -326,15 +339,27 @@ impl ProcessManager {
                 return Err(ProcessError::Domain(DomainError::AdmissionClosed));
             }
         }
-        let initial_thread = slots[idx].threads[0].ok_or(ProcessError::MissingInitialThread)?;
-        sched.commit_initialized_thread(threads, initial_thread)?;
+        let mut attached = [ThreadId {
+            slot_idx: 0,
+            generation: 0,
+        }; MAX_THREADS_PER_PROCESS];
+        let mut attached_len = 0usize;
+        for t in slots[idx].threads[..slots[idx].thread_count]
+            .iter()
+            .flatten()
+        {
+            attached[attached_len] = *t;
+            attached_len += 1;
+        }
+        sched.commit_initialized_threads(threads, &attached[..attached_len])?;
         slots[idx].state = ProcessState::Ready;
         Ok(())
     }
 
-    /// Pre-commit rollback: releases proven resources (returning any move-only
-    /// [`ReclaimedThreadResources`] explicitly to the caller) and quarantines the
-    /// Process slot if any cleanup is uncertain.
+    /// Pre-commit rollback (also retryable on `ProcessState::Quarantined`):
+    /// releases proven resources and returns [`ProcessRollbackOutcome::RolledBack`]
+    /// or [`ProcessRollbackOutcome::Quarantined`] with every reclaimed resource descriptor
+    /// preserved in the report and unresolved resources retained in the slot for retry.
     pub fn abort_creation(
         &self,
         domains: &DomainManager,
@@ -342,12 +367,12 @@ impl ProcessManager {
         revocation: &RevocationAuthority,
         id: ProcessId,
         inject_uncertain_cleanup: bool,
-    ) -> Result<ProcessRollbackReport, ProcessError> {
+    ) -> Result<ProcessRollbackOutcome, ProcessError> {
         let mut slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
         if !matches!(
             slots[idx].state,
-            ProcessState::Allocated | ProcessState::Initialized
+            ProcessState::Allocated | ProcessState::Initialized | ProcessState::Quarantined
         ) {
             return Err(ProcessError::InvalidStateTransition {
                 from: slots[idx].state,
@@ -360,36 +385,45 @@ impl ProcessManager {
             count: 0,
         };
         let mut quarantine = inject_uncertain_cleanup;
-        for t in slots[idx].threads[..slots[idx].thread_count]
-            .iter()
-            .flatten()
-        {
-            match threads.abort_uncommitted(*t) {
-                Ok(res) => {
-                    report.reclaimed_threads[report.count] = Some(res);
-                    report.count += 1;
+        let t_count = slots[idx].thread_count;
+        for i in 0..t_count {
+            if slots[idx].thread_aborted[i] {
+                continue;
+            }
+            if let Some(t) = slots[idx].threads[i] {
+                match threads.abort_uncommitted(t) {
+                    Ok(res) => {
+                        slots[idx].thread_aborted[i] = true;
+                        report.reclaimed_threads[report.count] = Some(res);
+                        report.count += 1;
+                    }
+                    Err(_) => quarantine = true,
                 }
-                Err(_) => quarantine = true,
             }
         }
-        for d in slots[idx].domains[..slots[idx].domain_count]
-            .iter()
-            .flatten()
-        {
-            match domains.drain_and_close(revocation, *d) {
-                Ok(DomainState::Closed) => {
-                    if domains.retire_closed_domain(*d).is_err() {
-                        quarantine = true;
+        let d_count = slots[idx].domain_count;
+        for i in 0..d_count {
+            if slots[idx].domain_retired[i] {
+                continue;
+            }
+            if let Some(d) = slots[idx].domains[i] {
+                match domains.drain_and_close(revocation, d) {
+                    Ok(DomainState::Closed) => {
+                        if domains.retire_closed_domain(d).is_ok() {
+                            slots[idx].domain_retired[i] = true;
+                        } else {
+                            quarantine = true;
+                        }
                     }
+                    _ => quarantine = true,
                 }
-                _ => quarantine = true,
             }
         }
 
         if quarantine {
             slots[idx].state = ProcessState::Quarantined;
             slots[idx].has_quarantined_resources = true;
-            return Err(ProcessError::Quarantined);
+            return Ok(ProcessRollbackOutcome::Quarantined(report));
         }
 
         if let Some(next_gen) = slots[idx].generation.checked_add(1) {
@@ -400,7 +434,7 @@ impl ProcessManager {
             slots[idx].state = ProcessState::Retired;
             slots[idx].generation = u32::MAX;
         }
-        Ok(report)
+        Ok(ProcessRollbackOutcome::RolledBack(report))
     }
 
     /// Queries externally visible Process status (`None` / `NotReady` before commit).
@@ -414,12 +448,13 @@ impl ProcessManager {
     }
 
     /// Coordinated Process exit (`AC-02 §7`):
-    /// 1. closes Process and Domain admission (`Ready -> Exiting`),
+    /// 1. closes Process and Domain admission (`Ready -> Exiting`), preserving original `exit_code`,
     /// 2. terminates `Allocated|Initialized|Ready|Blocked` Threads (cancelling bound
     ///    wait registrations) and marks `Running` Threads `Exiting`,
-    /// 3. keeps Process `Exiting` (and Domains undestroyed) while any Thread can still execute,
-    /// 4. once all owned Threads are `Exited`, drains/closes Domains and records `Exited`
-    ///    independently of external resource quiescence.
+    /// 3. keeps Process `Exiting` while any owned Thread is not `Exited` OR any Domain
+    ///    still requires draining/retirement (`domains_reclaimed == false`, retryable),
+    /// 4. once all owned Threads are `Exited` AND every Domain has been drained, closed,
+    ///    and retired via `retire_closed_domain`, transitions Process to `Exited`.
     #[allow(clippy::too_many_arguments)]
     pub fn exit_process(
         &self,
@@ -452,14 +487,22 @@ impl ProcessManager {
         }
 
         slots[idx].state = ProcessState::Exiting;
-        slots[idx].exit_code = Some(exit_code);
+        let recorded_code = match slots[idx].exit_code {
+            Some(existing) => existing,
+            None => {
+                slots[idx].exit_code = Some(exit_code);
+                exit_code
+            }
+        };
 
         // Close Domain admission immediately so no new authority/operations start.
-        for d in slots[idx].domains[..slots[idx].domain_count]
-            .iter()
-            .flatten()
-        {
-            let _ = domains.close_admission(*d);
+        let d_count = slots[idx].domain_count;
+        for i in 0..d_count {
+            if !slots[idx].domain_retired[i]
+                && let Some(d) = slots[idx].domains[i]
+            {
+                let _ = domains.close_admission(d);
+            }
         }
 
         let mut all_threads_exited = true;
@@ -467,7 +510,7 @@ impl ProcessManager {
             .iter()
             .flatten()
         {
-            match sched.terminate_thread_with_wait_queues(threads, wait_queues, *t, exit_code) {
+            match sched.terminate_thread_with_wait_queues(threads, wait_queues, *t, recorded_code) {
                 Ok(ThreadState::Exited) => {}
                 Ok(_) | Err(_) => {
                     all_threads_exited = false;
@@ -478,43 +521,64 @@ impl ProcessManager {
         if !all_threads_exited {
             return Ok(ProcessExitStatus {
                 state: ProcessState::Exiting,
-                exit_code: Some(exit_code),
+                exit_code: Some(recorded_code),
                 domains_reclaimed: false,
                 has_quarantined_resources: false,
             });
         }
 
-        let mut all_domains_closed = true;
+        let mut all_domains_retired = true;
         let mut any_quarantined = false;
-        for d in slots[idx].domains[..slots[idx].domain_count]
-            .iter()
-            .flatten()
-        {
-            match domains.drain_and_close(revocation, *d) {
-                Ok(DomainState::Closed) => {}
-                Err(DomainError::DrainingInProgress { .. }) => {
-                    all_domains_closed = false;
+        for i in 0..d_count {
+            if slots[idx].domain_retired[i] {
+                continue;
+            }
+            if let Some(d) = slots[idx].domains[i] {
+                match domains.drain_and_close(revocation, d) {
+                    Ok(DomainState::Closed) => {
+                        if domains.retire_closed_domain(d).is_ok() {
+                            slots[idx].domain_retired[i] = true;
+                        } else {
+                            all_domains_retired = false;
+                        }
+                    }
+                    Err(DomainError::DrainingInProgress { .. }) => {
+                        all_domains_retired = false;
+                    }
+                    Err(DomainError::IncompleteQuarantined) => {
+                        all_domains_retired = false;
+                        any_quarantined = true;
+                    }
+                    Err(_) => {
+                        all_domains_retired = false;
+                    }
+                    Ok(_) => {
+                        all_domains_retired = false;
+                    }
                 }
-                Err(DomainError::IncompleteQuarantined) => {
-                    all_domains_closed = false;
-                    any_quarantined = true;
-                }
-                Err(_) => {
-                    all_domains_closed = false;
-                }
-                Ok(_) => {}
             }
         }
 
+        if !all_domains_retired {
+            slots[idx].domains_reclaimed = false;
+            slots[idx].has_quarantined_resources = any_quarantined;
+            return Ok(ProcessExitStatus {
+                state: ProcessState::Exiting,
+                exit_code: Some(recorded_code),
+                domains_reclaimed: false,
+                has_quarantined_resources: any_quarantined,
+            });
+        }
+
         slots[idx].state = ProcessState::Exited;
-        slots[idx].domains_reclaimed = all_domains_closed && !any_quarantined;
-        slots[idx].has_quarantined_resources = any_quarantined;
+        slots[idx].domains_reclaimed = true;
+        slots[idx].has_quarantined_resources = false;
 
         Ok(ProcessExitStatus {
             state: ProcessState::Exited,
-            exit_code: Some(exit_code),
-            domains_reclaimed: slots[idx].domains_reclaimed,
-            has_quarantined_resources: any_quarantined,
+            exit_code: Some(recorded_code),
+            domains_reclaimed: true,
+            has_quarantined_resources: false,
         })
     }
 

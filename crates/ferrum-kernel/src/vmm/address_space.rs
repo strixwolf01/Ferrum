@@ -75,6 +75,30 @@ impl MappingRecord {
     }
 }
 
+/// Move-only execution reference pinning an `AddressSpace` while a `Thread`
+/// can reference it (`AC-02 §4, §6`). Cannot be copied or fabricated; must be
+/// explicitly returned to [`VmmManager::unpin_for_thread`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct AddressSpacePin {
+    slot_idx: u16,
+    generation: u32,
+    root_phys: u64,
+}
+
+impl AddressSpacePin {
+    pub const fn slot_idx(&self) -> u16 {
+        self.slot_idx
+    }
+
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub const fn root_phys(&self) -> u64 {
+        self.root_phys
+    }
+}
+
 /// Move-only Address Space handle with VMM identity, slot index, and generation.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AddressSpaceHandle {
@@ -874,9 +898,12 @@ impl VmmManager {
         Ok(())
     }
 
-    /// Retains a Thread execution reference on `handle`, preventing `destroy()`
-    /// while any Thread still references this Address Space (`AC-02 §4, §6`).
-    pub fn pin_for_thread(&mut self, handle: &AddressSpaceHandle) -> Result<(), VmmError> {
+    /// Retains a move-only Thread execution reference (`AddressSpacePin`) on `handle`,
+    /// preventing `destroy()` while any Thread still references this Address Space (`AC-02 §4, §6`).
+    pub fn pin_for_thread(
+        &mut self,
+        handle: &AddressSpaceHandle,
+    ) -> Result<AddressSpacePin, VmmError> {
         let idx = self.validate_handle(handle)?;
         if self.spaces[idx].state != AddressSpaceState::Published {
             return Err(VmmError::InvalidLifecycleState);
@@ -885,22 +912,30 @@ impl VmmManager {
             .thread_refs
             .checked_add(1)
             .ok_or(VmmError::MappingCapacityExhausted)?;
-        Ok(())
+        Ok(AddressSpacePin {
+            slot_idx: handle.slot_idx,
+            generation: handle.generation,
+            root_phys: handle.root_phys.start(),
+        })
     }
 
-    /// Releases a Thread execution reference on `(slot_idx, generation)`.
-    pub fn unpin_for_thread(&mut self, slot_idx: u16, generation: u32) -> Result<(), VmmError> {
-        let idx = slot_idx as usize;
+    /// Releases a move-only [`AddressSpacePin`], returning it unconsumed on failure
+    /// so ownership is preserved for retry or quarantine.
+    pub fn unpin_for_thread(
+        &mut self,
+        pin: AddressSpacePin,
+    ) -> Result<(), (VmmError, AddressSpacePin)> {
+        let idx = pin.slot_idx as usize;
         if idx >= MAX_ADDRESS_SPACES {
-            return Err(VmmError::InvalidLifecycleState);
+            return Err((VmmError::InvalidLifecycleState, pin));
         }
-        if self.spaces[idx].generation != generation {
-            return Err(VmmError::InvalidLifecycleState);
+        if self.spaces[idx].generation != pin.generation {
+            return Err((VmmError::InvalidLifecycleState, pin));
         }
-        self.spaces[idx].thread_refs = self.spaces[idx]
-            .thread_refs
-            .checked_sub(1)
-            .ok_or(VmmError::InvalidLifecycleState)?;
+        let Some(next) = self.spaces[idx].thread_refs.checked_sub(1) else {
+            return Err((VmmError::InvalidLifecycleState, pin));
+        };
+        self.spaces[idx].thread_refs = next;
         Ok(())
     }
 
