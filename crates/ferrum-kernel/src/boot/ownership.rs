@@ -132,6 +132,23 @@ impl OwnershipInventory {
         }
     }
 
+    /// Initializes an uninitialized `OwnershipInventory` slot in place without
+    /// staging a full-size value on the stack.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writes and properly aligned for `Self`.
+    pub(crate) unsafe fn init_empty_at(ptr: *mut Self) {
+        // SAFETY: Caller guarantees `ptr` is valid and aligned for `Self`.
+        unsafe {
+            let records_ptr =
+                core::ptr::addr_of_mut!((*ptr).records).cast::<Option<OwnershipRecord>>();
+            for i in 0..MAX_OWNERSHIP_RECORDS {
+                records_ptr.add(i).write(None);
+            }
+            core::ptr::addr_of_mut!((*ptr).len).write(0);
+        }
+    }
+
     pub fn push(&mut self, record: OwnershipRecord) -> Result<usize, BootError> {
         record.validate()?;
         if self.len >= MAX_OWNERSHIP_RECORDS {

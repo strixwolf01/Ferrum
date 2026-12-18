@@ -24,7 +24,7 @@ pub use contract::{
 pub use limine::publish_from_limine_requests;
 pub use memory_map::{
     MemoryClass, NormalizedMemoryMap, NormalizedMemoryRegion, RawMemoryRegion, ReservationKind,
-    ReservationOverlay, normalize_memory_map,
+    ReservationOverlay, normalize_memory_map, normalize_memory_map_into,
 };
 pub use ownership::{
     ConsumerId, MAX_OWNERSHIP_RECORDS, OwnerClass, OwnershipInventory, OwnershipRecord,

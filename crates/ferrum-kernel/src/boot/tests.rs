@@ -12,7 +12,8 @@ use super::contract::{
 };
 use super::limine::{
     KernelExtentInput, RawLimineFramebuffer, RawLimineInput, RawLimineMemEntry, RawLimineModule,
-    adapt_limine_input, derive_elf64_loaded_image_size, gate_and_read_limine,
+    adapt_limine_input, adapt_limine_input_into, derive_elf64_loaded_image_size,
+    gate_and_read_limine,
 };
 use super::memory_map::{
     MemoryClass, NormalizedMemoryMap, RawMemoryRegion, ReservationKind, ReservationOverlay,
@@ -1204,4 +1205,59 @@ fn r02_revision_aware_reserved_mapped_classification() {
             }
         }
     }
+}
+
+#[test]
+fn step8_transactional_publish_with_rollback_and_reuse() {
+    let width = test_width();
+    let slot = BootContractSlot::new();
+    let entries = [RawLimineMemEntry {
+        base: 0x10_0000,
+        length: 0x40_0000,
+        entry_type: EntryType::USABLE,
+    }];
+    let valid_input = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 3,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.0"),
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        kernel_phys_base: Some(0x20_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: None,
+        cmdline: Some(b"ok"),
+        contract_phys_range: None,
+    };
+
+    // Failed build (missing memory map) must roll back slot to UNINIT (get() == None).
+    let bad_input = RawLimineInput {
+        memmap: None,
+        ..valid_input
+    };
+    assert_eq!(
+        slot.publish_with(|out| adapt_limine_input_into(&bad_input, width, out))
+            .unwrap_err(),
+        BootError::MissingMandatoryData("memory map")
+    );
+    assert!(slot.get().is_none());
+
+    // Subsequent valid publish_with succeeds on the rolled-back slot.
+    let published = slot
+        .publish_with(|out| adapt_limine_input_into(&valid_input, width, out))
+        .expect("valid transactional publish");
+    assert_eq!(published.bootloader.name.as_bytes(), b"Limine");
+    assert_eq!(published.cmdline.unwrap().as_bytes(), b"ok");
+    assert!(slot.get().is_some());
+
+    // Second publish_with is rejected without overwriting published contract.
+    assert_eq!(
+        slot.publish_with(|out| adapt_limine_input_into(&valid_input, width, out))
+            .unwrap_err(),
+        BootError::AlreadyPublished
+    );
 }

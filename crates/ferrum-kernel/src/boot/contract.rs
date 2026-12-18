@@ -209,6 +209,16 @@ impl<const N: usize> BoundedBytes<N> {
         }
     }
 
+    /// Copies `bytes` into `self` in place, failing with `kind` if `bytes.len() > N`.
+    pub fn write_from_slice(&mut self, bytes: &[u8], kind: CapacityKind) -> Result<(), BootError> {
+        if bytes.len() > N {
+            return Err(BootError::CapacityOverflow(kind));
+        }
+        self.data[..bytes.len()].copy_from_slice(bytes);
+        self.len = bytes.len();
+        Ok(())
+    }
+
     /// Copies `bytes` into fixed storage, failing with `kind` if `bytes.len() > N`.
     pub fn try_from_slice(bytes: &[u8], kind: CapacityKind) -> Result<Self, BootError> {
         if bytes.len() > N {
@@ -411,6 +421,37 @@ impl BootModuleList {
         }
     }
 
+    /// Initializes an uninitialized `BootModuleList` slot in place without
+    /// staging a full-size value on the stack.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writes and properly aligned for `Self`.
+    pub(crate) unsafe fn init_empty_at(ptr: *mut Self) {
+        // SAFETY: Caller guarantees `ptr` is valid and aligned for `Self`.
+        unsafe {
+            let items_ptr = core::ptr::addr_of_mut!((*ptr).items).cast::<Option<BootModule>>();
+            for i in 0..MAX_BOOT_MODULES {
+                items_ptr.add(i).write(None);
+            }
+            core::ptr::addr_of_mut!((*ptr).len).write(0);
+        }
+    }
+
+    /// Appends a new module slot in place and returns a mutable reference to it
+    /// so callers can populate fields without staging a full `BootModule`.
+    pub(crate) fn push_empty(&mut self) -> Result<&mut BootModule, BootError> {
+        if self.len >= MAX_BOOT_MODULES {
+            return Err(BootError::CapacityOverflow(CapacityKind::BootModules));
+        }
+        let idx = self.len;
+        self.items[idx] = Some(BootModule {
+            name: BoundedBytes::empty(),
+            phys_range: PhysRange { start: 0, end: 1 },
+        });
+        self.len += 1;
+        Ok(self.items[idx].as_mut().unwrap())
+    }
+
     pub fn push(&mut self, module: BootModule) -> Result<(), BootError> {
         if self.len >= MAX_BOOT_MODULES {
             return Err(BootError::CapacityOverflow(CapacityKind::BootModules));
@@ -462,6 +503,39 @@ pub struct BootContract {
 }
 
 impl BootContract {
+    /// Initializes an uninitialized `BootContract` in place with safe empty
+    /// defaults so callers can populate it without staging a ~70 KiB stack copy.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writes and properly aligned for `Self`.
+    pub(crate) unsafe fn init_empty_at(ptr: *mut Self) {
+        // SAFETY: Caller guarantees `ptr` is valid and aligned for `Self`;
+        // every field is initialized before `ptr` is read as `&mut Self`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).version).write(ContractVersion::CURRENT);
+            core::ptr::addr_of_mut!((*ptr).phys_addr_width)
+                .write(PhysAddrWidth(MIN_X86_64_PHYS_BITS));
+            core::ptr::addr_of_mut!((*ptr).features).write(BootFeatures::empty());
+            core::ptr::addr_of_mut!((*ptr).bootloader).write(BootloaderInfo {
+                name: BoundedBytes::empty(),
+                version: BoundedBytes::empty(),
+                protocol_revision: 0,
+            });
+            core::ptr::addr_of_mut!((*ptr).hhdm_offset).write(None);
+            core::ptr::addr_of_mut!((*ptr).kernel_image).write(KernelImageInfo {
+                phys_range: PhysRange { start: 0, end: 1 },
+                virtual_base: 0,
+            });
+            NormalizedMemoryMap::init_empty_at(core::ptr::addr_of_mut!((*ptr).memory_map));
+            BootModuleList::init_empty_at(core::ptr::addr_of_mut!((*ptr).modules));
+            core::ptr::addr_of_mut!((*ptr).framebuffer).write(None);
+            core::ptr::addr_of_mut!((*ptr).firmware).write(None);
+            core::ptr::addr_of_mut!((*ptr).cmdline).write(None);
+            OwnershipInventory::init_empty_at(core::ptr::addr_of_mut!((*ptr).ownership));
+            core::ptr::addr_of_mut!((*ptr).diagnostics).write(BoundedDiagnostics::new());
+        }
+    }
+
     /// Validates mandatory invariants before publication.
     pub fn validate(&self) -> Result<(), BootError> {
         if !self.version.is_compatible_with(CONTRACT_VERSION_MAJOR) {
@@ -535,6 +609,52 @@ impl BootContractSlot {
             state: AtomicU8::new(SLOT_UNINIT),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
+    }
+
+    /// Transactionally constructs, validates, and publishes a `BootContract`
+    /// directly inside this slot's storage without staging a full `BootContract`
+    /// on the stack.
+    ///
+    /// On any construction or validation error, the slot reverts to
+    /// uninitialized (`SLOT_UNINIT`), keeping `get()` == `None`.
+    pub fn publish_with<F>(&self, build: F) -> Result<&BootContract, BootError>
+    where
+        F: FnOnce(&mut BootContract) -> Result<(), BootError>,
+    {
+        if self
+            .state
+            .compare_exchange(
+                SLOT_UNINIT,
+                SLOT_PUBLISHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(BootError::AlreadyPublished);
+        }
+
+        let ptr = unsafe { (*self.value.get()).as_mut_ptr() };
+        // SAFETY: Exclusive writer while state is SLOT_PUBLISHING.
+        unsafe {
+            BootContract::init_empty_at(ptr);
+        }
+        // SAFETY: `init_empty_at` initialized every field of `BootContract`.
+        let contract_mut = unsafe { &mut *ptr };
+
+        if let Err(err) = build(contract_mut).and_then(|()| contract_mut.validate()) {
+            // SAFETY: `contract_mut` is initialized and exclusively owned;
+            // revert to SLOT_UNINIT before returning so no partial state is visible.
+            unsafe {
+                core::ptr::drop_in_place(ptr);
+            }
+            self.state.store(SLOT_UNINIT, Ordering::Release);
+            return Err(err);
+        }
+
+        self.state.store(SLOT_PUBLISHED, Ordering::Release);
+        // SAFETY: State is now SLOT_PUBLISHED and immutable for the slot's lifetime.
+        Ok(unsafe { (*self.value.get()).assume_init_ref() })
     }
 
     /// Validates `contract` and publishes it immutably if valid.

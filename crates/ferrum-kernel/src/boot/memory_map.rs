@@ -101,6 +101,30 @@ impl NormalizedMemoryMap {
         }
     }
 
+    /// Initializes an uninitialized `NormalizedMemoryMap` slot in place without
+    /// staging a full-size value on the stack.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writes and properly aligned for `Self`.
+    pub(crate) unsafe fn init_empty_at(ptr: *mut Self) {
+        // SAFETY: Caller guarantees `ptr` is valid and aligned for `Self`.
+        unsafe {
+            let regions_ptr =
+                core::ptr::addr_of_mut!((*ptr).regions).cast::<Option<NormalizedMemoryRegion>>();
+            for i in 0..MAX_NORMALIZED_REGIONS {
+                regions_ptr.add(i).write(None);
+            }
+            core::ptr::addr_of_mut!((*ptr).len).write(0);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for r in &mut self.regions[..self.len] {
+            *r = None;
+        }
+        self.len = 0;
+    }
+
     pub fn push(&mut self, region: NormalizedMemoryRegion) -> Result<(), BootError> {
         if self.len >= MAX_NORMALIZED_REGIONS {
             return Err(BootError::CapacityOverflow(CapacityKind::NormalizedRegions));
@@ -186,15 +210,17 @@ fn sort_u64(slice: &mut [u64]) {
     }
 }
 
-/// Normalizes `raw` entries and applies `overlays` into sorted, non-overlapping regions.
+/// Normalizes `raw` entries and applies `overlays` in place into `out`.
 ///
 /// Gaps between described ranges are omitted and never inferred as usable RAM.
-pub fn normalize_memory_map(
+pub fn normalize_memory_map_into(
     raw: &[RawMemoryRegion],
     overlays: &[ReservationOverlay],
     width: PhysAddrWidth,
     diagnostics: &mut BoundedDiagnostics,
-) -> Result<NormalizedMemoryMap, BootError> {
+    out: &mut NormalizedMemoryMap,
+) -> Result<(), BootError> {
+    out.clear();
     if raw.len() > MAX_RAW_MEMORY_MAP_ENTRIES {
         return Err(BootError::CapacityOverflow(CapacityKind::RawMemoryMap));
     }
@@ -222,7 +248,7 @@ pub fn normalize_memory_map(
     }
 
     if b_len == 0 {
-        return Ok(NormalizedMemoryMap::new());
+        return Ok(());
     }
 
     sort_u64(&mut boundaries[..b_len]);
@@ -236,7 +262,6 @@ pub fn normalize_memory_map(
         }
     }
 
-    let mut out = NormalizedMemoryMap::new();
     let mut saw_conflict = false;
 
     for i in 0..unique_len.saturating_sub(1) {
@@ -296,5 +321,19 @@ pub fn normalize_memory_map(
         diagnostics.push(BootDiagnostic::MemoryMapConflictNormalized);
     }
 
+    Ok(())
+}
+
+/// Normalizes `raw` entries and applies `overlays` into sorted, non-overlapping regions.
+///
+/// Gaps between described ranges are omitted and never inferred as usable RAM.
+pub fn normalize_memory_map(
+    raw: &[RawMemoryRegion],
+    overlays: &[ReservationOverlay],
+    width: PhysAddrWidth,
+    diagnostics: &mut BoundedDiagnostics,
+) -> Result<NormalizedMemoryMap, BootError> {
+    let mut out = NormalizedMemoryMap::new();
+    normalize_memory_map_into(raw, overlays, width, diagnostics, &mut out)?;
     Ok(out)
 }
