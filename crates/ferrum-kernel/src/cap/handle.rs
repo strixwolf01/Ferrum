@@ -103,6 +103,40 @@ impl HandleTable {
         self.live_count
     }
 
+    pub(crate) fn has_empty_slot(&self) -> bool {
+        self.slots.iter().any(|s| s.state == HandleSlotState::Empty)
+    }
+
+    pub(crate) fn check_reserved(&self, slot_idx: u16, generation: u32) -> Result<(), CapError> {
+        let idx = slot_idx as usize;
+        if idx >= MAX_HANDLES_PER_DOMAIN {
+            return Err(CapError::InvalidHandle);
+        }
+        let slot = &self.slots[idx];
+        if slot.state != HandleSlotState::Reserved || slot.generation != generation {
+            return Err(CapError::StaleHandle);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn consume_live_slot(&mut self, idx: usize) -> Result<(), CapError> {
+        if idx >= MAX_HANDLES_PER_DOMAIN {
+            return Err(CapError::InvalidHandle);
+        }
+        if !matches!(
+            self.slots[idx].state,
+            HandleSlotState::Live | HandleSlotState::TransferPending
+        ) {
+            return Err(CapError::StaleHandle);
+        }
+        self.live_count = self
+            .live_count
+            .checked_sub(1)
+            .ok_or(CapError::ArithmeticOverflow)?;
+        self.retire_or_advance_slot(idx);
+        Ok(())
+    }
+
     pub(crate) fn insert(
         &mut self,
         resource: ResourceIdentity,
@@ -358,5 +392,20 @@ impl HandleTable {
     #[cfg(test)]
     pub(crate) fn slot_state_for_test(&self, slot_idx: usize) -> HandleSlotState {
         self.slots[slot_idx].state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_verify_invariants(&self) {
+        let counted = self
+            .slots
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    HandleSlotState::Live | HandleSlotState::TransferPending
+                )
+            })
+            .count();
+        assert_eq!(self.live_count, counted, "HandleTable live_count mismatch");
     }
 }

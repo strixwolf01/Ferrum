@@ -888,15 +888,17 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     #[cfg(feature = "test-wp07-cap")]
     {
         use ferrum_kernel::cap::{
-            CapError, CapScope, DomainAuthority, DomainId, RIGHT_DERIVE, RIGHT_READ,
-            RIGHT_TRANSFER, ResourceIdentity, ResourceKind, ResourceRights, RevocationAuthority,
-            TransferMode, commit_transfer, reserve_transfer_destination, reserve_transfer_source,
+            CapError, CapScope, CommitTransferResult, DomainAuthority, DomainId, RIGHT_DERIVE,
+            RIGHT_READ, RIGHT_TRANSFER, ResourceAuditEffect, ResourceIdentity, ResourceKind,
+            ResourceRights, RevocationAuthority, TransferCoordinator, TransferMode,
+            commit_transfer, reserve_transfer_destination, reserve_transfer_source,
         };
         use ferrum_kernel::sync::{SyncError, enter_hard_irq};
 
         let d1 = DomainAuthority::new(DomainId(1));
         let d2 = DomainAuthority::new(DomainId(2));
         let rev = RevocationAuthority::new();
+        let coord = TransferCoordinator::new();
         let res = ResourceIdentity::new(ResourceKind::Channel, 77, 1);
         let rights = ResourceRights::new(
             ResourceKind::Channel,
@@ -905,50 +907,60 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         .expect("channel rights");
         let read_req = ResourceRights::new(ResourceKind::Channel, RIGHT_READ).expect("read");
 
-        let (h1, _) = d1
+        let (h1, c1) = d1
             .grant_root(&rev, res, rights, CapScope::Badge(9))
             .expect("grant_root");
-        let (h_child, _) = d1
-            .derive_local(&rev, h1, read_req, CapScope::Badge(9))
+        let (h_child, c_child) = d1
+            .derive_local(&rev, h1, c1, read_req, CapScope::Badge(9))
             .expect("derive_local");
         let lease_c = d1.lookup_lease(h_child).expect("lookup child");
+        let mut probe = ResourceAuditEffect;
         if d1.commit_effect(
             &rev,
             h_child,
+            c_child,
             &lease_c,
             res,
             read_req,
             &CapScope::Badge(9),
-            |r| r.id,
+            &mut probe,
         ) != Ok(77)
         {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 pre-revoke commit failed");
         }
 
-        // Move h1 -> d2, then revoke from d2 and verify d1 child lease fails with Revoked.
-        let s_res =
-            reserve_transfer_source(&d1, &rev, h1, TransferMode::Move).expect("reserve src");
-        let d_res = reserve_transfer_destination(&d2).expect("reserve dst");
-        let h2 = commit_transfer(&d1, &d2, &rev, s_res, d_res).expect("commit transfer");
+        // Move (h1, c1) -> d2, then revoke from d2 and verify d1 child lease fails with Revoked.
+        let tx = reserve_transfer_source(&coord, &d1, &rev, h1, c1, TransferMode::Move)
+            .expect("reserve src");
+        reserve_transfer_destination(&coord, &d2, tx).expect("reserve dst");
+        let CommitTransferResult::Installed {
+            handle: h2,
+            cap: c2,
+        } = commit_transfer(&coord, &d1, &d2, &rev, tx).expect("commit transfer")
+        else {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp07 transfer not installed");
+        };
         if d1.lookup_lease(h1) != Err(CapError::StaleHandle) {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 moved handle still valid");
         }
-        if d2.revoke_handle(&rev, h2).is_err() {
+        if d2.revoke_handle(&rev, h2, c2).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 revoke failed");
         }
         if d1.commit_effect(
             &rev,
             h_child,
+            c_child,
             &lease_c,
             res,
             read_req,
             &CapScope::Badge(9),
-            |_| (),
+            &mut probe,
         ) != Err(CapError::Revoked)
         {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 revoked lease not rejected");
         }
-        d1.release_lease(lease_c).expect("release child lease");
+        d1.release_lease(&rev, lease_c)
+            .expect("release child lease");
 
         {
             let _irq = enter_hard_irq();

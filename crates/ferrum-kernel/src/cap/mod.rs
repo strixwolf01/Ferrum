@@ -3,8 +3,8 @@
 //! Handle & Capability Core (`WP-07`, `AC-01`, `AC-04`).
 //!
 //! Provides Domain-local primary [`HandleTable`], separate [`CapabilitySpace`],
-//! shared [`RevocationAuthority`], linearized effect commit, and staged
-//! `Move`/`Derive` transfer reservations without heap allocation.
+//! shared [`RevocationAuthority`], sealed linearized effect commit, and
+//! failure-atomic staged `Move`/`Derive` transfer coordination.
 
 pub mod capability;
 pub mod handle;
@@ -25,8 +25,9 @@ pub use handle::{
     MAX_IN_FLIGHT_REFS, OperationLease,
 };
 pub use transfer::{
-    DestTransferReservation, SourceTransferReservation, TransferMode, abort_destination_transfer,
-    abort_source_transfer, commit_transfer, reserve_transfer_destination, reserve_transfer_source,
+    CommitTransferResult, MAX_TRANSFER_RESERVATIONS, TransferCoordinator, TransferMode,
+    TransferTxId, TransferTxState, abort_transfer, commit_transfer, complete_committed_transfer,
+    reserve_transfer_destination, reserve_transfer_source,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,37 @@ impl ResourceIdentity {
     }
 }
 
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed, bounded, non-blocking resource commit operation (`AC-01 §4`).
+///
+/// Only trusted Kernel resource-owning implementations inside `ferrum-kernel`
+/// may implement this trait, preventing arbitrary user-supplied closures from
+/// running while `CAP_DOMAIN -> REVOCATION` serialization locks are held.
+pub trait ResourceEffectCommit: private::Sealed {
+    type Output;
+
+    /// Executes the bounded, non-blocking externally visible effect inside the
+    /// revocation/effect serialization window. Must not block, schedule, copy
+    /// user memory, wait on devices, or acquire lower-rank locks.
+    fn execute_bounded(&mut self, resource: &ResourceIdentity) -> Self::Output;
+}
+
+/// Built-in bounded effect probe returning the validated resource ID.
+pub struct ResourceAuditEffect;
+
+impl private::Sealed for ResourceAuditEffect {}
+
+impl ResourceEffectCommit for ResourceAuditEffect {
+    type Output = u64;
+
+    fn execute_bounded(&mut self, resource: &ResourceIdentity) -> u64 {
+        resource.id
+    }
+}
+
 pub struct DomainAuthorityInner {
     pub domain_id: DomainId,
     pub handles: HandleTable,
@@ -149,22 +181,16 @@ impl DomainAuthority {
         scope: CapScope,
     ) -> Result<(HandleToken, CapToken), CapError> {
         self.with_inner(|dom| {
-            let lineage = revocation.with_authority(|rev| rev.alloc_root())??;
-            let (cap_tok, cap_ref) = match dom.caps.insert(resource, rights, scope, lineage) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = revocation.with_authority(|rev| rev.release_unlinked_reserved(lineage));
-                    return Err(e);
-                }
-            };
-            match dom.handles.insert(resource, Some(cap_ref)) {
-                Ok(h_tok) => Ok((h_tok, cap_tok)),
-                Err(e) => {
-                    let _ = dom.caps.retire_or_advance_slot(cap_ref);
-                    let _ = revocation.with_authority(|rev| rev.release_unlinked_reserved(lineage));
-                    Err(e)
-                }
+            if rights.kind() != resource.kind {
+                return Err(CapError::UnsupportedRight);
             }
+            if !dom.handles.has_empty_slot() || !dom.caps.has_empty_slot() {
+                return Err(CapError::CapacityExceeded);
+            }
+            let lineage = revocation.with_authority(|rev| rev.alloc_root())??;
+            let (cap_tok, cap_ref) = dom.caps.insert(resource, rights, scope, lineage)?;
+            let h_tok = dom.handles.insert(resource, Some(cap_ref))?;
+            Ok((h_tok, cap_tok))
         })?
     }
 
@@ -181,10 +207,17 @@ impl DomainAuthority {
         &self,
         revocation: &RevocationAuthority,
         source_handle: HandleToken,
+        source_cap: CapToken,
         rights: ResourceRights,
         scope: CapScope,
     ) -> Result<(HandleToken, CapToken), CapError> {
+        if source_handle.domain_id != self.domain_id || source_cap.domain_id != self.domain_id {
+            return Err(CapError::WrongDomain);
+        }
         self.with_inner(|dom| {
+            if !dom.handles.has_empty_slot() || !dom.caps.has_empty_slot() {
+                return Err(CapError::CapacityExceeded);
+            }
             let h_idx = dom.handles.validate_token(source_handle)?;
             if dom.handles.slot_ref(h_idx).state != HandleSlotState::Live {
                 return Err(CapError::InvalidHandle);
@@ -192,6 +225,11 @@ impl DomainAuthority {
             let Some(src_cap_ref) = dom.handles.slot_ref(h_idx).cap_link else {
                 return Err(CapError::AccessDenied);
             };
+            if src_cap_ref.slot_idx != source_cap.slot_idx
+                || src_cap_ref.generation != source_cap.generation
+            {
+                return Err(CapError::AccessDenied);
+            }
             let src_cap = *dom.caps.get_by_ref(src_cap_ref)?;
             let derive_req = ResourceRights::new(src_cap.resource.kind, RIGHT_DERIVE)?;
             if !src_cap.rights.contains(derive_req) {
@@ -203,26 +241,10 @@ impl DomainAuthority {
             let child_lineage = revocation
                 .with_authority(|rev| rev.alloc_child(src_cap.lineage, LineageState::Active))??;
             let (cap_tok, cap_ref) =
-                match dom
-                    .caps
-                    .insert(src_cap.resource, rights, scope, child_lineage)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = revocation
-                            .with_authority(|rev| rev.release_unlinked_reserved(child_lineage));
-                        return Err(e);
-                    }
-                };
-            match dom.handles.insert(src_cap.resource, Some(cap_ref)) {
-                Ok(h_tok) => Ok((h_tok, cap_tok)),
-                Err(e) => {
-                    let _ = dom.caps.retire_or_advance_slot(cap_ref);
-                    let _ = revocation
-                        .with_authority(|rev| rev.release_unlinked_reserved(child_lineage));
-                    Err(e)
-                }
-            }
+                dom.caps
+                    .insert(src_cap.resource, rights, scope, child_lineage)?;
+            let h_tok = dom.handles.insert(src_cap.resource, Some(cap_ref))?;
+            Ok((h_tok, cap_tok))
         })?
     }
 
@@ -231,12 +253,19 @@ impl DomainAuthority {
         self.with_inner(|dom| dom.handles.lookup(handle))?
     }
 
-    /// Releases an [`OperationLease`], completing deferred close if `in_flight_refs` hits `0`.
-    pub fn release_lease(&self, lease: OperationLease) -> Result<bool, CapError> {
+    /// Releases an [`OperationLease`], completing deferred close and safe lineage
+    /// pruning if `in_flight_refs` hits `0`.
+    pub fn release_lease(
+        &self,
+        revocation: &RevocationAuthority,
+        lease: OperationLease,
+    ) -> Result<bool, CapError> {
         self.with_inner(|dom| {
             let (closed, cap_link) = dom.handles.release_lease(lease)?;
             if closed && let Some(cap_ref) = cap_link {
-                let _ = dom.caps.retire_or_advance_slot(cap_ref);
+                let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                dom.caps.retire_or_advance_slot(cap_ref)?;
+                revocation.with_authority(|rev| rev.release_grant_and_prune(lineage))??;
             }
             Ok(closed)
         })?
@@ -246,6 +275,7 @@ impl DomainAuthority {
     /// `DeferredInProgress` if in-flight leases or self-close are active.
     pub fn close_handle(
         &self,
+        revocation: &RevocationAuthority,
         handle: HandleToken,
         caller_lease: Option<&OperationLease>,
     ) -> Result<CloseOutcome, CapError> {
@@ -254,44 +284,58 @@ impl DomainAuthority {
             if outcome == CloseOutcome::Closed
                 && let Some(cap_ref) = cap_link
             {
-                let _ = dom.caps.retire_or_advance_slot(cap_ref);
+                let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                dom.caps.retire_or_advance_slot(cap_ref)?;
+                revocation.with_authority(|rev| rev.release_grant_and_prune(lineage))??;
             }
             Ok(outcome)
         })?
     }
 
-    /// Revokes the Capability bound to `handle` and every descendant in its lineage (`AUTH-008`).
+    /// Revokes the Capability bound to `(handle, cap)` and every descendant in its lineage (`AUTH-008`).
     pub fn revoke_handle(
         &self,
         revocation: &RevocationAuthority,
         handle: HandleToken,
+        cap: CapToken,
     ) -> Result<usize, CapError> {
+        if handle.domain_id != self.domain_id || cap.domain_id != self.domain_id {
+            return Err(CapError::WrongDomain);
+        }
         self.with_inner(|dom| {
             let h_idx = dom.handles.validate_token(handle)?;
             let Some(cap_ref) = dom.handles.slot_ref(h_idx).cap_link else {
                 return Err(CapError::AccessDenied);
             };
+            if cap_ref.slot_idx != cap.slot_idx || cap_ref.generation != cap.generation {
+                return Err(CapError::AccessDenied);
+            }
             let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
             revocation.with_authority(|rev| rev.revoke_subtree(lineage))?
         })?
     }
 
-    /// Linearized effect commit (`AC-01 §4`, `AUTH-003`):
-    /// Revalidates `lease`, `HandleToken`, `Capability`, `required_rights`, `required_scope`,
-    /// and `LineageNode == Active` inside `CAP_DOMAIN -> REVOCATION` before running `effect`.
-    /// No blocking, scheduling, user copy, or device wait may occur inside `effect`.
+    /// Linearized effect commit (`AC-01 §4`, `AUTH-001`, `AUTH-003`):
+    /// Requires explicit [`HandleToken`], [`CapToken`], and [`OperationLease`];
+    /// validates Domain, Handle/Capability binding, resource identity, rights,
+    /// scope, and active lineage inside `CAP_DOMAIN -> REVOCATION` before running
+    /// the sealed bounded effect.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_effect<R>(
+    pub fn commit_effect<E: ResourceEffectCommit>(
         &self,
         revocation: &RevocationAuthority,
         handle: HandleToken,
+        cap: CapToken,
         lease: &OperationLease,
         expected_resource: ResourceIdentity,
         required_rights: ResourceRights,
         required_scope: &CapScope,
-        effect: impl FnOnce(&ResourceIdentity) -> R,
-    ) -> Result<R, CapError> {
-        if lease.domain_id != self.domain_id || handle.domain_id != self.domain_id {
+        effect: &mut E,
+    ) -> Result<E::Output, CapError> {
+        if lease.domain_id != self.domain_id
+            || handle.domain_id != self.domain_id
+            || cap.domain_id != self.domain_id
+        {
             return Err(CapError::WrongDomain);
         }
         if lease.slot_idx != handle.slot_idx || lease.generation != handle.generation {
@@ -309,18 +353,21 @@ impl DomainAuthority {
             let Some(cap_ref) = h_slot.cap_link else {
                 return Err(CapError::AccessDenied);
             };
-            let cap = dom.caps.get_by_ref(cap_ref)?;
-            if cap.resource != expected_resource {
+            let cap_slot = dom.caps.get_by_ref(cap_ref)?;
+            if cap_ref.slot_idx != cap.slot_idx || cap_ref.generation != cap.generation {
+                return Err(CapError::AccessDenied);
+            }
+            if cap_slot.resource != expected_resource {
                 return Err(CapError::StaleHandle);
             }
-            if !cap.rights.contains(required_rights)
-                || !required_scope.is_narrower_or_equal(&cap.scope)
+            if !cap_slot.rights.contains(required_rights)
+                || !required_scope.is_narrower_or_equal(&cap_slot.scope)
             {
                 return Err(CapError::AccessDenied);
             }
             revocation.with_authority(|rev| {
-                rev.validate_active(cap.lineage)?;
-                Ok(effect(&cap.resource))
+                rev.validate_active(cap_slot.lineage)?;
+                Ok(effect.execute_bounded(&cap_slot.resource))
             })?
         })?
     }

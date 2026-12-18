@@ -53,6 +53,13 @@ impl ResourceRights {
         Ok(Self { kind, bits })
     }
 
+    pub(crate) const fn none() -> Self {
+        Self {
+            kind: ResourceKind::None,
+            bits: 0,
+        }
+    }
+
     pub const fn kind(self) -> ResourceKind {
         self.kind
     }
@@ -140,6 +147,7 @@ pub enum LineageState {
 struct LineageNode {
     state: LineageState,
     generation: u32,
+    grant_refs: u16,
     parent: Option<u16>,
     first_child: Option<u16>,
     next_sibling: Option<u16>,
@@ -150,6 +158,7 @@ impl LineageNode {
         Self {
             state: LineageState::Empty,
             generation: 1,
+            grant_refs: 0,
             parent: None,
             first_child: None,
             next_sibling: None,
@@ -208,6 +217,11 @@ impl RevocationAuthorityInner {
         self.nodes[idx] = LineageNode {
             state: initial_state,
             generation,
+            grant_refs: if initial_state == LineageState::Active {
+                1
+            } else {
+                0
+            },
             parent,
             first_child: None,
             next_sibling,
@@ -241,6 +255,7 @@ impl RevocationAuthorityInner {
             return Err(CapError::Revoked);
         }
         self.nodes[idx].state = LineageState::Active;
+        self.nodes[idx].grant_refs = 1;
         Ok(())
     }
 
@@ -304,8 +319,91 @@ impl RevocationAuthorityInner {
                 child = self.nodes[c_idx as usize].next_sibling;
             }
         }
-        self.revocation_epoch = self.revocation_epoch.wrapping_add(1);
+        let next_epoch = self
+            .revocation_epoch
+            .checked_add(1)
+            .ok_or(CapError::ArithmeticOverflow)?;
+        self.revocation_epoch = next_epoch;
         Ok(revoked_count)
+    }
+
+    /// Decrements `grant_refs` when a capability grant is closed/retired and
+    /// safely prunes `node_ref` (and any childless, unreferenced ancestors)
+    /// without invalidating still-live descendants.
+    pub(crate) fn release_grant_and_prune(
+        &mut self,
+        node_ref: LineageNodeRef,
+    ) -> Result<(), CapError> {
+        let idx = node_ref.idx as usize;
+        if idx >= MAX_LINEAGE_NODES {
+            return Err(CapError::InvalidHandle);
+        }
+        if self.nodes[idx].generation != node_ref.generation {
+            return Err(CapError::StaleHandle);
+        }
+        if matches!(
+            self.nodes[idx].state,
+            LineageState::Empty | LineageState::Retired
+        ) {
+            return Err(CapError::StaleHandle);
+        }
+        self.nodes[idx].grant_refs = self.nodes[idx].grant_refs.saturating_sub(1);
+        self.prune_upward_from(node_ref.idx);
+        Ok(())
+    }
+
+    fn prune_upward_from(&mut self, start_idx: u16) {
+        let mut cur_opt = Some(start_idx);
+        while let Some(cur) = cur_opt {
+            let idx = cur as usize;
+            if self.nodes[idx].grant_refs > 0 || self.nodes[idx].first_child.is_some() {
+                break;
+            }
+            if matches!(
+                self.nodes[idx].state,
+                LineageState::Empty | LineageState::Retired
+            ) {
+                break;
+            }
+            let parent_opt = self.nodes[idx].parent;
+            let sib_opt = self.nodes[idx].next_sibling;
+            if let Some(p_idx) = parent_opt {
+                let mut prev: Option<u16> = None;
+                let mut c_cur = self.nodes[p_idx as usize].first_child;
+                while let Some(c) = c_cur {
+                    if c == cur {
+                        if let Some(prev_idx) = prev {
+                            self.nodes[prev_idx as usize].next_sibling = sib_opt;
+                        } else {
+                            self.nodes[p_idx as usize].first_child = sib_opt;
+                        }
+                        break;
+                    }
+                    prev = Some(c);
+                    c_cur = self.nodes[c as usize].next_sibling;
+                }
+            }
+            if let Some(next_gen) = self.nodes[idx].generation.checked_add(1) {
+                self.nodes[idx] = LineageNode {
+                    state: LineageState::Empty,
+                    generation: next_gen,
+                    grant_refs: 0,
+                    parent: None,
+                    first_child: None,
+                    next_sibling: None,
+                };
+            } else {
+                self.nodes[idx] = LineageNode {
+                    state: LineageState::Retired,
+                    generation: u32::MAX,
+                    grant_refs: 0,
+                    parent: None,
+                    first_child: None,
+                    next_sibling: None,
+                };
+            }
+            cur_opt = parent_opt;
+        }
     }
 
     pub(crate) fn release_unlinked_reserved(
@@ -325,45 +423,29 @@ impl RevocationAuthorityInner {
         ) {
             return Ok(());
         }
-        // Detach from parent's child list if linked and no children exist.
-        if self.nodes[idx].first_child.is_none() {
-            let parent_opt = self.nodes[idx].parent;
-            let sib_opt = self.nodes[idx].next_sibling;
-            if let Some(p_idx) = parent_opt {
-                let mut prev: Option<u16> = None;
-                let mut cur = self.nodes[p_idx as usize].first_child;
-                while let Some(c) = cur {
-                    if c == node_ref.idx {
-                        if let Some(prev_idx) = prev {
-                            self.nodes[prev_idx as usize].next_sibling = sib_opt;
-                        } else {
-                            self.nodes[p_idx as usize].first_child = sib_opt;
-                        }
-                        break;
-                    }
-                    prev = Some(c);
-                    cur = self.nodes[c as usize].next_sibling;
-                }
-            }
-            if let Some(next_gen) = self.nodes[idx].generation.checked_add(1) {
-                self.nodes[idx] = LineageNode {
-                    state: LineageState::Empty,
-                    generation: next_gen,
-                    parent: None,
-                    first_child: None,
-                    next_sibling: None,
-                };
-            } else {
-                self.nodes[idx] = LineageNode {
-                    state: LineageState::Retired,
-                    generation: u32::MAX,
-                    parent: None,
-                    first_child: None,
-                    next_sibling: None,
-                };
-            }
-        }
+        self.nodes[idx].grant_refs = 0;
+        self.prune_upward_from(node_ref.idx);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_or_reserved_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| !matches!(n.state, LineageState::Empty | LineageState::Retired))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_max_generation_for_test(&mut self, idx: usize) {
+        if idx < MAX_LINEAGE_NODES && self.nodes[idx].state == LineageState::Empty {
+            self.nodes[idx].generation = u32::MAX;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_state_for_test(&self, idx: usize) -> LineageState {
+        self.nodes[idx].state
     }
 }
 
@@ -489,6 +571,22 @@ impl CapabilitySpace {
                 generation,
             },
         ))
+    }
+
+    pub(crate) fn has_empty_slot(&self) -> bool {
+        self.slots.iter().any(|s| s.state == CapSlotState::Empty)
+    }
+
+    pub(crate) fn check_reserved(&self, slot_idx: u16, generation: u32) -> Result<(), CapError> {
+        let idx = slot_idx as usize;
+        if idx >= MAX_CAPS_PER_DOMAIN {
+            return Err(CapError::InvalidHandle);
+        }
+        let slot = &self.slots[idx];
+        if slot.state != CapSlotState::Reserved || slot.generation != generation {
+            return Err(CapError::StaleHandle);
+        }
+        Ok(())
     }
 
     pub(crate) fn reserve_slot(&mut self) -> Result<(u16, u32), CapError> {
