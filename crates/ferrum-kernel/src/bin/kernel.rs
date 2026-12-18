@@ -34,7 +34,12 @@ compile_error!(
 compile_error!("Ferrum Kernel image requires the x86_64-unknown-none target");
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use ferrum_kernel::diag::buffer::{
+    DIAG_BUFFER, EVENT_EXCEPTION, EVENT_PANIC, EVENT_STAGE, LEVEL_INFO, NMI_EMERGENCY,
+};
+use ferrum_kernel::diag::serial::{COM1_PORT, Com1, X86PortIo};
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
 core::arch::global_asm!(include_str!("../arch/x86_64/exceptions.S"));
@@ -48,6 +53,8 @@ enum BootStage {
 }
 
 static BOOT_STAGE: AtomicU8 = AtomicU8::new(BootStage::EntryStabilized as u8);
+static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+static mut EARLY_COM1: Com1<X86PortIo> = Com1::new(X86PortIo, COM1_PORT);
 
 fn terminal_halt() -> ! {
     loop {
@@ -58,48 +65,96 @@ fn terminal_halt() -> ! {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrum_exception_fatal(
-    _frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
-) -> ! {
+fn emit_info(msg: &[u8]) {
+    if let Some(rec) = DIAG_BUFFER.record_ordinary(LEVEL_INFO, EVENT_STAGE, msg)
+        && SERIAL_READY.load(Ordering::Acquire)
+    {
+        // SAFETY: Single-core boot (`IF=0`), `EARLY_COM1` initialized before `SERIAL_READY`.
+        unsafe {
+            let _ = (*core::ptr::addr_of!(EARLY_COM1)).write_record(&rec);
+        }
+    }
+}
+
+fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
+    if let Some(rec) = DIAG_BUFFER.record_fatal(event_id, msg)
+        && SERIAL_READY.load(Ordering::Acquire)
+    {
+        // SAFETY: Best-effort bounded polling; `DIAG_BUFFER` slot 63 already committed.
+        unsafe {
+            let _ = (*core::ptr::addr_of!(EARLY_COM1)).write_record(&rec);
+        }
+    }
     terminal_halt();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ferrum_nmi_emergency(
-    _frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
+pub extern "C" fn ferrum_exception_fatal(
+    frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
 ) -> ! {
+    let mut msg = *b"fatal exception vec=000";
+    let v = (frame.vector & 0xff) as u8;
+    msg[20] = b'0' + (v / 100);
+    msg[21] = b'0' + ((v / 10) % 10);
+    msg[22] = b'0' + (v % 10);
+    emit_fatal_and_halt(EVENT_EXCEPTION, &msg);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_nmi_emergency(
+    frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
+) -> ! {
+    // NMI-safe emergency slot only: no normal locks, no serial polling, no GS.
+    let _ = NMI_EMERGENCY.record_nmi(frame.rip, frame.rsp);
     terminal_halt();
 }
 
 /// Non-returning System V AMD64 Rust kernel entry called from `_start`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ferrum_kernel_entry() -> ! {
+    // SAFETY: Single-core boot (`IF=0`), initialize COM1 before publishing SERIAL_READY.
+    unsafe {
+        if (*core::ptr::addr_of_mut!(EARLY_COM1)).init() {
+            SERIAL_READY.store(true, Ordering::Release);
+        }
+    }
+
     if ferrum_kernel::boot::publish_from_limine_requests(None).is_err() {
-        terminal_halt();
+        emit_fatal_and_halt(EVENT_STAGE, b"boot contract validation failed");
     }
     BOOT_STAGE.store(BootStage::BootContractValidated as u8, Ordering::Release);
+    emit_info(b"BootContractValidated");
 
     if ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu().is_err() {
-        terminal_halt();
+        emit_fatal_and_halt(EVENT_STAGE, b"cpu validation failed");
     }
     if ferrum_kernel::arch::x86_64::gdt_tss::validate_kernel_gdt_and_tss().is_err() {
-        terminal_halt();
+        emit_fatal_and_halt(EVENT_STAGE, b"gdt/tss validation failed");
     }
     if ferrum_kernel::arch::x86_64::cpu_local::install_boot_gs(
         ferrum_kernel::arch::x86_64::gdt_tss::KERNEL_TSS_SELECTOR,
     )
     .is_err()
     {
-        terminal_halt();
+        emit_fatal_and_halt(EVENT_STAGE, b"boot gs install failed");
     }
     if ferrum_kernel::arch::x86_64::idt::install_final_idt().is_err() {
-        terminal_halt();
+        emit_fatal_and_halt(EVENT_STAGE, b"final idt install failed");
     }
+    emit_info(b"ArchitectureInitialized");
     terminal_halt();
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    terminal_halt();
+fn panic(info: &PanicInfo<'_>) -> ! {
+    if let Some(loc) = info.location() {
+        let mut msg = *b"kernel panic line=00000";
+        let mut line = loc.line();
+        for i in (18..23).rev() {
+            msg[i] = b'0' + (line % 10) as u8;
+            line /= 10;
+        }
+        emit_fatal_and_halt(EVENT_PANIC, &msg);
+    }
+    emit_fatal_and_halt(EVENT_PANIC, b"kernel panic");
 }
