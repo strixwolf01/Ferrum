@@ -17,6 +17,8 @@ static NEXT_ALLOCATOR_ID: AtomicU32 = AtomicU32::new(1);
 pub enum PmmError {
     NotInitialized,
     AlreadyInitialized,
+    ReentrantOrBusy,
+    AllocatorIdExhausted,
     InvalidBootContract,
     ZeroFrameCount,
     InvalidAlignment,
@@ -125,30 +127,39 @@ impl FrameExtentHandle {
 }
 
 /// Explicit AC-03 reclamation preconditions required before returning frames to `Free`.
+///
+/// Proof fields are private so ordinary external consumers cannot fabricate complete
+/// reclamation evidence. In WP-04, only [`Self::uncertain`] is publicly constructible;
+/// complete evidence constructors are restricted to test builds (`#[cfg(test)]`) until
+/// WP-05+ trusted VMM, TLB invalidation, and DMA/IOMMU subsystems provide them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationEvidence {
-    pub unmapped: bool,
-    pub tlb_invalidated: bool,
-    pub pins_released: bool,
-    pub dma_quiescent: bool,
+    unmapped: bool,
+    tlb_invalidated: bool,
+    pins_released: bool,
+    dma_quiescent: bool,
 }
 
 impl ReclamationEvidence {
-    pub const fn proven_complete() -> Self {
-        Self {
-            unmapped: true,
-            tlb_invalidated: true,
-            pins_released: true,
-            dma_quiescent: true,
-        }
-    }
-
+    /// Returns uncertain/incomplete reclamation evidence, which safely quarantines
+    /// the extent under `MEM-008` instead of releasing frames prematurely.
     pub const fn uncertain() -> Self {
         Self {
             unmapped: false,
             tlb_invalidated: false,
             pins_released: false,
             dma_quiescent: false,
+        }
+    }
+
+    /// Test-only constructor representing proven-complete VMM/TLB/pin/DMA evidence.
+    #[cfg(test)]
+    pub(crate) const fn proven_complete_for_tests() -> Self {
+        Self {
+            unmapped: true,
+            tlb_invalidated: true,
+            pins_released: true,
+            dma_quiescent: true,
         }
     }
 
@@ -230,12 +241,21 @@ impl PmmAllocator {
         &mut self,
         contract: &BootContract,
     ) -> Result<PmmStats, PmmError> {
+        self.init_from_boot_contract_with_id_counter(contract, &NEXT_ALLOCATOR_ID)
+    }
+
+    pub(crate) fn init_from_boot_contract_with_id_counter(
+        &mut self,
+        contract: &BootContract,
+        id_counter: &AtomicU32,
+    ) -> Result<PmmStats, PmmError> {
         if self.initialized {
             return Err(PmmError::AlreadyInitialized);
         }
         if contract.validate().is_err() {
             return Err(PmmError::InvalidBootContract);
         }
+        let alloc_id = alloc_monotonic_id(id_counter)?;
 
         self.free_len = 0;
         self.total_admitted_frames = 0;
@@ -289,10 +309,7 @@ impl PmmAllocator {
             self.free_frames = new_total;
         }
 
-        self.allocator_id = NEXT_ALLOCATOR_ID.fetch_add(1, Ordering::AcqRel);
-        if self.allocator_id == 0 {
-            self.allocator_id = NEXT_ALLOCATOR_ID.fetch_add(1, Ordering::AcqRel);
-        }
+        self.allocator_id = alloc_id;
         self.initialized = true;
         Ok(self.stats())
     }
@@ -425,13 +442,11 @@ impl PmmAllocator {
         let start_bytes = chosen_start
             .checked_mul(FRAME_SIZE)
             .ok_or(PmmError::ArithmeticOverflow)?;
-        let range = PhysRange::from_base_len_aligned(
-            start_bytes,
-            size_bytes,
-            align_bytes,
-            self.phys_addr_width,
-        )
-        .map_err(|_| PmmError::PhysAddressOutOfRange)?;
+        if (start_bytes & (align_bytes - 1)) != 0 {
+            return Err(PmmError::InvalidAlignment);
+        }
+        let range = PhysRange::from_base_len(start_bytes, size_bytes, self.phys_addr_width)
+            .map_err(|_| PmmError::PhysAddressOutOfRange)?;
 
         // Commit split to free_extents.
         let ext = self.free_extents[chosen_idx];
@@ -768,6 +783,37 @@ impl PmmAllocator {
 const PMM_UNINIT: u8 = 0;
 const PMM_INITING: u8 = 1;
 const PMM_READY: u8 = 2;
+const PMM_BUSY: u8 = 3;
+
+fn alloc_monotonic_id(counter: &AtomicU32) -> Result<u32, PmmError> {
+    for _ in 0..16 {
+        let cur = counter.load(Ordering::Acquire);
+        if cur == 0 || cur == u32::MAX {
+            return Err(PmmError::AllocatorIdExhausted);
+        }
+        if counter
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Ok(cur);
+        }
+    }
+    Err(PmmError::AllocatorIdExhausted)
+}
+
+struct PmmAccessGuard<'a> {
+    state: &'a AtomicU8,
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    was_if: bool,
+}
+
+impl Drop for PmmAccessGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(PMM_READY, Ordering::Release);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        crate::irq::restore_interrupts(self.was_if);
+    }
+}
 
 /// Static single-core Kernel PMM publication slot (`KERNEL_PMM`).
 pub struct PmmSlot {
@@ -775,8 +821,10 @@ pub struct PmmSlot {
     inner: UnsafeCell<PmmAllocator>,
 }
 
-// SAFETY: Single-core Kernel access guarded by `state` publication and IRQ-safe
-// ordinary-context discipline (`MEM-009`: hard IRQs never access PMM).
+// SAFETY: Exclusive mutable access to `inner` is enforced at runtime by atomic
+// `PMM_READY -> PMM_BUSY -> PMM_READY` CAS transitions (rejecting reentrant or
+// concurrent access with `Err(PmmError::ReentrantOrBusy)`), plus local IRQ disable
+// on freestanding x86_64 (`MEM-009`: hard IRQs never access PMM).
 unsafe impl Sync for PmmSlot {}
 
 impl PmmSlot {
@@ -788,7 +836,7 @@ impl PmmSlot {
     }
 
     /// Initializes `KERNEL_PMM` in place from `contract` without placing the
-    /// 48 KiB allocator on the Entry Stack.
+    /// allocator on the Entry Stack.
     pub fn init_from_contract(&self, contract: &BootContract) -> Result<PmmStats, PmmError> {
         if self
             .state
@@ -812,21 +860,41 @@ impl PmmSlot {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.state.load(Ordering::Acquire) == PMM_READY
+        let s = self.state.load(Ordering::Acquire);
+        s == PMM_READY || s == PMM_BUSY
     }
 
-    /// Executes `f` against the initialized allocator in ordinary Kernel context (`IF=0` guarded).
+    /// Executes `f` with exclusive mutable access to the initialized allocator.
+    /// Rejects uninitialized, reentrant, or concurrent calls without spinning.
     pub fn with_allocator<R>(&self, f: impl FnOnce(&mut PmmAllocator) -> R) -> Result<R, PmmError> {
-        if !self.is_ready() {
-            return Err(PmmError::NotInitialized);
-        }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         let was_if = crate::irq::save_and_disable_interrupts();
-        // SAFETY: `PMM_READY` published; single-core Kernel with `IF=0` prevents preemption.
-        let res = f(unsafe { &mut *self.inner.get() });
-        #[cfg(target_arch = "x86_64")]
-        crate::irq::restore_interrupts(was_if);
-        Ok(res)
+
+        match self
+            .state
+            .compare_exchange(PMM_READY, PMM_BUSY, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let _guard = PmmAccessGuard {
+                    state: &self.state,
+                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                    was_if,
+                };
+                // SAFETY: `PMM_READY -> PMM_BUSY` succeeded exclusively; `_guard` restores
+                // `PMM_READY` and `IF` even on panic.
+                Ok(f(unsafe { &mut *self.inner.get() }))
+            }
+            Err(PMM_BUSY) => {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                crate::irq::restore_interrupts(was_if);
+                Err(PmmError::ReentrantOrBusy)
+            }
+            Err(_) => {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                crate::irq::restore_interrupts(was_if);
+                Err(PmmError::NotInitialized)
+            }
+        }
     }
 }
 

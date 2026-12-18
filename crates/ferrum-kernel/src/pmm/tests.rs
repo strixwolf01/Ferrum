@@ -190,7 +190,7 @@ fn pmm_mem007_mem008_identity_generations_rollback_and_quarantine() {
     let h3 = pmm1.allocate_frames(2, 1).unwrap();
     assert!(pmm1.mark_published(&h3).is_ok());
     assert_eq!(
-        pmm1.reclaim_or_quarantine(h3, ReclamationEvidence::proven_complete()),
+        pmm1.reclaim_or_quarantine(h3, ReclamationEvidence::proven_complete_for_tests()),
         Ok(ReclaimOutcome::Freed)
     );
     assert_eq!(pmm1.stats().free_frames, 6);
@@ -204,7 +204,7 @@ fn pmm_mem007_mem008_identity_generations_rollback_and_quarantine() {
     let h4 = pmm1.allocate_frames(1, 1).unwrap();
     assert_eq!(h4.slot_idx() as usize, idx);
     assert_eq!(
-        pmm1.reclaim_or_quarantine(h4, ReclamationEvidence::proven_complete()),
+        pmm1.reclaim_or_quarantine(h4, ReclamationEvidence::proven_complete_for_tests()),
         Ok(ReclaimOutcome::Freed)
     );
     assert!(pmm1.slot_is_retired(idx));
@@ -281,4 +281,130 @@ fn pmm_metadata_exhaustion_and_property_invariants() {
         Err(PmmError::AlreadyInitialized)
     );
     let _ = kept;
+}
+
+#[test]
+fn pmm_slot_prevents_reentrant_and_concurrent_mutable_access() {
+    use core::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let contract = build_test_contract(
+        &[RawMemoryRegion {
+            range: PhysRange::new(0x100_000, 0x110_000, w).unwrap(),
+            class: MemoryClass::Usable,
+        }],
+        &[],
+    );
+    let slot = Arc::new(Box::new(PmmSlot::new()));
+    assert_eq!(slot.with_allocator(|_| ()), Err(PmmError::NotInitialized));
+
+    slot.init_from_contract(&contract).unwrap();
+
+    // Recursive/reentrant call inside with_allocator must fail cleanly with ReentrantOrBusy.
+    let inner_res = slot
+        .with_allocator(|_outer| slot.with_allocator(|_inner| ()))
+        .unwrap();
+    assert_eq!(inner_res, Err(PmmError::ReentrantOrBusy));
+
+    // Slot remains usable after reentrant rejection.
+    assert!(slot.with_allocator(|pmm| pmm.stats().free_frames).unwrap() == 16);
+
+    // Concurrent thread trying to enter while held must fail cleanly without spinning.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let saw_busy = Arc::new(AtomicBool::new(false));
+
+    let s2 = Arc::clone(&slot);
+    let e2 = Arc::clone(&entered);
+    let r2 = Arc::clone(&release);
+    let busy2 = Arc::clone(&saw_busy);
+    let t = thread::spawn(move || {
+        e2.wait();
+        if matches!(s2.with_allocator(|_| ()), Err(PmmError::ReentrantOrBusy)) {
+            busy2.store(true, core::sync::atomic::Ordering::Release);
+        }
+        r2.wait();
+    });
+
+    slot.with_allocator(|_pmm| {
+        entered.wait();
+        release.wait();
+    })
+    .unwrap();
+    t.join().unwrap();
+    assert!(saw_busy.load(core::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn pmm_allocator_id_exhaustion_fails_closed_without_wrap() {
+    use core::sync::atomic::AtomicU32;
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let contract = build_test_contract(
+        &[RawMemoryRegion {
+            range: PhysRange::new(0x100_000, 0x110_000, w).unwrap(),
+            class: MemoryClass::Usable,
+        }],
+        &[],
+    );
+
+    let counter = AtomicU32::new(u32::MAX - 1);
+    let mut pmm1 = Box::new(PmmAllocator::uninit());
+    assert!(
+        pmm1.init_from_boot_contract_with_id_counter(&contract, &counter)
+            .is_ok()
+    );
+
+    // Next initialization sees u32::MAX and must fail closed instead of wrapping to 0/1.
+    let mut pmm2 = Box::new(PmmAllocator::uninit());
+    assert_eq!(
+        pmm2.init_from_boot_contract_with_id_counter(&contract, &counter),
+        Err(PmmError::AllocatorIdExhausted)
+    );
+    assert_eq!(
+        counter.load(core::sync::atomic::Ordering::Acquire),
+        u32::MAX
+    );
+}
+
+#[test]
+fn pmm_free_extent_middle_split_metadata_exhaustion() {
+    let w = PhysAddrWidth::new(36).unwrap();
+    // Single usable region starting at frame 0x101 (4k + 1) with 4 * 1025 frames.
+    // Every `allocate_frames(1, 4)` splits `[4k+1, ...)` into:
+    //   - prefix `[4k+1, 4k+4)` (3 frames; `align_up(4k+1, 4) = 4k+4`, so later `align=4` skips it)
+    //   - suffix `[4k+5, ...)` (`4k+1`, at least 4 frames)
+    // After 1023 allocations (1023 slots < 1024 = MAX_ALLOCATED_EXTENTS),
+    // `free_len == 1024 == MAX_FREE_EXTENTS` and slot 1023 is still Empty.
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x101 * FRAME_SIZE, 4 * 1025 * FRAME_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let contract = build_test_contract(&raw, &[]);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    let stats = pmm.init_from_boot_contract(&contract).unwrap();
+    assert_eq!(stats.free_extent_count, 1);
+
+    let mut handles = Vec::new();
+    for _ in 0..(MAX_FREE_EXTENTS - 1) {
+        handles.push(pmm.allocate_frames(1, 4).unwrap());
+    }
+    assert_eq!(pmm.stats().free_extent_count, MAX_FREE_EXTENTS);
+    let before = pmm.stats();
+
+    // `allocate_frames(1, 4)` requires a middle split on the remaining `[4k+1, ...)` suffix,
+    // which would exceed MAX_FREE_EXTENTS -> must fail with MetadataExhausted and zero mutation.
+    assert_eq!(pmm.allocate_frames(1, 4), Err(PmmError::MetadataExhausted));
+    assert_eq!(pmm.stats(), before);
+    assert!(pmm.verify_accounting().is_ok());
+
+    // `allocate_frames(1, 1)` needs no extra free-extent entry (`prefix == 0`) and still succeeds.
+    let h_ok = pmm.allocate_frames(1, 1).unwrap();
+    assert_eq!(pmm.stats().allocated_frames, before.allocated_frames + 1);
+    assert_eq!(pmm.stats().free_extent_count, MAX_FREE_EXTENTS);
+    assert!(pmm.verify_accounting().is_ok());
+    handles.push(h_ok);
+    let _ = handles;
 }
