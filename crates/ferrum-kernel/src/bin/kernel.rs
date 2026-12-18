@@ -64,6 +64,20 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         terminal_halt();
     }
     BOOT_STAGE.store(BootStage::BootContractValidated as u8, Ordering::Release);
+
+    if ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu().is_err() {
+        terminal_halt();
+    }
+    if ferrum_kernel::arch::x86_64::gdt_tss::validate_kernel_gdt_and_tss().is_err() {
+        terminal_halt();
+    }
+    if ferrum_kernel::arch::x86_64::cpu_local::install_boot_gs(
+        ferrum_kernel::arch::x86_64::gdt_tss::KERNEL_TSS_SELECTOR,
+    )
+    .is_err()
+    {
+        terminal_halt();
+    }
     terminal_halt();
 }
 

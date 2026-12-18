@@ -6,4 +6,5 @@
 //!
 //! WP-01 establishes the normalized Boot Contract and private Limine adapter.
 
+pub mod arch;
 pub mod boot;
