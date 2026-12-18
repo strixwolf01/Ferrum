@@ -104,7 +104,7 @@ def parse_regs(regs: str, label: str) -> tuple[int, int, int]:
     return int(m_rip.group(1), 16), int(m_rsp.group(1), 16), int(m_rfl.group(1), 16)
 
 
-def assert_halted_in_stack(
+def assert_terminal_halt_loop_signature(
     mon_sock: Path,
     regs1: str,
     regs2: str,
@@ -113,13 +113,15 @@ def assert_halted_in_stack(
     stack_top_sym: str,
     label: str,
 ) -> tuple[int, int]:
+    """Verify stable higher-half RIP/RSP samples, IF=0, ELF stack bounds, and
+    the `cli; hlt; jmp -2` instruction signature (HMP does not expose internal halted state)."""
     rip1, rsp1, rfl1 = parse_regs(regs1, label)
     rip2, rsp2, rfl2 = parse_regs(regs2, label)
     if rip1 < 0xFFFFFFFF80000000 or rip2 < 0xFFFFFFFF80000000:
         raise SystemExit(f"{label}: RIP not in higher-half Kernel (0x{rip1:016x}, 0x{rip2:016x})")
     if rip1 != rip2 or rsp1 != rsp2:
         raise SystemExit(
-            f"{label}: guest is not stably halted (RIP 0x{rip1:016x}->0x{rip2:016x}, RSP 0x{rsp1:016x}->0x{rsp2:016x})"
+            f"{label}: unstable register samples (RIP 0x{rip1:016x}->0x{rip2:016x}, RSP 0x{rsp1:016x}->0x{rsp2:016x})"
         )
     if (rfl1 & (1 << 9)) != 0 or (rfl2 & (1 << 9)) != 0:
         raise SystemExit(f"{label}: RFLAGS.IF is set (RFL=0x{rfl1:x})")
@@ -131,8 +133,9 @@ def assert_halted_in_stack(
             f"{label}: RSP=0x{rsp1:016x} outside {stack_bottom_sym}..{stack_top_sym} [0x{bot:016x}, 0x{top:016x})"
         )
 
-    # Verify the bytes at [RIP-2..RIP+2] are `cli; hlt; jmp -2` (fa f4 eb fc),
-    # proving the vCPU executed `hlt` and is parked in the terminal halt loop.
+    # Verify the bytes at [RIP-2..RIP+2] match `cli; hlt; jmp -2` (fa f4 eb fc).
+    # Together with stable RIP/RSP and IF=0, this confirms the expected halt-loop
+    # signature, though HMP does not directly expose internal CPU halted state.
     mem = hmp_cmd(mon_sock, f"x/4xb 0x{rip1 - 2:016x}")
     bytes_found = re.findall(r"0x([0-9a-fA-F]{2})", mem)
     if [b.lower() for b in bytes_found[-4:]] != ["fa", "f4", "eb", "fc"]:
@@ -193,7 +196,7 @@ def run_qemu(
                     if m_rip and int(m_rip.group(1), 16) >= 0xFFFFFFFF80000000:
                         time.sleep(0.2)
                         regs2 = hmp_cmd(mon_sock, "info registers")
-                        pos_s = assert_halted_in_stack(
+                        pos_s = assert_terminal_halt_loop_signature(
                             mon_sock, regs, regs2, symbols, stack_bottom_sym, stack_top_sym, label
                         )
                         return "", pos_s, None
@@ -202,13 +205,13 @@ def run_qemu(
                 time.sleep(0.1)
             else:
                 raise SystemExit(
-                    f"Timed out waiting for {'higher-half halt' if wait_marker is None else repr(wait_marker)}. Serial:\n{text}"
+                    f"Timed out waiting for {'higher-half terminal halt-loop' if wait_marker is None else repr(wait_marker)}. Serial:\n{text}"
                 )
 
             regs1 = hmp_cmd(mon_sock, "info registers")
             time.sleep(0.2)
             regs2 = hmp_cmd(mon_sock, "info registers")
-            pos0 = assert_halted_in_stack(
+            pos0 = assert_terminal_halt_loop_signature(
                 mon_sock, regs1, regs2, symbols, stack_bottom_sym, stack_top_sym, label
             )
             nmi_pos = None
@@ -219,7 +222,7 @@ def run_qemu(
                 nmi_regs1 = hmp_cmd(mon_sock, "info registers")
                 time.sleep(0.2)
                 nmi_regs2 = hmp_cmd(mon_sock, "info registers")
-                nmi_pos = assert_halted_in_stack(
+                nmi_pos = assert_terminal_halt_loop_signature(
                     mon_sock, nmi_regs1, nmi_regs2, symbols, "__nmi_ist_bottom", "__nmi_ist_top", "NMI IST2"
                 )
                 if serial_log:
@@ -275,8 +278,8 @@ def main() -> None:
     if text.count("BdsDxe: loading") > 1:
         raise SystemExit(f"Unexpected guest reboot detected:\n{text}")
 
-    print(f"Normal boot OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} (EntryStack, cli;hlt verified) IF=0")
-    print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} (IST2, cli;hlt verified) IF=0")
+    print(f"Normal boot OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} (EntryStack, cli;hlt;jmp signature) IF=0")
+    print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} (IST2, cli;hlt;jmp signature) IF=0")
 
     # 2. Controlled exception configurations
     cases = [
@@ -309,14 +312,18 @@ def main() -> None:
         ftext, (f_rip, f_rsp), _ = run_qemu(esp_f, ovmf, flog, expected_fatal, syms_f, s_bot, s_top, feat)
         if ftext.count("BdsDxe: loading") > 1:
             raise SystemExit(f"{feat}: guest rebooted instead of halting:\n{ftext}")
-        print(f"{feat} OK: {expected_fatal} (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x} in {s_bot}..{s_top}, cli;hlt verified)")
+        print(
+            f"{feat} OK: {expected_fatal} (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x} in {s_bot}..{s_top}, cli;hlt;jmp signature)"
+        )
 
     # 3. Serial-unavailable bounded execution
     esp_normal, syms_s = build_image("kernel-image")
     _, (s_rip, s_rsp), _ = run_qemu(
         esp_normal, ovmf, None, None, syms_s, "__entry_stack_bottom", "__entry_stack_top", "serial-unavailable"
     )
-    print(f"Serial-unavailable OK: RIP=0x{s_rip:016x} RSP=0x{s_rsp:016x} (EntryStack, cli;hlt verified) IF=0")
+    print(
+        f"Serial-unavailable OK: RIP=0x{s_rip:016x} RSP=0x{s_rsp:016x} (EntryStack, cli;hlt;jmp signature) IF=0"
+    )
 
 
 if __name__ == "__main__":

@@ -212,7 +212,10 @@ impl DiagBuffer {
         Some(rec)
     }
 
-    /// Returns the number of committed ordinary records (never counts in-flight reservations).
+    /// Returns an eventually consistent count of committed ordinary records (never counts in-flight reservations).
+    ///
+    /// Because slot publication (`SLOT_COMMITTED`) precedes `ordinary_committed.fetch_add(1)`,
+    /// a concurrent reader may briefly observe a newly committed slot before this counter increments.
     pub fn ordinary_len(&self) -> usize {
         self.ordinary_committed.load(Ordering::Acquire) as usize
     }
@@ -420,5 +423,108 @@ mod tests {
         assert_eq!(rec.event_id, EVENT_NMI);
         assert_eq!(&rec.payload[0..8], &0x1111u64.to_le_bytes());
         assert_eq!(&rec.payload[8..16], &0x2222u64.to_le_bytes());
+    }
+
+    #[test]
+    fn diag_buffer_concurrent_writers_and_readers_preserve_invariants() {
+        extern crate std;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
+        use std::thread;
+
+        let buf = Arc::new(DiagBuffer::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut handles = std::vec::Vec::new();
+
+        // 8 concurrent ordinary writers attempting 16 records each (128 > 63 capacity).
+        for tid in 0u8..8 {
+            let b = Arc::clone(&buf);
+            handles.push(thread::spawn(move || {
+                let mut local_seqs = std::vec::Vec::new();
+                for iter in 0u8..16 {
+                    let msg = [b'W', b'0' + tid, b'0' + (iter % 10)];
+                    if let Some(rec) = b.record_ordinary(LEVEL_INFO, EVENT_STAGE, &msg) {
+                        local_seqs.push(rec.sequence);
+                    }
+                }
+                local_seqs
+            }));
+        }
+
+        // 2 concurrent fatal writers racing first-fatal-wins.
+        let mut fatal_handles = std::vec::Vec::new();
+        for fid in 0u8..2 {
+            let b = Arc::clone(&buf);
+            fatal_handles.push(thread::spawn(move || {
+                let msg = [b'F', b'0' + fid];
+                b.record_fatal(EVENT_PANIC, &msg)
+            }));
+        }
+
+        // 2 concurrent readers verifying no partially initialized records are ever observed.
+        let mut reader_handles = std::vec::Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&buf);
+            let d = Arc::clone(&done);
+            reader_handles.push(thread::spawn(move || {
+                while !d.load(StdOrdering::Acquire) {
+                    assert!(b.ordinary_len() <= DIAG_ORDINARY_CAPACITY);
+                    for i in 0..DIAG_ORDINARY_CAPACITY {
+                        if let Some(rec) = b.ordinary_record(i) {
+                            assert_eq!(rec.level, LEVEL_INFO);
+                            assert_eq!(rec.event_id, EVENT_STAGE);
+                            assert_ne!(rec.sequence, 0);
+                            assert_eq!(rec.payload_len, 3);
+                            assert_eq!(rec.payload[0], b'W');
+                        }
+                    }
+                    if let Some(f) = b.fatal_record() {
+                        assert_eq!(f.level, LEVEL_FATAL);
+                        assert_eq!(f.event_id, EVENT_PANIC);
+                        assert_ne!(f.sequence, 0);
+                        assert_eq!(f.payload_len, 2);
+                        assert_eq!(f.payload[0], b'F');
+                    }
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        let mut writer_seqs = HashSet::new();
+        for h in handles {
+            for seq in h.join().unwrap() {
+                assert!(writer_seqs.insert(seq), "duplicate writer sequence {seq}");
+            }
+        }
+        let mut fatal_wins = 0usize;
+        let mut winning_fatal = None;
+        for h in fatal_handles {
+            if let Some(rec) = h.join().unwrap() {
+                fatal_wins += 1;
+                winning_fatal = Some(rec);
+            }
+        }
+        done.store(true, StdOrdering::Release);
+        for h in reader_handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(fatal_wins, 1);
+        let fatal = buf.fatal_record().unwrap();
+        assert_eq!(Some(fatal), winning_fatal);
+        assert!(!writer_seqs.contains(&fatal.sequence));
+
+        let mut slot_seqs = HashSet::new();
+        for i in 0..DIAG_ORDINARY_CAPACITY {
+            if let Some(rec) = buf.ordinary_record(i) {
+                assert_eq!(rec.payload_len, 3);
+                assert_eq!(rec.payload[0], b'W');
+                assert!(slot_seqs.insert(rec.sequence));
+            }
+        }
+        assert_eq!(slot_seqs.len(), buf.ordinary_len());
+        assert!(slot_seqs.len() <= DIAG_ORDINARY_CAPACITY);
+        assert_eq!(slot_seqs, writer_seqs);
     }
 }
