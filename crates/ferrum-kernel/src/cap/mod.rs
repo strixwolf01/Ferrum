@@ -3,7 +3,7 @@
 //! Handle & Capability Core (`WP-07`, `AC-01`, `AC-04`).
 //!
 //! Provides Domain-local primary [`HandleTable`], separate [`CapabilitySpace`],
-//! shared [`RevocationAuthority`], sealed linearized effect commit, and
+//! shared [`RevocationAuthority`], crate-sealed linearized effect commit, and
 //! failure-atomic staged `Move`/`Derive` transfer coordination.
 
 pub mod capability;
@@ -25,9 +25,10 @@ pub use handle::{
     MAX_IN_FLIGHT_REFS, OperationLease,
 };
 pub use transfer::{
-    CommitTransferResult, MAX_TRANSFER_RESERVATIONS, TransferCoordinator, TransferMode,
-    TransferTxId, TransferTxState, abort_transfer, commit_transfer, complete_committed_transfer,
-    reserve_transfer_destination, reserve_transfer_source,
+    AckOutcome, CommitTransferResult, MAX_TRANSFER_RESERVATIONS, TransferCoordinator, TransferMode,
+    TransferTxId, TransferTxState, abort_transfer, acknowledge_transfer, commit_transfer,
+    complete_committed_transfer, reclaim_abandoned_installed, reserve_transfer_destination,
+    reserve_transfer_source,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,16 +99,20 @@ impl ResourceIdentity {
     }
 }
 
-mod private {
-    pub trait Sealed {}
+/// Crate-private seal preventing external crates from passing arbitrary closures
+/// into `commit_effect` while still allowing sibling Kernel resource modules
+/// (`pmm`, `vmm`, future `ipc`, etc.) to implement [`ResourceEffectCommit`].
+pub(crate) mod sealed {
+    pub trait KernelSubsystemSealed {}
 }
 
-/// Sealed, bounded, non-blocking resource commit operation (`AC-01 §4`).
+/// Crate-sealed, bounded, non-blocking resource commit operation (`AC-01 §4`).
 ///
-/// Only trusted Kernel resource-owning implementations inside `ferrum-kernel`
-/// may implement this trait, preventing arbitrary user-supplied closures from
-/// running while `CAP_DOMAIN -> REVOCATION` serialization locks are held.
-pub trait ResourceEffectCommit: private::Sealed {
+/// Only trusted Kernel resource-owning modules inside `ferrum-kernel` may
+/// implement [`sealed::KernelSubsystemSealed`] + [`ResourceEffectCommit`].
+/// Resource subsystems retain full semantics while Capability validation stays
+/// serialized inside `CAP_DOMAIN -> REVOCATION`.
+pub trait ResourceEffectCommit: sealed::KernelSubsystemSealed {
     type Output;
 
     /// Executes the bounded, non-blocking externally visible effect inside the
@@ -119,7 +124,7 @@ pub trait ResourceEffectCommit: private::Sealed {
 /// Built-in bounded effect probe returning the validated resource ID.
 pub struct ResourceAuditEffect;
 
-impl private::Sealed for ResourceAuditEffect {}
+impl sealed::KernelSubsystemSealed for ResourceAuditEffect {}
 
 impl ResourceEffectCommit for ResourceAuditEffect {
     type Output = u64;
@@ -141,6 +146,41 @@ impl DomainAuthorityInner {
             domain_id,
             handles: HandleTable::new(domain_id),
             caps: CapabilitySpace::new(domain_id),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_verify_invariants(&self) {
+        self.handles.debug_verify_invariants();
+        let mut linked_caps = [false; MAX_CAPS_PER_DOMAIN];
+        for h in self.handles.slots_iter() {
+            if matches!(
+                h.state,
+                HandleSlotState::Live | HandleSlotState::TransferPending | HandleSlotState::Closing
+            ) && let Some(c_ref) = h.cap_link
+            {
+                let c = self
+                    .caps
+                    .get_by_ref(c_ref)
+                    .expect("live/closing handle must point to valid cap");
+                assert_eq!(c.resource, h.resource);
+                assert!(
+                    !linked_caps[c_ref.slot_idx as usize],
+                    "cap referenced by multiple handles"
+                );
+                linked_caps[c_ref.slot_idx as usize] = true;
+            }
+        }
+        for (idx, c) in self.caps.slots_iter().iter().enumerate() {
+            if matches!(
+                c.state,
+                CapSlotState::Active | CapSlotState::TransferPending
+            ) {
+                assert!(
+                    linked_caps[idx],
+                    "orphaned active/pending Capability without owning Handle"
+                );
+            }
         }
     }
 }
@@ -253,8 +293,8 @@ impl DomainAuthority {
         self.with_inner(|dom| dom.handles.lookup(handle))?
     }
 
-    /// Releases an [`OperationLease`], completing deferred close and safe lineage
-    /// pruning if `in_flight_refs` hits `0`.
+    /// Releases an [`OperationLease`], completing deferred close, invalidating any
+    /// descendants if a parent grant closed, and pruning unused lineage nodes.
     pub fn release_lease(
         &self,
         revocation: &RevocationAuthority,
@@ -264,8 +304,8 @@ impl DomainAuthority {
             let (closed, cap_link) = dom.handles.release_lease(lease)?;
             if closed && let Some(cap_ref) = cap_link {
                 let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                revocation.with_authority(|rev| rev.close_grant_and_prune(lineage))??;
                 dom.caps.retire_or_advance_slot(cap_ref)?;
-                revocation.with_authority(|rev| rev.release_grant_and_prune(lineage))??;
             }
             Ok(closed)
         })?
@@ -273,6 +313,7 @@ impl DomainAuthority {
 
     /// Closes `handle`, blocking new lookups immediately and returning
     /// `DeferredInProgress` if in-flight leases or self-close are active.
+    /// Closing a parent grant invalidates all descendants in its subtree.
     pub fn close_handle(
         &self,
         revocation: &RevocationAuthority,
@@ -285,8 +326,8 @@ impl DomainAuthority {
                 && let Some(cap_ref) = cap_link
             {
                 let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                revocation.with_authority(|rev| rev.close_grant_and_prune(lineage))??;
                 dom.caps.retire_or_advance_slot(cap_ref)?;
-                revocation.with_authority(|rev| rev.release_grant_and_prune(lineage))??;
             }
             Ok(outcome)
         })?
@@ -319,7 +360,7 @@ impl DomainAuthority {
     /// Requires explicit [`HandleToken`], [`CapToken`], and [`OperationLease`];
     /// validates Domain, Handle/Capability binding, resource identity, rights,
     /// scope, and active lineage inside `CAP_DOMAIN -> REVOCATION` before running
-    /// the sealed bounded effect.
+    /// the crate-sealed bounded effect.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_effect<E: ResourceEffectCommit>(
         &self,

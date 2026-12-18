@@ -255,7 +255,10 @@ impl RevocationAuthorityInner {
             return Err(CapError::Revoked);
         }
         self.nodes[idx].state = LineageState::Active;
-        self.nodes[idx].grant_refs = 1;
+        self.nodes[idx].grant_refs = self.nodes[idx]
+            .grant_refs
+            .checked_add(1)
+            .ok_or(CapError::ArithmeticOverflow)?;
         Ok(())
     }
 
@@ -279,6 +282,7 @@ impl RevocationAuthorityInner {
 
     /// Marks `node_ref` and every descendant in its lineage subtree `Revoked`
     /// using bounded fixed-capacity iterative DFS (`O(MAX_LINEAGE_NODES)`).
+    /// Preflights `revocation_epoch.checked_add(1)` BEFORE any mutation.
     pub(crate) fn revoke_subtree(&mut self, node_ref: LineageNodeRef) -> Result<usize, CapError> {
         let root_idx = node_ref.idx as usize;
         if root_idx >= MAX_LINEAGE_NODES {
@@ -293,6 +297,10 @@ impl RevocationAuthorityInner {
         ) {
             return Err(CapError::StaleHandle);
         }
+        let next_epoch = self
+            .revocation_epoch
+            .checked_add(1)
+            .ok_or(CapError::ArithmeticOverflow)?;
 
         let mut stack = [0u16; MAX_LINEAGE_NODES];
         let mut sp = 0usize;
@@ -319,18 +327,15 @@ impl RevocationAuthorityInner {
                 child = self.nodes[c_idx as usize].next_sibling;
             }
         }
-        let next_epoch = self
-            .revocation_epoch
-            .checked_add(1)
-            .ok_or(CapError::ArithmeticOverflow)?;
         self.revocation_epoch = next_epoch;
         Ok(revoked_count)
     }
 
-    /// Decrements `grant_refs` when a capability grant is closed/retired and
-    /// safely prunes `node_ref` (and any childless, unreferenced ancestors)
-    /// without invalidating still-live descendants.
-    pub(crate) fn release_grant_and_prune(
+    /// Closes a grant (`grant_refs` checked decrement) and enforces the default
+    /// WP-07 parent/child lifetime policy: closing a parent invalidates all
+    /// descendants in its subtree, while closing a child preserves its parent
+    /// and siblings and prunes unused nodes bottom-up.
+    pub(crate) fn close_grant_and_prune(
         &mut self,
         node_ref: LineageNodeRef,
     ) -> Result<(), CapError> {
@@ -347,7 +352,49 @@ impl RevocationAuthorityInner {
         ) {
             return Err(CapError::StaleHandle);
         }
-        self.nodes[idx].grant_refs = self.nodes[idx].grant_refs.saturating_sub(1);
+        let next_refs = self.nodes[idx]
+            .grant_refs
+            .checked_sub(1)
+            .ok_or(CapError::ArithmeticOverflow)?;
+        if next_refs == 0 && self.nodes[idx].first_child.is_some() {
+            let next_epoch = self
+                .revocation_epoch
+                .checked_add(1)
+                .ok_or(CapError::ArithmeticOverflow)?;
+            self.nodes[idx].grant_refs = 0;
+            self.nodes[idx].state = LineageState::Revoked;
+            let mut stack = [0u16; MAX_LINEAGE_NODES];
+            let mut sp = 0usize;
+            let mut c_opt = self.nodes[idx].first_child;
+            while let Some(c) = c_opt {
+                if sp < MAX_LINEAGE_NODES {
+                    stack[sp] = c;
+                    sp += 1;
+                }
+                c_opt = self.nodes[c as usize].next_sibling;
+            }
+            while sp > 0 {
+                sp -= 1;
+                let cur = stack[sp] as usize;
+                if matches!(
+                    self.nodes[cur].state,
+                    LineageState::Active | LineageState::Reserved
+                ) {
+                    self.nodes[cur].state = LineageState::Revoked;
+                }
+                let mut ch = self.nodes[cur].first_child;
+                while let Some(c_idx) = ch {
+                    if sp < MAX_LINEAGE_NODES {
+                        stack[sp] = c_idx;
+                        sp += 1;
+                    }
+                    ch = self.nodes[c_idx as usize].next_sibling;
+                }
+            }
+            self.revocation_epoch = next_epoch;
+        } else {
+            self.nodes[idx].grant_refs = next_refs;
+        }
         self.prune_upward_from(node_ref.idx);
         Ok(())
     }
@@ -441,6 +488,16 @@ impl RevocationAuthorityInner {
         if idx < MAX_LINEAGE_NODES && self.nodes[idx].state == LineageState::Empty {
             self.nodes[idx].generation = u32::MAX;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_max_epoch_for_test(&mut self) {
+        self.revocation_epoch = u64::MAX;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_refs_for_test(&self, idx: usize) -> u16 {
+        self.nodes[idx].grant_refs
     }
 
     #[cfg(test)]
@@ -635,6 +692,26 @@ impl CapabilitySpace {
                 generation,
             },
         ))
+    }
+
+    pub(crate) fn rollback_to_reserved(
+        &mut self,
+        slot_idx: u16,
+        generation: u32,
+    ) -> Result<(), CapError> {
+        let idx = slot_idx as usize;
+        if idx >= MAX_CAPS_PER_DOMAIN || self.slots[idx].generation != generation {
+            return Err(CapError::StaleHandle);
+        }
+        self.slots[idx] = CapSlot::empty();
+        self.slots[idx].state = CapSlotState::Reserved;
+        self.slots[idx].generation = generation;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slots_iter(&self) -> &[CapSlot; MAX_CAPS_PER_DOMAIN] {
+        &self.slots
     }
 
     pub(crate) fn abort_reserved(

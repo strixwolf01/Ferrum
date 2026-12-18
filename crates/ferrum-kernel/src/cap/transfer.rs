@@ -2,10 +2,9 @@
 
 //! Failure-atomic staged Capability Transfer (`Move` and `Derive`) (`WP-07`, `AC-01 §5`, `AC-04 §6`).
 //!
-//! Uses [`TransferCoordinator`] (`LockRank::TRANSFER_COORD = 35`) strictly ordered before
-//! `CAP_DOMAIN (40)` and `REVOCATION (50)`, defining a single irreversible commit point and
-//! recoverable [`CommitTransferResult::CommittedPendingInstall`] if post-commit installation
-//! is interrupted or deferred.
+//! Transaction state machine (`TransferTxState`):
+//! `Empty -> Prepared -> ReadyToCommit -> Committed -> InstalledPendingAcknowledgment -> Acknowledged -> Empty|Retired`,
+//! with retryable pre-commit `Aborting -> Aborted -> Empty|Retired` and fail-closed `Quarantined`.
 
 use crate::sync::{LockRank, TaskLock};
 
@@ -36,22 +35,40 @@ pub struct TransferTxId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferTxState {
     Empty,
-    PreparedSource,
+    Prepared,
     ReadyToCommit,
+    Aborting,
+    Aborted,
     Committed,
+    InstalledPendingAcknowledgment,
+    Acknowledged,
+    Quarantined,
     Retired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitTransferResult {
-    Installed { handle: HandleToken, cap: CapToken },
-    CommittedPendingInstall { tx_id: TransferTxId },
+    InstalledPendingAck {
+        tx_id: TransferTxId,
+        handle: HandleToken,
+        cap: CapToken,
+    },
+    CommittedPendingInstall {
+        tx_id: TransferTxId,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    Acknowledged,
+    AlreadyAcknowledged,
 }
 
 #[derive(Clone, Copy)]
 struct TransferTxRecord {
     state: TransferTxState,
     generation: u32,
+    last_acked_gen: u32,
     sender_domain: DomainId,
     receiver_domain: DomainId,
     src_handle_slot: u16,
@@ -61,6 +78,10 @@ struct TransferTxRecord {
     dst_handle_gen: u32,
     dst_cap_slot: u16,
     dst_cap_gen: u32,
+    installed_handle: Option<HandleToken>,
+    installed_cap: Option<CapToken>,
+    dst_cleaned: bool,
+    src_cleaned: bool,
     resource: ResourceIdentity,
     rights: ResourceRights,
     scope: CapScope,
@@ -73,6 +94,7 @@ impl TransferTxRecord {
         Self {
             state: TransferTxState::Empty,
             generation: 1,
+            last_acked_gen: 0,
             sender_domain: DomainId(0),
             receiver_domain: DomainId(0),
             src_handle_slot: 0,
@@ -85,6 +107,10 @@ impl TransferTxRecord {
             dst_handle_gen: 0,
             dst_cap_slot: 0,
             dst_cap_gen: 0,
+            installed_handle: None,
+            installed_cap: None,
+            dst_cleaned: false,
+            src_cleaned: false,
             resource: ResourceIdentity::none(),
             rights: ResourceRights::none(),
             scope: CapScope::Full,
@@ -101,6 +127,12 @@ pub struct TransferCoordinatorInner {
     records: [TransferTxRecord; MAX_TRANSFER_RESERVATIONS],
     #[cfg(test)]
     fail_post_commit_install_once: bool,
+    #[cfg(test)]
+    fail_handle_commit_after_cap_once: bool,
+    #[cfg(test)]
+    fail_cleanup_src_once: bool,
+    #[cfg(test)]
+    fail_cleanup_dst_once: bool,
 }
 
 impl TransferCoordinatorInner {
@@ -109,6 +141,12 @@ impl TransferCoordinatorInner {
             records: [TransferTxRecord::empty(); MAX_TRANSFER_RESERVATIONS],
             #[cfg(test)]
             fail_post_commit_install_once: false,
+            #[cfg(test)]
+            fail_handle_commit_after_cap_once: false,
+            #[cfg(test)]
+            fail_cleanup_src_once: false,
+            #[cfg(test)]
+            fail_cleanup_dst_once: false,
         }
     }
 
@@ -132,14 +170,17 @@ impl TransferCoordinatorInner {
         }
     }
 
-    fn retire_or_advance_tx(&mut self, idx: usize) {
+    fn retire_or_advance_tx(&mut self, idx: usize, acked_gen: Option<u32>) {
+        let last_acked_gen = acked_gen.unwrap_or(self.records[idx].last_acked_gen);
         if let Some(next_gen) = self.records[idx].generation.checked_add(1) {
             self.records[idx] = TransferTxRecord::empty();
             self.records[idx].generation = next_gen;
+            self.records[idx].last_acked_gen = last_acked_gen;
         } else {
             self.records[idx] = TransferTxRecord::empty();
             self.records[idx].state = TransferTxState::Retired;
             self.records[idx].generation = u32::MAX;
+            self.records[idx].last_acked_gen = last_acked_gen;
         }
     }
 }
@@ -165,9 +206,21 @@ impl TransferCoordinator {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn inject_post_commit_install_failure_once(&self) {
+        let _ = self.with_inner(|c| c.fail_post_commit_install_once = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_handle_commit_after_cap_failure_once(&self) {
+        let _ = self.with_inner(|c| c.fail_handle_commit_after_cap_once = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_cleanup_failures(&self, fail_dst: bool, fail_src: bool) {
         let _ = self.with_inner(|c| {
-            c.fail_post_commit_install_once = true;
+            c.fail_cleanup_dst_once = fail_dst;
+            c.fail_cleanup_src_once = fail_src;
         });
     }
 
@@ -200,7 +253,7 @@ impl Default for TransferCoordinator {
     }
 }
 
-/// Step 1: Validates `(source_handle, source_cap)` and allocates a staged `PreparedSource`
+/// Step 1: Validates `(source_handle, source_cap)` and allocates a staged `Prepared`
 /// transfer record without exposing anything to the receiver.
 pub fn reserve_transfer_source(
     coord: &TransferCoordinator,
@@ -268,8 +321,9 @@ pub fn reserve_transfer_source(
                     }
                 };
                 c.records[tx_idx] = TransferTxRecord {
-                    state: TransferTxState::PreparedSource,
+                    state: TransferTxState::Prepared,
                     generation: tx_gen,
+                    last_acked_gen: c.records[tx_idx].last_acked_gen,
                     sender_domain: dom.domain_id,
                     receiver_domain: DomainId(0),
                     src_handle_slot: source_handle.slot_idx,
@@ -279,6 +333,10 @@ pub fn reserve_transfer_source(
                     dst_handle_gen: 0,
                     dst_cap_slot: 0,
                     dst_cap_gen: 0,
+                    installed_handle: None,
+                    installed_cap: None,
+                    dst_cleaned: true,
+                    src_cleaned: false,
                     resource: cap.resource,
                     rights,
                     scope,
@@ -303,7 +361,7 @@ pub fn reserve_transfer_destination(
 ) -> Result<(), CapError> {
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
-        if c.records[tx_idx].state != TransferTxState::PreparedSource {
+        if c.records[tx_idx].state != TransferTxState::Prepared {
             return Err(CapError::InvalidHandle);
         }
         receiver.with_inner(|dom| {
@@ -322,13 +380,82 @@ pub fn reserve_transfer_destination(
             rec.dst_handle_gen = h_gen;
             rec.dst_cap_slot = c_idx;
             rec.dst_cap_gen = c_gen;
+            rec.dst_cleaned = false;
             Ok(())
         })?
     })?
 }
 
-/// Aborts a pre-commit transfer reservation, restoring sender authority and
-/// releasing receiver reservations. Fails with `TransferCommitted` if already committed.
+fn run_pre_commit_cleanup(
+    c: &mut TransferCoordinatorInner,
+    tx_idx: usize,
+    sender: &DomainAuthority,
+    receiver: Option<&DomainAuthority>,
+    revocation: &RevocationAuthority,
+) -> Result<(), CapError> {
+    c.records[tx_idx].state = TransferTxState::Aborting;
+    let rec = c.records[tx_idx];
+
+    if !rec.dst_cleaned {
+        #[cfg(test)]
+        if c.fail_cleanup_dst_once {
+            c.fail_cleanup_dst_once = false;
+            return Err(CapError::InProgress);
+        }
+        let Some(recv) = receiver else {
+            return Err(CapError::WrongDomain);
+        };
+        if rec.receiver_domain != recv.domain_id() {
+            return Err(CapError::WrongDomain);
+        }
+        recv.with_inner(|r_dom| {
+            r_dom
+                .handles
+                .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
+            r_dom
+                .caps
+                .abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+            Ok::<(), CapError>(())
+        })??;
+        c.records[tx_idx].dst_cleaned = true;
+    }
+
+    if !rec.src_cleaned {
+        #[cfg(test)]
+        if c.fail_cleanup_src_once {
+            c.fail_cleanup_src_once = false;
+            return Err(CapError::InProgress);
+        }
+        sender.with_inner(|s_dom| {
+            if rec.is_move {
+                let h_idx = rec.src_handle_slot as usize;
+                let h_slot = s_dom.handles.slot_mut(h_idx);
+                if h_slot.state != HandleSlotState::TransferPending
+                    || h_slot.generation != rec.src_handle_gen
+                {
+                    return Err(CapError::StaleHandle);
+                }
+                let cap_slot = s_dom.caps.get_mut_by_ref(rec.src_cap_ref)?;
+                if cap_slot.state != CapSlotState::TransferPending {
+                    return Err(CapError::StaleHandle);
+                }
+                h_slot.state = HandleSlotState::Live;
+                cap_slot.state = CapSlotState::Active;
+                Ok(())
+            } else {
+                revocation.with_authority(|rev| rev.release_unlinked_reserved(rec.lineage))?
+            }
+        })??;
+        c.records[tx_idx].src_cleaned = true;
+    }
+
+    c.records[tx_idx].state = TransferTxState::Aborted;
+    c.retire_or_advance_tx(tx_idx, None);
+    Ok(())
+}
+
+/// Idempotent, retryable abort of a pre-commit transfer reservation.
+/// Never retires the record until both destination and source cleanup succeed.
 pub fn abort_transfer(
     coord: &TransferCoordinator,
     sender: &DomainAuthority,
@@ -338,61 +465,31 @@ pub fn abort_transfer(
 ) -> Result<(), CapError> {
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
-        let rec = c.records[tx_idx];
-        if rec.state == TransferTxState::Committed {
+        let state = c.records[tx_idx].state;
+        if matches!(
+            state,
+            TransferTxState::Committed
+                | TransferTxState::InstalledPendingAcknowledgment
+                | TransferTxState::Acknowledged
+        ) {
             return Err(CapError::TransferCommitted);
         }
-        if rec.sender_domain != sender.domain_id() {
+        if state == TransferTxState::Quarantined {
+            return Err(CapError::ResourceQuarantined);
+        }
+        if c.records[tx_idx].sender_domain != sender.domain_id() {
             return Err(CapError::WrongDomain);
         }
-        if rec.state == TransferTxState::ReadyToCommit {
-            let Some(recv) = receiver else {
-                return Err(CapError::WrongDomain);
-            };
-            if rec.receiver_domain != recv.domain_id() {
-                return Err(CapError::WrongDomain);
-            }
-            recv.with_inner(|r_dom| {
-                r_dom
-                    .handles
-                    .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
-                r_dom
-                    .caps
-                    .abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
-                Ok::<(), CapError>(())
-            })??;
-        }
-        sender.with_inner(|s_dom| {
-            if rec.is_move {
-                let h_idx = rec.src_handle_slot as usize;
-                let h_slot = s_dom.handles.slot_mut(h_idx);
-                if h_slot.state == HandleSlotState::TransferPending
-                    && h_slot.generation == rec.src_handle_gen
-                {
-                    h_slot.state = HandleSlotState::Live;
-                }
-                if let Ok(cap_slot) = s_dom.caps.get_mut_by_ref(rec.src_cap_ref)
-                    && cap_slot.state == CapSlotState::TransferPending
-                {
-                    cap_slot.state = CapSlotState::Active;
-                }
-                Ok(())
-            } else {
-                revocation.with_authority(|rev| rev.release_unlinked_reserved(rec.lineage))?
-            }
-        })??;
-        c.retire_or_advance_tx(tx_idx);
-        Ok(())
+        run_pre_commit_cleanup(c, tx_idx, sender, receiver, revocation)
     })?
 }
 
 /// Step 3: Failure-atomic commit with one irreversible commit point (`Committed`).
 ///
-/// Pre-validates receiver availability and reserved slots BEFORE mutating sender.
-/// If source is revoked before the commit point, aborts cleanly leaving zero leaked
-/// or duplicated authority. If post-commit receiver installation fails, retains the
-/// committed record in `Committed` and returns `CommittedPendingInstall { tx_id }`
-/// for idempotent recovery via [`complete_committed_transfer`].
+/// On success, returns `InstalledPendingAck { tx_id, handle, cap }`; the caller
+/// must invoke [`acknowledge_transfer`] to retire `tx_id`. If post-commit receiver
+/// installation fails, returns `CommittedPendingInstall { tx_id }` for idempotent
+/// recovery via [`complete_committed_transfer`].
 pub fn commit_transfer(
     coord: &TransferCoordinator,
     sender: &DomainAuthority,
@@ -403,7 +500,12 @@ pub fn commit_transfer(
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
         let rec = c.records[tx_idx];
-        if rec.state == TransferTxState::Committed {
+        if matches!(
+            rec.state,
+            TransferTxState::Committed
+                | TransferTxState::InstalledPendingAcknowledgment
+                | TransferTxState::Acknowledged
+        ) {
             return Err(CapError::TransferCommitted);
         }
         if rec.state != TransferTxState::ReadyToCommit {
@@ -413,7 +515,7 @@ pub fn commit_transfer(
             return Err(CapError::WrongDomain);
         }
 
-        // Pre-commit check: verify receiver lock & reserved slots BEFORE irreversible commit.
+        // Pre-commit check: verify receiver lock & BOTH reserved slots BEFORE irreversible commit.
         receiver.with_inner(|r_dom| {
             r_dom
                 .handles
@@ -435,7 +537,7 @@ pub fn commit_transfer(
                     }
                     s_dom.handles.consume_live_slot(h_idx)?;
                     s_dom.caps.retire_or_advance_slot(rec.src_cap_ref)?;
-                    Ok::<(), CapError>(())
+                    Ok(())
                 } else {
                     rev.activate_reserved(rec.lineage)
                 }
@@ -443,36 +545,12 @@ pub fn commit_transfer(
         })?;
 
         if let Err(e) = commit_res {
-            // Pre-commit failure (e.g., source revoked): abort cleanly with zero loss/duplication.
-            let _ = receiver.with_inner(|r_dom| {
-                let _ = r_dom
-                    .handles
-                    .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen);
-                let _ = r_dom.caps.abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen);
-            });
-            if rec.is_move {
-                let _ = sender.with_inner(|s_dom| {
-                    let h_idx = rec.src_handle_slot as usize;
-                    let h_slot = s_dom.handles.slot_mut(h_idx);
-                    if h_slot.state == HandleSlotState::TransferPending
-                        && h_slot.generation == rec.src_handle_gen
-                    {
-                        h_slot.state = HandleSlotState::Live;
-                    }
-                    if let Ok(cap_slot) = s_dom.caps.get_mut_by_ref(rec.src_cap_ref)
-                        && cap_slot.state == CapSlotState::TransferPending
-                    {
-                        cap_slot.state = CapSlotState::Active;
-                    }
-                });
-            } else {
-                let _ = revocation.with_authority(|rev| rev.release_unlinked_reserved(rec.lineage));
-            }
-            c.retire_or_advance_tx(tx_idx);
+            // Pre-commit failure: run failure-safe cleanup; remain `Aborting` if cleanup fails!
+            let _ = run_pre_commit_cleanup(c, tx_idx, sender, Some(receiver), revocation);
             return Err(e);
         }
 
-        // Sender authority has now irreversibly transitioned: latch `Committed`.
+        // Irreversible commit point crossed: latch `Committed`.
         c.records[tx_idx].state = TransferTxState::Committed;
 
         #[cfg(test)]
@@ -481,19 +559,34 @@ pub fn commit_transfer(
             return Ok(CommitTransferResult::CommittedPendingInstall { tx_id });
         }
 
-        // Post-commit installation into receiver. If receiver lock or slot fails after commit,
-        // `Committed` record remains intact for idempotent `complete_committed_transfer`.
-        match install_into_receiver(receiver, &rec) {
+        let fail_handle_once = {
+            #[cfg(test)]
+            {
+                let v = c.fail_handle_commit_after_cap_once;
+                c.fail_handle_commit_after_cap_once = false;
+                v
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+
+        match install_into_receiver(receiver, &c.records[tx_idx], fail_handle_once) {
             Ok((handle, cap)) => {
-                c.retire_or_advance_tx(tx_idx);
-                Ok(CommitTransferResult::Installed { handle, cap })
+                c.records[tx_idx].state = TransferTxState::InstalledPendingAcknowledgment;
+                c.records[tx_idx].installed_handle = Some(handle);
+                c.records[tx_idx].installed_cap = Some(cap);
+                Ok(CommitTransferResult::InstalledPendingAck { tx_id, handle, cap })
             }
             Err(_) => Ok(CommitTransferResult::CommittedPendingInstall { tx_id }),
         }
     })?
 }
 
-/// Idempotently completes installation for a transfer in `Committed` state.
+/// Idempotently completes installation for `Committed` transactions or returns
+/// the exact previously installed `(HandleToken, CapToken)` for
+/// `InstalledPendingAcknowledgment` without allocating any second slot.
 pub fn complete_committed_transfer(
     coord: &TransferCoordinator,
     receiver: &DomainAuthority,
@@ -502,23 +595,87 @@ pub fn complete_committed_transfer(
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
         let rec = c.records[tx_idx];
-        if rec.state != TransferTxState::Committed {
-            return Err(CapError::TransferNotCommitted);
-        }
         if rec.receiver_domain != receiver.domain_id() {
             return Err(CapError::WrongDomain);
         }
-        let installed = install_into_receiver_or_fallback(receiver, &rec)?;
-        c.retire_or_advance_tx(tx_idx);
-        Ok(installed)
+        match rec.state {
+            TransferTxState::InstalledPendingAcknowledgment => {
+                let (Some(h), Some(cap)) = (rec.installed_handle, rec.installed_cap) else {
+                    c.records[tx_idx].state = TransferTxState::Quarantined;
+                    return Err(CapError::ResourceQuarantined);
+                };
+                Ok((h, cap))
+            }
+            TransferTxState::Committed => {
+                let (handle, cap) = install_into_receiver(receiver, &rec, false)?;
+                c.records[tx_idx].state = TransferTxState::InstalledPendingAcknowledgment;
+                c.records[tx_idx].installed_handle = Some(handle);
+                c.records[tx_idx].installed_cap = Some(cap);
+                Ok((handle, cap))
+            }
+            _ => Err(CapError::TransferNotCommitted),
+        }
     })?
 }
 
+/// Explicitly acknowledges receipt of `(HandleToken, CapToken)` and retires `tx_id`.
+/// Duplicate acknowledgments return `Ok(AckOutcome::AlreadyAcknowledged)`.
+pub fn acknowledge_transfer(
+    coord: &TransferCoordinator,
+    tx_id: TransferTxId,
+) -> Result<AckOutcome, CapError> {
+    coord.with_inner(|c| {
+        let idx = tx_id.slot_idx as usize;
+        if idx >= MAX_TRANSFER_RESERVATIONS {
+            return Err(CapError::InvalidHandle);
+        }
+        let rec = &c.records[idx];
+        if rec.last_acked_gen == tx_id.generation
+            && (rec.state == TransferTxState::Empty || rec.state == TransferTxState::Retired)
+        {
+            return Ok(AckOutcome::AlreadyAcknowledged);
+        }
+        let tx_idx = c.validate_tx(tx_id)?;
+        if c.records[tx_idx].state != TransferTxState::InstalledPendingAcknowledgment {
+            return Err(CapError::TransferNotCommitted);
+        }
+        c.records[tx_idx].state = TransferTxState::Acknowledged;
+        c.retire_or_advance_tx(tx_idx, Some(tx_id.generation));
+        Ok(AckOutcome::Acknowledged)
+    })?
+}
+
+/// Reclaims an abandoned `InstalledPendingAcknowledgment` coordinator record
+/// without destroying the already-installed receiver authority.
+pub fn reclaim_abandoned_installed(
+    coord: &TransferCoordinator,
+    tx_id: TransferTxId,
+) -> Result<(), CapError> {
+    coord.with_inner(|c| {
+        let tx_idx = c.validate_tx(tx_id)?;
+        if c.records[tx_idx].state != TransferTxState::InstalledPendingAcknowledgment {
+            return Err(CapError::TransferNotCommitted);
+        }
+        c.retire_or_advance_tx(tx_idx, Some(tx_id.generation));
+        Ok(())
+    })?
+}
+
+/// Atomically installs into BOTH pre-reserved receiver slots under `receiver`'s lock.
+/// Rolls back `caps` to `Reserved` if `handles` commit fails, leaving zero orphan Capabilities.
 fn install_into_receiver(
     receiver: &DomainAuthority,
     rec: &TransferTxRecord,
+    fail_handle_once: bool,
 ) -> Result<(HandleToken, CapToken), CapError> {
     receiver.with_inner(|r_dom| {
+        r_dom
+            .caps
+            .check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+        r_dom
+            .handles
+            .check_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
+
         let (cap_tok, cap_ref) = r_dom.caps.commit_reserved(
             rec.dst_cap_slot,
             rec.dst_cap_gen,
@@ -527,32 +684,25 @@ fn install_into_receiver(
             rec.scope,
             rec.lineage,
         )?;
-        let h_tok = r_dom.handles.commit_reserved(
+        if fail_handle_once {
+            r_dom
+                .caps
+                .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+            return Err(CapError::InProgress);
+        }
+        match r_dom.handles.commit_reserved(
             rec.dst_handle_slot,
             rec.dst_handle_gen,
             rec.resource,
             Some(cap_ref),
-        )?;
-        Ok((h_tok, cap_tok))
-    })?
-}
-
-fn install_into_receiver_or_fallback(
-    receiver: &DomainAuthority,
-    rec: &TransferTxRecord,
-) -> Result<(HandleToken, CapToken), CapError> {
-    if let Ok(pair) = install_into_receiver(receiver, rec) {
-        return Ok(pair);
-    }
-    receiver.with_inner(|r_dom| {
-        if !r_dom.handles.has_empty_slot() || !r_dom.caps.has_empty_slot() {
-            return Err(CapError::CapacityExceeded);
+        ) {
+            Ok(h_tok) => Ok((h_tok, cap_tok)),
+            Err(e) => {
+                r_dom
+                    .caps
+                    .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+                Err(e)
+            }
         }
-        let (cap_tok, cap_ref) =
-            r_dom
-                .caps
-                .insert(rec.resource, rec.rights, rec.scope, rec.lineage)?;
-        let h_tok = r_dom.handles.insert(rec.resource, Some(cap_ref))?;
-        Ok((h_tok, cap_tok))
     })?
 }

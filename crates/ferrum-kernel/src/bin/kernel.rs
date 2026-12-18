@@ -888,10 +888,11 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     #[cfg(feature = "test-wp07-cap")]
     {
         use ferrum_kernel::cap::{
-            CapError, CapScope, CommitTransferResult, DomainAuthority, DomainId, RIGHT_DERIVE,
-            RIGHT_READ, RIGHT_TRANSFER, ResourceAuditEffect, ResourceIdentity, ResourceKind,
-            ResourceRights, RevocationAuthority, TransferCoordinator, TransferMode,
-            commit_transfer, reserve_transfer_destination, reserve_transfer_source,
+            AckOutcome, CapError, CapScope, CommitTransferResult, DomainAuthority, DomainId,
+            RIGHT_DERIVE, RIGHT_READ, RIGHT_TRANSFER, ResourceAuditEffect, ResourceIdentity,
+            ResourceKind, ResourceRights, RevocationAuthority, TransferCoordinator, TransferMode,
+            acknowledge_transfer, commit_transfer, reserve_transfer_destination,
+            reserve_transfer_source,
         };
         use ferrum_kernel::sync::{SyncError, enter_hard_irq};
 
@@ -933,13 +934,17 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         let tx = reserve_transfer_source(&coord, &d1, &rev, h1, c1, TransferMode::Move)
             .expect("reserve src");
         reserve_transfer_destination(&coord, &d2, tx).expect("reserve dst");
-        let CommitTransferResult::Installed {
+        let CommitTransferResult::InstalledPendingAck {
+            tx_id,
             handle: h2,
             cap: c2,
         } = commit_transfer(&coord, &d1, &d2, &rev, tx).expect("commit transfer")
         else {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 transfer not installed");
         };
+        if acknowledge_transfer(&coord, tx_id) != Ok(AckOutcome::Acknowledged) {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp07 transfer ack failed");
+        }
         if d1.lookup_lease(h1) != Err(CapError::StaleHandle) {
             emit_fatal_and_halt(EVENT_STAGE, b"wp07 moved handle still valid");
         }

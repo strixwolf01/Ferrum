@@ -555,6 +555,26 @@ fn pmm_reclaim_metadata_exhausted_quarantines_safely_and_remains_unallocatable()
 }
 
 #[test]
+fn pmm_sibling_subsystem_can_implement_resource_effect_commit() {
+    use crate::cap::{ResourceEffectCommit, ResourceIdentity, sealed::KernelSubsystemSealed};
+
+    struct PmmSubsystemAuditEffect(u64);
+    impl KernelSubsystemSealed for PmmSubsystemAuditEffect {}
+    impl ResourceEffectCommit for PmmSubsystemAuditEffect {
+        type Output = u64;
+        fn execute_bounded(&mut self, resource: &ResourceIdentity) -> u64 {
+            self.0 = resource.id;
+            resource.id
+        }
+    }
+
+    let mut eff = PmmSubsystemAuditEffect(0);
+    let res = ResourceIdentity::new(crate::cap::ResourceKind::MemoryObject, 99, 1);
+    assert_eq!(eff.execute_bounded(&res), 99);
+    assert_eq!(eff.0, 99);
+}
+
+#[test]
 fn pmm_reclaim_detects_free_list_overlap_with_allocated_and_quarantined_slots() {
     use super::allocator::PreservedReclaim;
 

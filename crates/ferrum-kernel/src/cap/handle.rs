@@ -408,4 +408,9 @@ impl HandleTable {
             .count();
         assert_eq!(self.live_count, counted, "HandleTable live_count mismatch");
     }
+
+    #[cfg(test)]
+    pub(crate) fn slots_iter(&self) -> &[HandleSlot; MAX_HANDLES_PER_DOMAIN] {
+        &self.slots
+    }
 }
