@@ -20,15 +20,17 @@ pub use capability::{
     RIGHT_TRANSFER, RIGHT_USE, RIGHT_WRITE, ResourceRights, RevocationAuthority,
     supported_rights_mask,
 };
+use handle::ClosePreflight;
 pub use handle::{
     CloseOutcome, HandleSlotState, HandleTable, HandleToken, MAX_HANDLES_PER_DOMAIN,
     MAX_IN_FLIGHT_REFS, OperationLease,
 };
 pub use transfer::{
-    AckOutcome, CommitTransferResult, MAX_TRANSFER_RESERVATIONS, TransferCoordinator, TransferMode,
-    TransferTxId, TransferTxState, abort_transfer, acknowledge_transfer, commit_transfer,
-    complete_committed_transfer, reclaim_abandoned_installed, reserve_transfer_destination,
-    reserve_transfer_source,
+    AckOutcome, CommitTransferResult, MAX_TRANSFER_RESERVATIONS, QuarantinedTransferInfo,
+    TransferCoordinator, TransferMode, TransferTxId, TransferTxState, abort_transfer,
+    acknowledge_transfer, commit_transfer, complete_committed_transfer,
+    inspect_quarantined_transfer, reclaim_abandoned_installed, recover_quarantined_transfer,
+    reserve_transfer_destination, reserve_transfer_source,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,44 +295,88 @@ impl DomainAuthority {
         self.with_inner(|dom| dom.handles.lookup(handle))?
     }
 
-    /// Releases an [`OperationLease`], completing deferred close, invalidating any
-    /// descendants if a parent grant closed, and pruning unused lineage nodes.
+    /// Releases an [`OperationLease`], returning the unconsumed `OperationLease`
+    /// in `Err((err, lease))` if lock acquisition or epoch advancement fails so
+    /// the caller can safely retry.
+    pub fn try_release_lease(
+        &self,
+        revocation: &RevocationAuthority,
+        lease: OperationLease,
+    ) -> Result<bool, (CapError, OperationLease)> {
+        let mut dom = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(e) => return Err((CapError::from(e), lease)),
+        };
+        let (idx, next_refs, close_now, cap_link) =
+            match dom.handles.preflight_release_lease(&lease) {
+                Ok(v) => v,
+                Err(e) => return Err((e, lease)),
+            };
+        if close_now && let Some(cap_ref) = cap_link {
+            let lineage = match dom.caps.get_by_ref(cap_ref) {
+                Ok(s) => s.lineage,
+                Err(e) => return Err((e, lease)),
+            };
+            match revocation.with_authority(|rev| rev.close_grant_and_prune(lineage)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(e) => return Err((e, lease)),
+            }
+            if let Err(e) = dom.caps.retire_or_advance_slot(cap_ref) {
+                return Err((e, lease));
+            }
+        }
+        dom.handles.commit_release_lease(idx, next_refs, close_now);
+        Ok(close_now)
+    }
+
+    /// Releases an [`OperationLease`], completing deferred close atomically
+    /// with respect to `CAP_DOMAIN -> REVOCATION`, invalidating any descendants
+    /// if a parent grant closed, and pruning unused lineage nodes.
     pub fn release_lease(
         &self,
         revocation: &RevocationAuthority,
         lease: OperationLease,
     ) -> Result<bool, CapError> {
-        self.with_inner(|dom| {
-            let (closed, cap_link) = dom.handles.release_lease(lease)?;
-            if closed && let Some(cap_ref) = cap_link {
-                let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
-                revocation.with_authority(|rev| rev.close_grant_and_prune(lineage))??;
-                dom.caps.retire_or_advance_slot(cap_ref)?;
-            }
-            Ok(closed)
-        })?
+        self.try_release_lease(revocation, lease)
+            .map_err(|(e, _)| e)
     }
 
     /// Closes `handle`, blocking new lookups immediately and returning
     /// `DeferredInProgress` if in-flight leases or self-close are active.
-    /// Closing a parent grant invalidates all descendants in its subtree.
+    ///
+    /// On immediate close, acquires `CAP_DOMAIN -> REVOCATION` and preflights
+    /// lineage/epoch closure BEFORE mutating the Handle or Capability slots,
+    /// so Revocation lock contention or epoch overflow leaves authority intact
+    /// and retryable. Closing a parent grant invalidates all descendants.
     pub fn close_handle(
         &self,
         revocation: &RevocationAuthority,
         handle: HandleToken,
         caller_lease: Option<&OperationLease>,
     ) -> Result<CloseOutcome, CapError> {
-        self.with_inner(|dom| {
-            let (outcome, cap_link) = dom.handles.close(handle, caller_lease)?;
-            if outcome == CloseOutcome::Closed
-                && let Some(cap_ref) = cap_link
-            {
-                let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
-                revocation.with_authority(|rev| rev.close_grant_and_prune(lineage))??;
-                dom.caps.retire_or_advance_slot(cap_ref)?;
-            }
-            Ok(outcome)
-        })?
+        self.with_inner(
+            |dom| match dom.handles.preflight_close(handle, caller_lease)? {
+                ClosePreflight::AlreadyClosing { remaining_refs } => {
+                    Ok(CloseOutcome::DeferredInProgress { remaining_refs })
+                }
+                ClosePreflight::Defer {
+                    idx,
+                    remaining_refs,
+                } => {
+                    dom.handles.commit_defer_close(idx);
+                    Ok(CloseOutcome::DeferredInProgress { remaining_refs })
+                }
+                ClosePreflight::Immediate { idx, cap_link } => {
+                    if let Some(cap_ref) = cap_link {
+                        let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                        revocation.with_authority(|rev| rev.close_grant_and_prune(lineage))??;
+                        dom.caps.retire_or_advance_slot(cap_ref)?;
+                    }
+                    dom.handles.commit_immediate_close(idx);
+                    Ok(CloseOutcome::Closed)
+                }
+            },
+        )?
     }
 
     /// Revokes the Capability bound to `(handle, cap)` and every descendant in its lineage (`AUTH-008`).

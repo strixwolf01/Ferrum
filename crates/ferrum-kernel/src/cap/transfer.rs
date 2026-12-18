@@ -12,7 +12,7 @@ use super::capability::{
     CapScope, CapSlotRef, CapSlotState, CapToken, LineageNodeRef, LineageState, RIGHT_DERIVE,
     RIGHT_TRANSFER, ResourceRights, RevocationAuthority,
 };
-use super::handle::{HandleSlotState, HandleToken};
+use super::handle::{CloseOutcome, HandleSlotState, HandleToken};
 use super::{CapError, DomainAuthority, DomainId, ResourceIdentity};
 
 pub const MAX_TRANSFER_RESERVATIONS: usize = 32;
@@ -62,6 +62,19 @@ pub enum CommitTransferResult {
 pub enum AckOutcome {
     Acknowledged,
     AlreadyAcknowledged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantinedTransferInfo {
+    pub tx_id: TransferTxId,
+    pub sender_domain: DomainId,
+    pub receiver_domain: DomainId,
+    pub dst_handle_slot: u16,
+    pub dst_handle_gen: u32,
+    pub dst_cap_slot: u16,
+    pub dst_cap_gen: u32,
+    pub resource: ResourceIdentity,
+    pub is_move: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +143,8 @@ pub struct TransferCoordinatorInner {
     #[cfg(test)]
     fail_handle_commit_after_cap_once: bool,
     #[cfg(test)]
+    fail_rollback_once: bool,
+    #[cfg(test)]
     fail_cleanup_src_once: bool,
     #[cfg(test)]
     fail_cleanup_dst_once: bool,
@@ -143,6 +158,8 @@ impl TransferCoordinatorInner {
             fail_post_commit_install_once: false,
             #[cfg(test)]
             fail_handle_commit_after_cap_once: false,
+            #[cfg(test)]
+            fail_rollback_once: false,
             #[cfg(test)]
             fail_cleanup_src_once: false,
             #[cfg(test)]
@@ -214,6 +231,11 @@ impl TransferCoordinator {
     #[cfg(test)]
     pub(crate) fn inject_handle_commit_after_cap_failure_once(&self) {
         let _ = self.with_inner(|c| c.fail_handle_commit_after_cap_once = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_rollback_failure_once(&self) {
+        let _ = self.with_inner(|c| c.fail_rollback_once = true);
     }
 
     #[cfg(test)]
@@ -571,15 +593,38 @@ pub fn commit_transfer(
                 false
             }
         };
+        let fail_rollback_once = {
+            #[cfg(test)]
+            {
+                let v = c.fail_rollback_once;
+                c.fail_rollback_once = false;
+                v
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
 
-        match install_into_receiver(receiver, &c.records[tx_idx], fail_handle_once) {
+        match install_into_receiver(
+            receiver,
+            &c.records[tx_idx],
+            fail_handle_once,
+            fail_rollback_once,
+        ) {
             Ok((handle, cap)) => {
                 c.records[tx_idx].state = TransferTxState::InstalledPendingAcknowledgment;
                 c.records[tx_idx].installed_handle = Some(handle);
                 c.records[tx_idx].installed_cap = Some(cap);
                 Ok(CommitTransferResult::InstalledPendingAck { tx_id, handle, cap })
             }
-            Err(_) => Ok(CommitTransferResult::CommittedPendingInstall { tx_id }),
+            Err(InstallError::RolledBack(_)) => {
+                Ok(CommitTransferResult::CommittedPendingInstall { tx_id })
+            }
+            Err(InstallError::RollbackFailed) => {
+                c.records[tx_idx].state = TransferTxState::Quarantined;
+                Err(CapError::ResourceQuarantined)
+            }
         }
     })?
 }
@@ -599,6 +644,7 @@ pub fn complete_committed_transfer(
             return Err(CapError::WrongDomain);
         }
         match rec.state {
+            TransferTxState::Quarantined => Err(CapError::ResourceQuarantined),
             TransferTxState::InstalledPendingAcknowledgment => {
                 let (Some(h), Some(cap)) = (rec.installed_handle, rec.installed_cap) else {
                     c.records[tx_idx].state = TransferTxState::Quarantined;
@@ -607,11 +653,43 @@ pub fn complete_committed_transfer(
                 Ok((h, cap))
             }
             TransferTxState::Committed => {
-                let (handle, cap) = install_into_receiver(receiver, &rec, false)?;
-                c.records[tx_idx].state = TransferTxState::InstalledPendingAcknowledgment;
-                c.records[tx_idx].installed_handle = Some(handle);
-                c.records[tx_idx].installed_cap = Some(cap);
-                Ok((handle, cap))
+                let fail_handle_once = {
+                    #[cfg(test)]
+                    {
+                        let v = c.fail_handle_commit_after_cap_once;
+                        c.fail_handle_commit_after_cap_once = false;
+                        v
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                let fail_rollback_once = {
+                    #[cfg(test)]
+                    {
+                        let v = c.fail_rollback_once;
+                        c.fail_rollback_once = false;
+                        v
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                match install_into_receiver(receiver, &rec, fail_handle_once, fail_rollback_once) {
+                    Ok((handle, cap)) => {
+                        c.records[tx_idx].state = TransferTxState::InstalledPendingAcknowledgment;
+                        c.records[tx_idx].installed_handle = Some(handle);
+                        c.records[tx_idx].installed_cap = Some(cap);
+                        Ok((handle, cap))
+                    }
+                    Err(InstallError::RolledBack(e)) => Err(e),
+                    Err(InstallError::RollbackFailed) => {
+                        c.records[tx_idx].state = TransferTxState::Quarantined;
+                        Err(CapError::ResourceQuarantined)
+                    }
+                }
             }
             _ => Err(CapError::TransferNotCommitted),
         }
@@ -645,64 +723,267 @@ pub fn acknowledge_transfer(
     })?
 }
 
-/// Reclaims an abandoned `InstalledPendingAcknowledgment` coordinator record
-/// without destroying the already-installed receiver authority.
+/// Deliberately cancels an unacknowledged `InstalledPendingAcknowledgment` transfer
+/// by failure-safely closing and revoking the installed receiver authority before
+/// retiring the coordinator record.
+///
+/// Never treats abandonment as acknowledgment (`last_acked_gen` is NOT set) and never
+/// retires the coordinator record while receiver authority remains live or in-flight.
 pub fn reclaim_abandoned_installed(
     coord: &TransferCoordinator,
+    receiver: &DomainAuthority,
+    revocation: &RevocationAuthority,
     tx_id: TransferTxId,
 ) -> Result<(), CapError> {
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
-        if c.records[tx_idx].state != TransferTxState::InstalledPendingAcknowledgment {
+        let rec = c.records[tx_idx];
+        if rec.state != TransferTxState::InstalledPendingAcknowledgment {
             return Err(CapError::TransferNotCommitted);
         }
-        c.retire_or_advance_tx(tx_idx, Some(tx_id.generation));
+        if rec.receiver_domain != receiver.domain_id() {
+            return Err(CapError::WrongDomain);
+        }
+        let Some(installed_handle) = rec.installed_handle else {
+            c.records[tx_idx].state = TransferTxState::Quarantined;
+            return Err(CapError::ResourceQuarantined);
+        };
+        let Some(installed_cap) = rec.installed_cap else {
+            c.records[tx_idx].state = TransferTxState::Quarantined;
+            return Err(CapError::ResourceQuarantined);
+        };
+
+        // Check handle state before closing so an in-flight lease fails with `InProgress`
+        // without leaving the handle `Closing` if cancellation is rejected, and an
+        // already-closed/revoked installed handle can still retire the coordinator record.
+        enum CancelAction {
+            CloseNow,
+            AlreadyClosed,
+        }
+        let action = receiver.with_inner(|r_dom| {
+            let h_idx = installed_handle.slot_idx as usize;
+            if h_idx >= super::handle::MAX_HANDLES_PER_DOMAIN {
+                return Err(CapError::InvalidHandle);
+            }
+            let h_slot = r_dom.handles.slot_ref(h_idx);
+            if h_slot.generation != installed_handle.generation
+                || matches!(
+                    h_slot.state,
+                    HandleSlotState::Empty | HandleSlotState::Retired
+                )
+            {
+                let c_ref = CapSlotRef {
+                    slot_idx: installed_cap.slot_idx,
+                    generation: installed_cap.generation,
+                };
+                if r_dom.caps.get_by_ref(c_ref).is_ok() {
+                    return Err(CapError::ResourceQuarantined);
+                }
+                return Ok(CancelAction::AlreadyClosed);
+            }
+            if h_slot.in_flight_refs > 0 {
+                return Err(CapError::InProgress);
+            }
+            Ok(CancelAction::CloseNow)
+        })??;
+
+        match action {
+            CancelAction::AlreadyClosed => {
+                c.records[tx_idx].installed_handle = None;
+                c.records[tx_idx].installed_cap = None;
+                c.retire_or_advance_tx(tx_idx, None);
+                Ok(())
+            }
+            CancelAction::CloseNow => {
+                match receiver.close_handle(revocation, installed_handle, None)? {
+                    CloseOutcome::Closed => {
+                        c.records[tx_idx].installed_handle = None;
+                        c.records[tx_idx].installed_cap = None;
+                        c.retire_or_advance_tx(tx_idx, None);
+                        Ok(())
+                    }
+                    CloseOutcome::DeferredInProgress { .. } => Err(CapError::InProgress),
+                }
+            }
+        }
+    })?
+}
+
+/// Bounded read-only inspection of a `Quarantined` transfer transaction.
+pub fn inspect_quarantined_transfer(
+    coord: &TransferCoordinator,
+    tx_id: TransferTxId,
+) -> Result<QuarantinedTransferInfo, CapError> {
+    coord.with_inner(|c| {
+        let tx_idx = c.validate_tx(tx_id)?;
+        let rec = c.records[tx_idx];
+        if rec.state != TransferTxState::Quarantined {
+            return Err(CapError::TransferNotCommitted);
+        }
+        Ok(QuarantinedTransferInfo {
+            tx_id,
+            sender_domain: rec.sender_domain,
+            receiver_domain: rec.receiver_domain,
+            dst_handle_slot: rec.dst_handle_slot,
+            dst_handle_gen: rec.dst_handle_gen,
+            dst_cap_slot: rec.dst_cap_slot,
+            dst_cap_gen: rec.dst_cap_gen,
+            resource: rec.resource,
+            is_move: rec.is_move,
+        })
+    })?
+}
+
+/// Explicit bounded recovery path for a `Quarantined` transfer transaction:
+/// cleans up any partially committed receiver Handle/Capability slots and
+/// closes/prunes the associated Lineage node before retiring the coordinator record.
+pub fn recover_quarantined_transfer(
+    coord: &TransferCoordinator,
+    receiver: &DomainAuthority,
+    revocation: &RevocationAuthority,
+    tx_id: TransferTxId,
+) -> Result<(), CapError> {
+    coord.with_inner(|c| {
+        let tx_idx = c.validate_tx(tx_id)?;
+        let rec = c.records[tx_idx];
+        if rec.state != TransferTxState::Quarantined {
+            return Err(CapError::TransferNotCommitted);
+        }
+        if rec.receiver_domain != receiver.domain_id() {
+            return Err(CapError::WrongDomain);
+        }
+
+        receiver.with_inner(|r_dom| {
+            // 1. Reclaim destination Handle slot if still matching generation.
+            let h_idx = rec.dst_handle_slot as usize;
+            if h_idx < super::handle::MAX_HANDLES_PER_DOMAIN {
+                let h_slot = r_dom.handles.slot_ref(h_idx);
+                if h_slot.generation == rec.dst_handle_gen {
+                    match h_slot.state {
+                        HandleSlotState::Reserved => {
+                            r_dom
+                                .handles
+                                .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
+                        }
+                        HandleSlotState::Live => {
+                            if h_slot.in_flight_refs > 0 {
+                                return Err(CapError::InProgress);
+                            }
+                            r_dom.handles.commit_immediate_close(h_idx);
+                        }
+                        HandleSlotState::Closing => {
+                            return Err(CapError::InProgress);
+                        }
+                        HandleSlotState::Empty
+                        | HandleSlotState::Retired
+                        | HandleSlotState::TransferPending => {}
+                    }
+                }
+            }
+
+            // 2. Reclaim destination Capability slot if still matching generation.
+            let c_idx = rec.dst_cap_slot as usize;
+            if c_idx < super::capability::MAX_CAPS_PER_DOMAIN {
+                let c_ref = CapSlotRef {
+                    slot_idx: rec.dst_cap_slot,
+                    generation: rec.dst_cap_gen,
+                };
+                if r_dom
+                    .caps
+                    .check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
+                    .is_ok()
+                {
+                    r_dom
+                        .caps
+                        .abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+                } else if r_dom.caps.get_by_ref(c_ref).is_ok() {
+                    r_dom.caps.retire_or_advance_slot(c_ref)?;
+                }
+            }
+
+            // 3. Close/prune the committed lineage grant so no orphaned active grant remains.
+            revocation.with_authority(|rev| match rev.close_grant_and_prune(rec.lineage) {
+                Ok(()) | Err(CapError::StaleHandle) => Ok(()),
+                Err(e) => Err(e),
+            })??;
+
+            Ok::<(), CapError>(())
+        })??;
+
+        c.retire_or_advance_tx(tx_idx, None);
         Ok(())
     })?
 }
 
+enum InstallError {
+    RolledBack(CapError),
+    RollbackFailed,
+}
+
 /// Atomically installs into BOTH pre-reserved receiver slots under `receiver`'s lock.
-/// Rolls back `caps` to `Reserved` if `handles` commit fails, leaving zero orphan Capabilities.
+/// Distinguishes ordinary rollback (`RolledBack`) from rollback/invariant failure
+/// (`RollbackFailed`), which transitions the transaction to `Quarantined`.
 fn install_into_receiver(
     receiver: &DomainAuthority,
     rec: &TransferTxRecord,
     fail_handle_once: bool,
-) -> Result<(HandleToken, CapToken), CapError> {
-    receiver.with_inner(|r_dom| {
-        r_dom
-            .caps
-            .check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
-        r_dom
-            .handles
-            .check_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
-
-        let (cap_tok, cap_ref) = r_dom.caps.commit_reserved(
-            rec.dst_cap_slot,
-            rec.dst_cap_gen,
-            rec.resource,
-            rec.rights,
-            rec.scope,
-            rec.lineage,
-        )?;
-        if fail_handle_once {
+    fail_rollback_once: bool,
+) -> Result<(HandleToken, CapToken), InstallError> {
+    receiver
+        .with_inner(|r_dom| {
             r_dom
                 .caps
-                .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
-            return Err(CapError::InProgress);
-        }
-        match r_dom.handles.commit_reserved(
-            rec.dst_handle_slot,
-            rec.dst_handle_gen,
-            rec.resource,
-            Some(cap_ref),
-        ) {
-            Ok(h_tok) => Ok((h_tok, cap_tok)),
-            Err(e) => {
-                r_dom
-                    .caps
-                    .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
-                Err(e)
+                .check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
+                .map_err(InstallError::RolledBack)?;
+            r_dom
+                .handles
+                .check_reserved(rec.dst_handle_slot, rec.dst_handle_gen)
+                .map_err(InstallError::RolledBack)?;
+
+            let (cap_tok, cap_ref) = r_dom
+                .caps
+                .commit_reserved(
+                    rec.dst_cap_slot,
+                    rec.dst_cap_gen,
+                    rec.resource,
+                    rec.rights,
+                    rec.scope,
+                    rec.lineage,
+                )
+                .map_err(InstallError::RolledBack)?;
+
+            if fail_handle_once {
+                if fail_rollback_once
+                    || r_dom
+                        .caps
+                        .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
+                        .is_err()
+                {
+                    return Err(InstallError::RollbackFailed);
+                }
+                return Err(InstallError::RolledBack(CapError::InProgress));
             }
-        }
-    })?
+
+            match r_dom.handles.commit_reserved(
+                rec.dst_handle_slot,
+                rec.dst_handle_gen,
+                rec.resource,
+                Some(cap_ref),
+            ) {
+                Ok(h_tok) => Ok((h_tok, cap_tok)),
+                Err(e) => {
+                    if fail_rollback_once
+                        || r_dom
+                            .caps
+                            .rollback_to_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
+                            .is_err()
+                    {
+                        Err(InstallError::RollbackFailed)
+                    } else {
+                        Err(InstallError::RolledBack(e))
+                    }
+                }
+            }
+        })
+        .map_err(InstallError::RolledBack)?
 }

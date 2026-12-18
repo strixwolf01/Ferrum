@@ -514,6 +514,7 @@ fn cap_transfer_atomic_install_retryable_cleanup_and_ack_recovery() {
         .unwrap();
 
     // Explicit acknowledgment retires `tx2`; duplicate ack returns `AlreadyAcknowledged`.
+    // An acknowledged transaction is not replayable.
     assert_eq!(
         acknowledge_transfer(&coord, tx2),
         Ok(AckOutcome::Acknowledged)
@@ -522,9 +523,16 @@ fn cap_transfer_atomic_install_retryable_cleanup_and_ack_recovery() {
         acknowledge_transfer(&coord, tx2),
         Ok(AckOutcome::AlreadyAcknowledged)
     );
+    assert_eq!(
+        complete_committed_transfer(&coord, &receiver, tx2),
+        Err(CapError::StaleHandle)
+    );
     assert_eq!(coord.active_tx_count_for_test(), 0);
 
-    // 3. Abandoned `InstalledPendingAcknowledgment` can be reclaimed without destroying receiver authority.
+    // 3. Abandoned `InstalledPendingAcknowledgment`:
+    //    - `reclaim_abandoned_installed` refuses to retire while an OperationLease is active.
+    //    - Once idle, it performs deliberate failure-safe cancellation of installed receiver authority,
+    //      retires the record without marking it acknowledged, and leaves zero orphaned authority.
     let (h_ab, c_ab) = sender
         .grant_root(&rev, chan_res, full_rights, CapScope::Badge(77))
         .unwrap();
@@ -539,25 +547,22 @@ fn cap_transfer_atomic_install_retryable_cleanup_and_ack_recovery() {
     else {
         panic!("expected InstalledPendingAck");
     };
-    reclaim_abandoned_installed(&coord, tx3_id).unwrap();
-    assert_eq!(coord.active_tx_count_for_test(), 0);
-    // Receiver authority `h_r3` remains live and usable!
+
+    // Receiver holds an active lease -> cancellation returns InProgress and preserves tx3_id.
     let l_r3 = receiver.lookup_lease(h_r3).unwrap();
-    let mut probe = ResourceAuditEffect;
     assert_eq!(
-        receiver.commit_effect(
-            &rev,
-            h_r3,
-            c_r3,
-            &l_r3,
-            chan_res,
-            full_rights,
-            &CapScope::Badge(77),
-            &mut probe
-        ),
-        Ok(100)
+        reclaim_abandoned_installed(&coord, &receiver, &rev, tx3_id),
+        Err(CapError::InProgress)
     );
-    receiver.release_lease(&rev, l_r3).unwrap();
+    assert_eq!(
+        coord.tx_state_for_test(tx3_id),
+        Ok(TransferTxState::InstalledPendingAcknowledgment)
+    );
+    // Exact token recovery still works while unacknowledged.
+    assert_eq!(
+        complete_committed_transfer(&coord, &receiver, tx3_id),
+        Ok((h_r3, c_r3))
+    );
 
     // Hard IRQ rejected.
     {
@@ -567,11 +572,256 @@ fn cap_transfer_atomic_install_retryable_cleanup_and_ack_recovery() {
             Err(CapError::SyncViolation(SyncError::ForbiddenInHardIrq))
         );
     }
+
+    // Release lease, then deliberately cancel the abandoned transfer.
+    receiver.release_lease(&rev, l_r3).unwrap();
+    reclaim_abandoned_installed(&coord, &receiver, &rev, tx3_id).unwrap();
+    assert_eq!(coord.active_tx_count_for_test(), 0);
+    // Abandoned cancellation is NOT acknowledgment: subsequent ack fails as StaleHandle.
+    assert_eq!(
+        acknowledge_transfer(&coord, tx3_id),
+        Err(CapError::StaleHandle)
+    );
+    // Installed receiver authority is closed/revoked; no orphan remains.
+    assert_eq!(receiver.lookup_lease(h_r3), Err(CapError::StaleHandle));
+    receiver
+        .with_inner(|d| d.debug_verify_invariants())
+        .unwrap();
+
     receiver.close_handle(&rev, h_recv, None).unwrap();
-    receiver.close_handle(&rev, h_r3, None).unwrap();
     assert_eq!(
         rev.with_authority(|r| r.active_or_reserved_count())
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
+    let rev = Box::new(RevocationAuthority::new());
+    let dom = Box::new(DomainAuthority::new(DomainId(20)));
+    let dom_child = Box::new(DomainAuthority::new(DomainId(21)));
+    let coord = Box::new(TransferCoordinator::new());
+
+    let res = ResourceIdentity {
+        kind: ResourceKind::Channel,
+        id: 707,
+        generation: 1,
+    };
+    let rights = ResourceRights::new(
+        ResourceKind::Channel,
+        RIGHT_USE | RIGHT_READ | RIGHT_DERIVE | RIGHT_TRANSFER,
+    )
+    .unwrap();
+
+    // 1. Immediate close with Revocation lock unavailable -> Handle, Cap, and Lineage remain intact & retryable.
+    let (h1, c1) = dom.grant_root(&rev, res, rights, CapScope::Full).unwrap();
+    rev.with_authority(|_| {
+        assert_eq!(
+            dom.close_handle(&rev, h1, None),
+            Err(CapError::SyncViolation(SyncError::RankViolation))
+        );
+    })
+    .unwrap();
+    let l1 = dom.lookup_lease(h1).unwrap();
+    let mut probe = ResourceAuditEffect;
+    assert_eq!(
+        dom.commit_effect(&rev, h1, c1, &l1, res, rights, &CapScope::Full, &mut probe),
+        Ok(707)
+    );
+
+    // 2. Deferred close + final lease release with Revocation lock unavailable -> Lease, Closing Handle, Cap, and Lineage remain intact & retryable.
+    assert_eq!(
+        dom.close_handle(&rev, h1, None),
+        Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
+    );
+    let l1_retry = rev
+        .with_authority(|_| match dom.try_release_lease(&rev, l1) {
+            Err((CapError::SyncViolation(SyncError::RankViolation), returned_lease)) => {
+                returned_lease
+            }
+            other => panic!("expected RankViolation with returned lease, got {other:?}"),
+        })
+        .unwrap();
+    // Handle is still Closing with 1 ref, Capability still active; retry succeeds!
+    assert_eq!(dom.try_release_lease(&rev, l1_retry), Ok(true));
+    assert_eq!(dom.lookup_lease(h1), Err(CapError::StaleHandle));
+    assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));
+
+    // 3. Epoch overflow during immediate close on parent grant -> Handle, Cap, and Lineage remain Live/Active;
+    //    child remains Active; after Derive, cross-domain parent close invalidates descendant while child close preserves parent.
+    let rev_max = Box::new(RevocationAuthority::new());
+    let (h_p, c_p) = dom
+        .grant_root(&rev_max, res, rights, CapScope::Full)
+        .unwrap();
+    let (h_c1, _c_c1) = dom
+        .derive_local(&rev_max, h_p, c_p, rights, CapScope::Full)
+        .unwrap();
+    rev_max
+        .with_authority(|r| r.force_max_epoch_for_test())
+        .unwrap();
+    assert_eq!(
+        dom.close_handle(&rev_max, h_p, None),
+        Err(CapError::ArithmeticOverflow)
+    );
+    let l_p = dom.lookup_lease(h_p).unwrap();
+    assert_eq!(
+        dom.commit_effect(
+            &rev_max,
+            h_p,
+            c_p,
+            &l_p,
+            res,
+            rights,
+            &CapScope::Full,
+            &mut probe
+        ),
+        Ok(707)
+    );
+
+    // 4. Epoch overflow during deferred close final lease release -> Lease & Closing Handle remain intact.
+    assert_eq!(
+        dom.close_handle(&rev_max, h_p, None),
+        Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
+    );
+    let l_p_retry = match dom.try_release_lease(&rev_max, l_p) {
+        Err((CapError::ArithmeticOverflow, returned_lease)) => returned_lease,
+        other => panic!("expected ArithmeticOverflow with returned lease, got {other:?}"),
+    };
+    assert_eq!(
+        dom.with_inner(|d| d.handles.slot_ref(h_p.slot_idx as usize).in_flight_refs),
+        Ok(1)
+    );
+    // Child close (no children under h_c1) succeeds without needing epoch increment and preserves parent.
+    assert_eq!(
+        dom.close_handle(&rev_max, h_c1, None),
+        Ok(CloseOutcome::Closed)
+    );
+    // With child pruned, parent no longer has children so final lease release succeeds!
+    assert_eq!(dom.try_release_lease(&rev_max, l_p_retry), Ok(true));
+    assert_eq!(
+        rev_max.with_authority(|r| r.active_or_reserved_count()),
+        Ok(0)
+    );
+
+    // 5. Cross-domain parent closure invalidates descendant across Domains.
+    let (h_root, c_root) = dom.grant_root(&rev, res, rights, CapScope::Full).unwrap();
+    let tx = reserve_transfer_source(
+        &coord,
+        &dom,
+        &rev,
+        h_root,
+        c_root,
+        TransferMode::Derive {
+            rights,
+            scope: CapScope::Full,
+        },
+    )
+    .unwrap();
+    reserve_transfer_destination(&coord, &dom_child, tx).unwrap();
+    let CommitTransferResult::InstalledPendingAck {
+        tx_id,
+        handle: h_remote,
+        cap: c_remote,
+    } = commit_transfer(&coord, &dom, &dom_child, &rev, tx).unwrap()
+    else {
+        panic!("expected InstalledPendingAck");
+    };
+    acknowledge_transfer(&coord, tx_id).unwrap();
+
+    dom.close_handle(&rev, h_root, None).unwrap();
+    let l_remote = dom_child.lookup_lease(h_remote).unwrap();
+    assert_eq!(
+        dom_child.commit_effect(
+            &rev,
+            h_remote,
+            c_remote,
+            &l_remote,
+            res,
+            rights,
+            &CapScope::Full,
+            &mut probe
+        ),
+        Err(CapError::Revoked)
+    );
+    dom_child.release_lease(&rev, l_remote).unwrap();
+    dom_child.close_handle(&rev, h_remote, None).unwrap();
+    assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));
+}
+
+#[test]
+fn cap_rollback_failure_quarantines_and_activate_reserved_overflow_is_atomic() {
+    let rev = Box::new(RevocationAuthority::new());
+    let sender = Box::new(DomainAuthority::new(DomainId(30)));
+    let receiver = Box::new(DomainAuthority::new(DomainId(31)));
+    let coord = Box::new(TransferCoordinator::new());
+
+    let res = ResourceIdentity {
+        kind: ResourceKind::Channel,
+        id: 808,
+        generation: 2,
+    };
+    let rights = ResourceRights::new(
+        ResourceKind::Channel,
+        RIGHT_USE | RIGHT_READ | RIGHT_DERIVE | RIGHT_TRANSFER,
+    )
+    .unwrap();
+
+    // 1. Rollback failure during `commit_transfer` transitions tx to `Quarantined`.
+    let (h_s, c_s) = sender
+        .grant_root(&rev, res, rights, CapScope::Full)
+        .unwrap();
+    let tx = reserve_transfer_source(&coord, &sender, &rev, h_s, c_s, TransferMode::Move).unwrap();
+    reserve_transfer_destination(&coord, &receiver, tx).unwrap();
+    coord.inject_handle_commit_after_cap_failure_once();
+    coord.inject_rollback_failure_once();
+
+    assert_eq!(
+        commit_transfer(&coord, &sender, &receiver, &rev, tx),
+        Err(CapError::ResourceQuarantined)
+    );
+    assert_eq!(
+        coord.tx_state_for_test(tx),
+        Ok(TransferTxState::Quarantined)
+    );
+    // Retrying `complete_committed_transfer` or `abort_transfer` cannot proceed or duplicate authority.
+    assert_eq!(
+        complete_committed_transfer(&coord, &receiver, tx),
+        Err(CapError::ResourceQuarantined)
+    );
+    assert_eq!(
+        abort_transfer(&coord, &sender, Some(&receiver), &rev, tx),
+        Err(CapError::ResourceQuarantined)
+    );
+
+    // Bounded inspection exposes exact quarantined slot identities.
+    let info = inspect_quarantined_transfer(&coord, tx).unwrap();
+    assert_eq!(info.tx_id, tx);
+    assert_eq!(info.receiver_domain, DomainId(31));
+    assert_eq!(receiver.with_inner(|d| d.handles.live_count()), Ok(0));
+
+    // Explicit quarantined recovery cleans up orphan CapSlot, Reserved HandleSlot, and Lineage node.
+    recover_quarantined_transfer(&coord, &receiver, &rev, tx).unwrap();
+    assert_eq!(coord.active_tx_count_for_test(), 0);
+    assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));
+    receiver
+        .with_inner(|d| d.debug_verify_invariants())
+        .unwrap();
+
+    // 2. `activate_reserved` checked `grant_refs` overflow leaves node `Reserved` (not `Active`).
+    rev.with_authority(|r| {
+        let root = r.alloc_root().unwrap();
+        let child = r.alloc_child(root, LineageState::Reserved).unwrap();
+        r.force_max_grant_refs_for_test(child.idx as usize);
+        assert_eq!(
+            r.activate_reserved(child),
+            Err(CapError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            r.node_state_for_test(child.idx as usize),
+            LineageState::Reserved
+        );
+        assert_eq!(r.grant_refs_for_test(child.idx as usize), u16::MAX);
+    })
+    .unwrap();
 }

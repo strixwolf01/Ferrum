@@ -254,11 +254,12 @@ impl RevocationAuthorityInner {
             self.nodes[idx].state = LineageState::Revoked;
             return Err(CapError::Revoked);
         }
-        self.nodes[idx].state = LineageState::Active;
-        self.nodes[idx].grant_refs = self.nodes[idx]
+        let next_refs = self.nodes[idx]
             .grant_refs
             .checked_add(1)
             .ok_or(CapError::ArithmeticOverflow)?;
+        self.nodes[idx].state = LineageState::Active;
+        self.nodes[idx].grant_refs = next_refs;
         Ok(())
     }
 
@@ -496,6 +497,13 @@ impl RevocationAuthorityInner {
     }
 
     #[cfg(test)]
+    pub(crate) fn force_max_grant_refs_for_test(&mut self, idx: usize) {
+        if idx < MAX_LINEAGE_NODES {
+            self.nodes[idx].grant_refs = u16::MAX;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn grant_refs_for_test(&self, idx: usize) -> u16 {
         self.nodes[idx].grant_refs
     }
@@ -700,7 +708,10 @@ impl CapabilitySpace {
         generation: u32,
     ) -> Result<(), CapError> {
         let idx = slot_idx as usize;
-        if idx >= MAX_CAPS_PER_DOMAIN || self.slots[idx].generation != generation {
+        if idx >= MAX_CAPS_PER_DOMAIN
+            || self.slots[idx].state != CapSlotState::Active
+            || self.slots[idx].generation != generation
+        {
             return Err(CapError::StaleHandle);
         }
         self.slots[idx] = CapSlot::empty();

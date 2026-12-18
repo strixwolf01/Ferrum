@@ -48,6 +48,20 @@ pub enum CloseOutcome {
     DeferredInProgress { remaining_refs: u16 },
 }
 
+pub(crate) enum ClosePreflight {
+    AlreadyClosing {
+        remaining_refs: u16,
+    },
+    Defer {
+        idx: usize,
+        remaining_refs: u16,
+    },
+    Immediate {
+        idx: usize,
+        cap_link: Option<CapSlotRef>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandleSlotState {
     Empty,
@@ -280,10 +294,10 @@ impl HandleTable {
         })
     }
 
-    pub(crate) fn release_lease(
-        &mut self,
-        lease: OperationLease,
-    ) -> Result<(bool, Option<CapSlotRef>), CapError> {
+    pub(crate) fn preflight_release_lease(
+        &self,
+        lease: &OperationLease,
+    ) -> Result<(usize, u16, bool, Option<CapSlotRef>), CapError> {
         if lease.domain_id != self.domain_id {
             return Err(CapError::WrongDomain);
         }
@@ -291,7 +305,7 @@ impl HandleTable {
         if idx >= MAX_HANDLES_PER_DOMAIN {
             return Err(CapError::InvalidHandle);
         }
-        let slot = &mut self.slots[idx];
+        let slot = &self.slots[idx];
         if !matches!(
             slot.state,
             HandleSlotState::Live | HandleSlotState::Closing | HandleSlotState::TransferPending
@@ -303,54 +317,85 @@ impl HandleTable {
             .in_flight_refs
             .checked_sub(1)
             .ok_or(CapError::ArithmeticOverflow)?;
-        slot.in_flight_refs = next_refs;
-        if slot.state == HandleSlotState::Closing && next_refs == 0 {
-            let cap_link = slot.cap_link;
-            self.retire_or_advance_slot(idx);
-            return Ok((true, cap_link));
-        }
-        Ok((false, None))
+        let close_now = slot.state == HandleSlotState::Closing && next_refs == 0;
+        Ok((idx, next_refs, close_now, slot.cap_link))
     }
 
-    pub(crate) fn close(
-        &mut self,
+    pub(crate) fn commit_release_lease(&mut self, idx: usize, next_refs: u16, close_now: bool) {
+        self.slots[idx].in_flight_refs = next_refs;
+        if close_now {
+            self.retire_or_advance_slot(idx);
+        }
+    }
+
+    pub(crate) fn preflight_close(
+        &self,
         token: HandleToken,
         caller_lease: Option<&OperationLease>,
-    ) -> Result<(CloseOutcome, Option<CapSlotRef>), CapError> {
+    ) -> Result<ClosePreflight, CapError> {
         let idx = self.validate_token(token)?;
-        let slot = &mut self.slots[idx];
+        let slot = &self.slots[idx];
         if slot.state == HandleSlotState::Closing {
-            return Ok((
-                CloseOutcome::DeferredInProgress {
-                    remaining_refs: slot.in_flight_refs,
-                },
-                None,
-            ));
+            return Ok(ClosePreflight::AlreadyClosing {
+                remaining_refs: slot.in_flight_refs,
+            });
         }
         if slot.state == HandleSlotState::TransferPending {
             return Err(CapError::InProgress);
         }
-        let cap_link = slot.cap_link;
-        // Self-close or in-flight refs > 0: block new lookups immediately (`Closing`),
-        // never wait synchronously for our own or active operation references.
         let is_self_close = caller_lease.is_some_and(|l| {
             l.domain_id == self.domain_id
                 && l.slot_idx == token.slot_idx
                 && l.generation == token.generation
         });
         if slot.in_flight_refs > 0 || is_self_close {
-            slot.state = HandleSlotState::Closing;
-            self.live_count -= 1;
-            return Ok((
-                CloseOutcome::DeferredInProgress {
-                    remaining_refs: slot.in_flight_refs,
-                },
-                cap_link,
-            ));
+            Ok(ClosePreflight::Defer {
+                idx,
+                remaining_refs: slot.in_flight_refs,
+            })
+        } else {
+            Ok(ClosePreflight::Immediate {
+                idx,
+                cap_link: slot.cap_link,
+            })
         }
+    }
+
+    pub(crate) fn commit_defer_close(&mut self, idx: usize) {
+        self.slots[idx].state = HandleSlotState::Closing;
+        self.live_count -= 1;
+    }
+
+    pub(crate) fn commit_immediate_close(&mut self, idx: usize) {
         self.live_count -= 1;
         self.retire_or_advance_slot(idx);
-        Ok((CloseOutcome::Closed, cap_link))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(
+        &mut self,
+        token: HandleToken,
+        caller_lease: Option<&OperationLease>,
+    ) -> Result<(CloseOutcome, Option<CapSlotRef>), CapError> {
+        match self.preflight_close(token, caller_lease)? {
+            ClosePreflight::AlreadyClosing { remaining_refs } => {
+                Ok((CloseOutcome::DeferredInProgress { remaining_refs }, None))
+            }
+            ClosePreflight::Defer {
+                idx,
+                remaining_refs,
+            } => {
+                self.commit_defer_close(idx);
+                Ok((
+                    CloseOutcome::DeferredInProgress { remaining_refs },
+                    self.slots[idx].cap_link,
+                ))
+            }
+            ClosePreflight::Immediate { idx, cap_link } => {
+                self.commit_immediate_close(idx);
+                Ok((CloseOutcome::Closed, cap_link))
+            }
+        }
     }
 
     pub(crate) fn slot_ref(&self, idx: usize) -> &HandleSlot {
