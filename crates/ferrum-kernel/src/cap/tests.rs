@@ -636,20 +636,22 @@ fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
         Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
     );
     let l1_retry = rev
-        .with_authority(|_| match dom.try_release_lease(&rev, l1) {
+        .with_authority(|_| match dom.release_lease(&rev, l1) {
             Err((CapError::SyncViolation(SyncError::RankViolation), returned_lease)) => {
                 returned_lease
             }
             other => panic!("expected RankViolation with returned lease, got {other:?}"),
         })
         .unwrap();
-    // Handle is still Closing with 1 ref, Capability still active; retry succeeds!
-    assert_eq!(dom.try_release_lease(&rev, l1_retry), Ok(true));
+    // Returned lease preserves exact identity and ref count unchanged; retry succeeds!
+    assert_eq!(l1_retry.slot_idx, h1.slot_idx);
+    assert_eq!(l1_retry.generation, h1.generation);
+    assert_eq!(dom.release_lease(&rev, l1_retry), Ok(true));
     assert_eq!(dom.lookup_lease(h1), Err(CapError::StaleHandle));
     assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));
 
-    // 3. Epoch overflow during immediate close on parent grant -> Handle, Cap, and Lineage remain Live/Active;
-    //    child remains Active; after Derive, cross-domain parent close invalidates descendant while child close preserves parent.
+    // 3. Epoch overflow during immediate AND deferred close on parent grant -> Handle, Cap, and Lineage remain Live/Active;
+    //    child closure preserves parent and siblings.
     let rev_max = Box::new(RevocationAuthority::new());
     let (h_p, c_p) = dom
         .grant_root(&rev_max, res, rights, CapScope::Full)
@@ -679,15 +681,15 @@ fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
         Ok(707)
     );
 
-    // 4. Epoch overflow during deferred close final lease release -> Lease & Closing Handle remain intact.
+    // 4. Epoch overflow during deferred close -> Handle stays `Live` (not `Closing`) and Lease remains intact.
     assert_eq!(
         dom.close_handle(&rev_max, h_p, None),
-        Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
+        Err(CapError::ArithmeticOverflow)
     );
-    let l_p_retry = match dom.try_release_lease(&rev_max, l_p) {
-        Err((CapError::ArithmeticOverflow, returned_lease)) => returned_lease,
-        other => panic!("expected ArithmeticOverflow with returned lease, got {other:?}"),
-    };
+    assert_eq!(
+        dom.with_inner(|d| d.handles.slot_ref(h_p.slot_idx as usize).state),
+        Ok(HandleSlotState::Live)
+    );
     assert_eq!(
         dom.with_inner(|d| d.handles.slot_ref(h_p.slot_idx as usize).in_flight_refs),
         Ok(1)
@@ -697,14 +699,19 @@ fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
         dom.close_handle(&rev_max, h_c1, None),
         Ok(CloseOutcome::Closed)
     );
-    // With child pruned, parent no longer has children so final lease release succeeds!
-    assert_eq!(dom.try_release_lease(&rev_max, l_p_retry), Ok(true));
+    // With child pruned, parent no longer has children so deferred close + final lease release succeed!
+    assert_eq!(
+        dom.close_handle(&rev_max, h_p, None),
+        Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
+    );
+    assert_eq!(dom.release_lease(&rev_max, l_p), Ok(true));
     assert_eq!(
         rev_max.with_authority(|r| r.active_or_reserved_count()),
         Ok(0)
     );
 
-    // 5. Cross-domain parent closure invalidates descendant across Domains.
+    // 5. Cross-domain parent deferred close revokes descendant IMMEDIATELY (before final Lease release)
+    //    and advances `revocation_epoch` only ONCE across deferred close + final Lease release.
     let (h_root, c_root) = dom.grant_root(&rev, res, rights, CapScope::Full).unwrap();
     let tx = reserve_transfer_source(
         &coord,
@@ -729,8 +736,50 @@ fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
     };
     acknowledge_transfer(&coord, tx_id).unwrap();
 
-    dom.close_handle(&rev, h_root, None).unwrap();
+    let l_root = dom.lookup_lease(h_root).unwrap();
     let l_remote = dom_child.lookup_lease(h_remote).unwrap();
+    let epoch_before = rev
+        .with_authority(|r| r.revocation_epoch_for_test())
+        .unwrap();
+
+    // Revocation lock contention during deferred close leaves parent Live and retryable.
+    rev.with_authority(|_| {
+        assert_eq!(
+            dom.close_handle(&rev, h_root, None),
+            Err(CapError::SyncViolation(SyncError::RankViolation))
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        dom.with_inner(|d| d.handles.slot_ref(h_root.slot_idx as usize).state),
+        Ok(HandleSlotState::Live)
+    );
+
+    // Deferred close succeeds: parent is `Closing`, descendant in `dom_child` is ALREADY Revoked!
+    assert_eq!(
+        dom.close_handle(&rev, h_root, None),
+        Ok(CloseOutcome::DeferredInProgress { remaining_refs: 1 })
+    );
+    let epoch_after_defer = rev
+        .with_authority(|r| r.revocation_epoch_for_test())
+        .unwrap();
+    assert_eq!(epoch_after_defer, epoch_before + 1);
+
+    // In-flight lease on parent cannot authorize an effect after deferred close.
+    assert_eq!(
+        dom.commit_effect(
+            &rev,
+            h_root,
+            c_root,
+            &l_root,
+            res,
+            rights,
+            &CapScope::Full,
+            &mut probe
+        ),
+        Err(CapError::ResourceClosing)
+    );
+    // Remote descendant is unusable immediately, BEFORE parent's final lease is released!
     assert_eq!(
         dom_child.commit_effect(
             &rev,
@@ -744,6 +793,25 @@ fn cap_closure_and_lease_release_are_failure_atomic_across_revocation_faults() {
         ),
         Err(CapError::Revoked)
     );
+
+    // Final lease release on parent completes cleanup without advancing `revocation_epoch` again.
+    let stale_lease_copy = OperationLease {
+        domain_id: l_root.domain_id,
+        slot_idx: l_root.slot_idx,
+        generation: l_root.generation,
+        resource: l_root.resource,
+    };
+    assert_eq!(dom.release_lease(&rev, l_root), Ok(true));
+    assert_eq!(
+        rev.with_authority(|r| r.revocation_epoch_for_test()),
+        Ok(epoch_after_defer)
+    );
+    // Duplicate release is rejected with `StaleHandle`.
+    assert!(matches!(
+        dom.release_lease(&rev, stale_lease_copy),
+        Err((CapError::StaleHandle, _))
+    ));
+
     dom_child.release_lease(&rev, l_remote).unwrap();
     dom_child.close_handle(&rev, h_remote, None).unwrap();
     assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));
@@ -800,7 +868,29 @@ fn cap_rollback_failure_quarantines_and_activate_reserved_overflow_is_atomic() {
     assert_eq!(info.receiver_domain, DomainId(31));
     assert_eq!(receiver.with_inner(|d| d.handles.live_count()), Ok(0));
 
-    // Explicit quarantined recovery cleans up orphan CapSlot, Reserved HandleSlot, and Lineage node.
+    // Revocation lock contention during `recover_quarantined_transfer` leaves receiver
+    // CapSlot (`Active`), HandleSlot (`Reserved`), and `Quarantined` tx completely intact!
+    rev.with_authority(|_| {
+        assert_eq!(
+            recover_quarantined_transfer(&coord, &receiver, &rev, tx),
+            Err(CapError::SyncViolation(SyncError::RankViolation))
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        coord.tx_state_for_test(tx),
+        Ok(TransferTxState::Quarantined)
+    );
+    assert_eq!(
+        receiver.with_inner(|d| d.handles.slot_ref(info.dst_handle_slot as usize).state),
+        Ok(HandleSlotState::Reserved)
+    );
+    assert_eq!(
+        receiver.with_inner(|d| d.caps.slots_iter()[info.dst_cap_slot as usize].state),
+        Ok(CapSlotState::Active)
+    );
+
+    // Explicit quarantined recovery cleans up Lineage FIRST, then orphan CapSlot and Reserved HandleSlot.
     recover_quarantined_transfer(&coord, &receiver, &rev, tx).unwrap();
     assert_eq!(coord.active_tx_count_for_test(), 0);
     assert_eq!(rev.with_authority(|r| r.active_or_reserved_count()), Ok(0));

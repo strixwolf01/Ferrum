@@ -854,36 +854,48 @@ pub fn recover_quarantined_transfer(
         }
 
         receiver.with_inner(|r_dom| {
-            // 1. Reclaim destination Handle slot if still matching generation.
-            let h_idx = rec.dst_handle_slot as usize;
-            if h_idx < super::handle::MAX_HANDLES_PER_DOMAIN {
+            // 1. Preflight destination Handle and Capability slots without mutating either.
+            enum HandleCleanup {
+                None,
+                AbortReserved,
+                CloseLive(usize),
+            }
+            enum CapCleanup {
+                None,
+                AbortReserved,
+                RetireActive(CapSlotRef),
+            }
+
+            let h_cleanup = {
+                let h_idx = rec.dst_handle_slot as usize;
+                if h_idx >= super::handle::MAX_HANDLES_PER_DOMAIN {
+                    return Err(CapError::InvalidHandle);
+                }
                 let h_slot = r_dom.handles.slot_ref(h_idx);
-                if h_slot.generation == rec.dst_handle_gen {
+                if h_slot.generation != rec.dst_handle_gen {
+                    HandleCleanup::None
+                } else {
                     match h_slot.state {
-                        HandleSlotState::Reserved => {
-                            r_dom
-                                .handles
-                                .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
-                        }
+                        HandleSlotState::Reserved => HandleCleanup::AbortReserved,
                         HandleSlotState::Live => {
                             if h_slot.in_flight_refs > 0 {
                                 return Err(CapError::InProgress);
                             }
-                            r_dom.handles.commit_immediate_close(h_idx);
+                            HandleCleanup::CloseLive(h_idx)
                         }
-                        HandleSlotState::Closing => {
-                            return Err(CapError::InProgress);
-                        }
+                        HandleSlotState::Closing => return Err(CapError::InProgress),
                         HandleSlotState::Empty
                         | HandleSlotState::Retired
-                        | HandleSlotState::TransferPending => {}
+                        | HandleSlotState::TransferPending => HandleCleanup::None,
                     }
                 }
-            }
+            };
 
-            // 2. Reclaim destination Capability slot if still matching generation.
-            let c_idx = rec.dst_cap_slot as usize;
-            if c_idx < super::capability::MAX_CAPS_PER_DOMAIN {
+            let c_cleanup = {
+                let c_idx = rec.dst_cap_slot as usize;
+                if c_idx >= super::capability::MAX_CAPS_PER_DOMAIN {
+                    return Err(CapError::InvalidHandle);
+                }
                 let c_ref = CapSlotRef {
                     slot_idx: rec.dst_cap_slot,
                     generation: rec.dst_cap_gen,
@@ -893,19 +905,44 @@ pub fn recover_quarantined_transfer(
                     .check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
                     .is_ok()
                 {
-                    r_dom
-                        .caps
-                        .abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+                    CapCleanup::AbortReserved
                 } else if r_dom.caps.get_by_ref(c_ref).is_ok() {
-                    r_dom.caps.retire_or_advance_slot(c_ref)?;
+                    CapCleanup::RetireActive(c_ref)
+                } else {
+                    CapCleanup::None
                 }
-            }
+            };
 
-            // 3. Close/prune the committed lineage grant so no orphaned active grant remains.
+            // 2. Revoke/close the committed lineage grant FIRST (`COORD -> CAP_DOMAIN -> REVOCATION`),
+            //    leaving receiver Handle/Capability slots untouched if Revocation fails or epoch overflows.
             revocation.with_authority(|rev| match rev.close_grant_and_prune(rec.lineage) {
                 Ok(()) | Err(CapError::StaleHandle) => Ok(()),
                 Err(e) => Err(e),
             })??;
+
+            // 3. Lineage revocation succeeded: apply prevalidated bounded receiver slot cleanups.
+            match h_cleanup {
+                HandleCleanup::None => {}
+                HandleCleanup::AbortReserved => {
+                    r_dom
+                        .handles
+                        .abort_reserved(rec.dst_handle_slot, rec.dst_handle_gen)?;
+                }
+                HandleCleanup::CloseLive(h_idx) => {
+                    r_dom.handles.commit_immediate_close(h_idx);
+                }
+            }
+            match c_cleanup {
+                CapCleanup::None => {}
+                CapCleanup::AbortReserved => {
+                    r_dom
+                        .caps
+                        .abort_reserved(rec.dst_cap_slot, rec.dst_cap_gen)?;
+                }
+                CapCleanup::RetireActive(c_ref) => {
+                    r_dom.caps.retire_or_advance_slot(c_ref)?;
+                }
+            }
 
             Ok::<(), CapError>(())
         })??;

@@ -297,8 +297,8 @@ impl DomainAuthority {
 
     /// Releases an [`OperationLease`], returning the unconsumed `OperationLease`
     /// in `Err((err, lease))` if lock acquisition or epoch advancement fails so
-    /// the caller can safely retry.
-    pub fn try_release_lease(
+    /// the caller can safely retry without stranding `in_flight_refs`.
+    pub fn release_lease(
         &self,
         revocation: &RevocationAuthority,
         lease: OperationLease,
@@ -329,25 +329,14 @@ impl DomainAuthority {
         Ok(close_now)
     }
 
-    /// Releases an [`OperationLease`], completing deferred close atomically
-    /// with respect to `CAP_DOMAIN -> REVOCATION`, invalidating any descendants
-    /// if a parent grant closed, and pruning unused lineage nodes.
-    pub fn release_lease(
-        &self,
-        revocation: &RevocationAuthority,
-        lease: OperationLease,
-    ) -> Result<bool, CapError> {
-        self.try_release_lease(revocation, lease)
-            .map_err(|(e, _)| e)
-    }
-
     /// Closes `handle`, blocking new lookups immediately and returning
     /// `DeferredInProgress` if in-flight leases or self-close are active.
     ///
-    /// On immediate close, acquires `CAP_DOMAIN -> REVOCATION` and preflights
-    /// lineage/epoch closure BEFORE mutating the Handle or Capability slots,
+    /// Both immediate and deferred close acquire `CAP_DOMAIN -> REVOCATION` and
+    /// preflight/commit descendant revocation BEFORE mutating the Handle slot,
     /// so Revocation lock contention or epoch overflow leaves authority intact
-    /// and retryable. Closing a parent grant invalidates all descendants.
+    /// and retryable, and cross-Domain descendants are invalidated immediately
+    /// even when in-flight `OperationLease`s remain.
     pub fn close_handle(
         &self,
         revocation: &RevocationAuthority,
@@ -363,6 +352,11 @@ impl DomainAuthority {
                     idx,
                     remaining_refs,
                 } => {
+                    if let Some(cap_ref) = dom.handles.slot_ref(idx).cap_link {
+                        let lineage = dom.caps.get_by_ref(cap_ref)?.lineage;
+                        revocation
+                            .with_authority(|rev| rev.revoke_for_deferred_close(lineage))??;
+                    }
                     dom.handles.commit_defer_close(idx);
                     Ok(CloseOutcome::DeferredInProgress { remaining_refs })
                 }

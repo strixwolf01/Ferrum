@@ -332,6 +332,74 @@ impl RevocationAuthorityInner {
         Ok(revoked_count)
     }
 
+    /// Immediately revokes a grant and all descendants in its subtree for a
+    /// deferred Handle close while keeping `grant_refs` intact until the final
+    /// `OperationLease` is released.
+    ///
+    /// Preflights `revocation_epoch.checked_add(1)` before any mutation whenever
+    /// descendants exist. If the node is already `Revoked`, this is a no-op
+    /// without advancing `revocation_epoch` again.
+    pub(crate) fn revoke_for_deferred_close(
+        &mut self,
+        node_ref: LineageNodeRef,
+    ) -> Result<(), CapError> {
+        let idx = node_ref.idx as usize;
+        if idx >= MAX_LINEAGE_NODES {
+            return Err(CapError::InvalidHandle);
+        }
+        if self.nodes[idx].generation != node_ref.generation {
+            return Err(CapError::StaleHandle);
+        }
+        if matches!(
+            self.nodes[idx].state,
+            LineageState::Empty | LineageState::Retired
+        ) {
+            return Err(CapError::StaleHandle);
+        }
+        if self.nodes[idx].state == LineageState::Revoked {
+            return Ok(());
+        }
+        if self.nodes[idx].first_child.is_some() {
+            let next_epoch = self
+                .revocation_epoch
+                .checked_add(1)
+                .ok_or(CapError::ArithmeticOverflow)?;
+            self.nodes[idx].state = LineageState::Revoked;
+            let mut stack = [0u16; MAX_LINEAGE_NODES];
+            let mut sp = 0usize;
+            let mut c_opt = self.nodes[idx].first_child;
+            while let Some(c) = c_opt {
+                if sp < MAX_LINEAGE_NODES {
+                    stack[sp] = c;
+                    sp += 1;
+                }
+                c_opt = self.nodes[c as usize].next_sibling;
+            }
+            while sp > 0 {
+                sp -= 1;
+                let cur = stack[sp] as usize;
+                if matches!(
+                    self.nodes[cur].state,
+                    LineageState::Active | LineageState::Reserved
+                ) {
+                    self.nodes[cur].state = LineageState::Revoked;
+                }
+                let mut ch = self.nodes[cur].first_child;
+                while let Some(c_idx) = ch {
+                    if sp < MAX_LINEAGE_NODES {
+                        stack[sp] = c_idx;
+                        sp += 1;
+                    }
+                    ch = self.nodes[c_idx as usize].next_sibling;
+                }
+            }
+            self.revocation_epoch = next_epoch;
+        } else {
+            self.nodes[idx].state = LineageState::Revoked;
+        }
+        Ok(())
+    }
+
     /// Closes a grant (`grant_refs` checked decrement) and enforces the default
     /// WP-07 parent/child lifetime policy: closing a parent invalidates all
     /// descendants in its subtree, while closing a child preserves its parent
@@ -357,7 +425,10 @@ impl RevocationAuthorityInner {
             .grant_refs
             .checked_sub(1)
             .ok_or(CapError::ArithmeticOverflow)?;
-        if next_refs == 0 && self.nodes[idx].first_child.is_some() {
+        if next_refs == 0
+            && self.nodes[idx].first_child.is_some()
+            && self.nodes[idx].state != LineageState::Revoked
+        {
             let next_epoch = self
                 .revocation_epoch
                 .checked_add(1)
@@ -511,6 +582,11 @@ impl RevocationAuthorityInner {
     #[cfg(test)]
     pub(crate) fn node_state_for_test(&self, idx: usize) -> LineageState {
         self.nodes[idx].state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revocation_epoch_for_test(&self) -> u64 {
+        self.revocation_epoch
     }
 }
 
