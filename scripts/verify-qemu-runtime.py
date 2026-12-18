@@ -252,7 +252,7 @@ def main() -> None:
     log_dir = REPO_ROOT / "target" / "uefi"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 TimerProgressVerified + NMI on IST2
+    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 TimerProgressVerified -> WP-04 PmmReady + NMI on IST2
     esp, syms = build_image("kernel-image")
     boot_log = log_dir / "boot-serial.log"
     boot_log.unlink(missing_ok=True)
@@ -260,7 +260,7 @@ def main() -> None:
         esp,
         ovmf,
         boot_log,
-        "[INFO] TimerProgressVerified",
+        "[INFO] PmmReady frames=",
         syms,
         "__entry_stack_bottom",
         "__entry_stack_top",
@@ -281,6 +281,7 @@ def main() -> None:
         "[INFO] TimerTick tick=2 ns=",
         "[INFO] TimerTick tick=3 ns=",
         "[INFO] TimerProgressVerified",
+        "[INFO] PmmReady frames=",
     ]
     pos = -1
     for marker in expected_markers:
@@ -291,13 +292,16 @@ def main() -> None:
     ticks_ns = [int(m) for m in re.findall(r"\[INFO\] TimerTick tick=\d+ ns=(\d+)", text)]
     if len(ticks_ns) < 3 or not (0 < ticks_ns[0] < ticks_ns[1] < ticks_ns[2]):
         raise SystemExit(f"Non-monotonic or missing timer tick timestamps: {ticks_ns}\n{text}")
+    m_pmm = re.search(r"\[INFO\] PmmReady frames=(\d+) free=(\d+)", text)
+    if not m_pmm or int(m_pmm.group(1)) == 0 or m_pmm.group(1) != m_pmm.group(2):
+        raise SystemExit(f"Invalid PmmReady line in:\n{text}")
     if "[FATAL]" in text:
         raise SystemExit(f"Unexpected [FATAL] marker in normal boot:\n{text}")
     if text.count("BdsDxe: loading") > 1:
         raise SystemExit(f"Unexpected guest reboot detected:\n{text}")
 
     print(
-        f"Normal boot + WP-03 timer OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} ns={ticks_ns[:3]} (EntryStack, cli;hlt;jmp signature) IF=0"
+        f"Normal boot + WP-03 + WP-04 PMM OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} pmm_frames={m_pmm.group(1)} ns={ticks_ns[:3]} (EntryStack, cli;hlt;jmp signature) IF=0"
     )
     print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} (IST2, cli;hlt;jmp signature) IF=0")
 
@@ -342,6 +346,13 @@ def main() -> None:
             "test-wp03-timer-fail",
             "[FATAL] timer delivery failed",
             "wp03-timer-fail.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-wp04-pmm",
+            "[INFO] Wp04PmmVerified",
+            "wp04-pmm.log",
             "__entry_stack_bottom",
             "__entry_stack_top",
         ),

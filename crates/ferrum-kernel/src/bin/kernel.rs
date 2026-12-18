@@ -45,6 +45,7 @@ use ferrum_kernel::irq::deferred::{DEFERRED_QUEUE, DeferredKind, DeferredWorkIte
 use ferrum_kernel::irq::pic::{DualPic, X86PicIo};
 use ferrum_kernel::irq::storm::{STORM_DETECTOR, StormAction};
 use ferrum_kernel::irq::{IrqSource, VECTOR_TABLE, VectorTable};
+use ferrum_kernel::pmm::KERNEL_PMM;
 use ferrum_kernel::time::clock::{MONOTONIC_CLOCK, MonotonicInstant};
 use ferrum_kernel::time::pit::{PIT_DEFAULT_HZ, PitTimer, X86PitIo};
 
@@ -140,6 +141,19 @@ fn emit_timer_tick(tick: u64, ns: u64) {
     msg[pos..pos + mid.len()].copy_from_slice(mid);
     pos += mid.len();
     pos += format_u64_dec(ns, &mut msg[pos..]);
+    emit_info(&msg[..pos]);
+}
+
+fn emit_pmm_ready(total_frames: u64, free_frames: u64) {
+    let mut msg = [0u8; 64];
+    let prefix = b"PmmReady frames=";
+    msg[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    pos += format_u64_dec(total_frames, &mut msg[pos..]);
+    let mid = b" free=";
+    msg[pos..pos + mid.len()].copy_from_slice(mid);
+    pos += mid.len();
+    pos += format_u64_dec(free_frames, &mut msg[pos..]);
     emit_info(&msg[..pos]);
 }
 
@@ -412,6 +426,95 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             emit_fatal_and_halt(EVENT_STAGE, b"timer delivery failed");
         }
         emit_info(b"TimerProgressVerified");
+    }
+
+    // --- WP-04: Physical Memory Manager initialization ---
+    // SAFETY: Single-core Kernel; disable maskable interrupts before terminal halt/PMM init.
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    let Some(contract) = ferrum_kernel::boot::published_contract() else {
+        emit_fatal_and_halt(EVENT_STAGE, b"pmm missing boot contract");
+    };
+    let Ok(pmm_stats) = KERNEL_PMM.init_from_contract(contract) else {
+        emit_fatal_and_halt(EVENT_STAGE, b"pmm init failed");
+    };
+    if pmm_stats.total_admitted_frames == 0 {
+        emit_fatal_and_halt(EVENT_STAGE, b"pmm zero usable frames");
+    }
+    if INIT_STATE.advance(InitState::PmmReady).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"pmm state failed");
+    }
+    emit_pmm_ready(pmm_stats.total_admitted_frames, pmm_stats.free_frames);
+
+    #[cfg(feature = "test-wp04-pmm")]
+    {
+        use ferrum_kernel::boot::MemoryClass;
+        use ferrum_kernel::pmm::PmmError;
+
+        let ok = KERNEL_PMM.with_allocator(|pmm| {
+            let h1 = pmm.allocate_frames(1, 1).ok()?;
+            let h2 = pmm.allocate_frames(4, 4).ok()?;
+            if h1.start_phys() % 4096 != 0 || h2.start_phys() % 16384 != 0 {
+                return None;
+            }
+            if !(h1.range().end() <= h2.range().start() || h2.range().end() <= h1.range().start()) {
+                return None;
+            }
+            // Verify allocated ranges lie inside admitted Usable regions of BootContract.
+            let in_usable = |r: ferrum_kernel::boot::PhysRange| {
+                (0..contract.memory_map.len()).any(|idx| {
+                    contract.memory_map.get(idx).is_some_and(|reg| {
+                        reg.class == MemoryClass::Usable
+                            && reg.overlay_mask == 0
+                            && r.start() >= reg.range.start()
+                            && r.end() <= reg.range.end()
+                    })
+                })
+            };
+            if !in_usable(h1.range()) || !in_usable(h2.range()) {
+                return None;
+            }
+            let st = pmm.stats();
+            if st.allocated_frames != 5 || st.free_frames != st.total_admitted_frames - 5 {
+                return None;
+            }
+            if pmm.allocate_frames(0, 1) != Err(PmmError::ZeroFrameCount) {
+                return None;
+            }
+            if pmm.allocate_frames(st.total_admitted_frames + 1, 1)
+                != Err(PmmError::FragmentedOrExhausted)
+            {
+                return None;
+            }
+            // Controlled HHDM write/read verification on allocated frame h1 when HHDM <4GiB holds.
+            if let Some(hhdm) = contract.hhdm_offset
+                && h1.range().end() <= 0x1_0000_0000
+                && let Some(vaddr) = hhdm.checked_add(h1.start_phys())
+                && vaddr >= 0xFFFF_8000_0000_0000
+            {
+                let ptr = vaddr as *mut u64;
+                // SAFETY: `h1` is an exclusively allocated Usable RAM frame <4GiB mapped by Limine HHDM.
+                unsafe {
+                    core::ptr::write_volatile(ptr, 0xF344_504D_4D5F_3034u64);
+                    if core::ptr::read_volatile(ptr) != 0xF344_504D_4D5F_3034u64 {
+                        return None;
+                    }
+                }
+            }
+            pmm.rollback_unpublished(h1).ok()?;
+            pmm.rollback_unpublished(h2).ok()?;
+            let after = pmm.stats();
+            if after.allocated_frames != 0 || after.free_frames != after.total_admitted_frames {
+                return None;
+            }
+            Some(())
+        });
+        if matches!(ok, Ok(Some(()))) {
+            emit_info(b"Wp04PmmVerified");
+        } else {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp04 pmm runtime test failed");
+        }
     }
 
     #[allow(unreachable_code)]

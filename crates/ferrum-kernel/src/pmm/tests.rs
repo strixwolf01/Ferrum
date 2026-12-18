@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Host tests for WP-04 Physical Memory Manager (`AC-03`: `MEM-001`, `MEM-007`, `MEM-008`, `MEM-009`).
+
+extern crate std;
+use std::boxed::Box;
+use std::vec::Vec;
+
+use crate::boot::{
+    BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+    PhysAddrWidth, PhysRange, RawMemoryRegion, ReservationKind, ReservationOverlay,
+    normalize_memory_map_into,
+};
+use crate::pmm::{
+    FRAME_SIZE, MAX_ALLOCATED_EXTENTS, MAX_FREE_EXTENTS, PmmAllocator, PmmError, PmmSlot,
+    ReclaimOutcome, ReclamationEvidence,
+};
+
+fn build_test_contract(
+    raw: &[RawMemoryRegion],
+    overlays: &[ReservationOverlay],
+) -> Box<BootContract> {
+    let width = PhysAddrWidth::new(36).unwrap();
+    let mut uninit = Box::<BootContract>::new_uninit();
+    // SAFETY: `uninit.as_mut_ptr()` is valid and aligned for `BootContract`.
+    unsafe {
+        BootContract::init_empty_at(uninit.as_mut_ptr());
+    }
+    // SAFETY: `init_empty_at` initializes every field of `BootContract`.
+    let mut contract = unsafe { uninit.assume_init() };
+    contract.phys_addr_width = width;
+    contract.bootloader = BootloaderInfo {
+        name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+        version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+        protocol_revision: 3,
+    };
+    contract.kernel_image = KernelImageInfo {
+        phys_range: PhysRange::from_base_len(0x20_0000, 0x10_000, width).unwrap(),
+        virtual_base: 0xFFFF_FFFF_8000_0000,
+    };
+    let mut diags = contract.diagnostics;
+    normalize_memory_map_into(raw, overlays, width, &mut diags, &mut contract.memory_map).unwrap();
+    contract.diagnostics = diags;
+    contract
+}
+
+#[test]
+fn pmm_mem001_admission_excludes_non_usable_gaps_and_partial_frames() {
+    let w = PhysAddrWidth::new(36).unwrap();
+    let raw = [
+        // Unaligned Usable [0x1000..0x6500): inward aligns to [0x1000..0x6000) = 5 frames.
+        RawMemoryRegion {
+            range: PhysRange::new(0x1000, 0x6500, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        // Sub-page Usable [0x8200..0x8E00): inward aligns to empty -> 0 frames.
+        RawMemoryRegion {
+            range: PhysRange::new(0x8200, 0x8E00, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        // Reclaimable, Reserved, Device, Unknown must be excluded.
+        RawMemoryRegion {
+            range: PhysRange::new(0x10_000, 0x20_000, w).unwrap(),
+            class: MemoryClass::BootloaderReclaimable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::new(0x20_000, 0x30_000, w).unwrap(),
+            class: MemoryClass::FirmwareReclaimable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::new(0x30_000, 0x40_000, w).unwrap(),
+            class: MemoryClass::Reserved,
+        },
+        RawMemoryRegion {
+            range: PhysRange::new(0x40_000, 0x50_000, w).unwrap(),
+            class: MemoryClass::Device,
+        },
+        RawMemoryRegion {
+            range: PhysRange::new(0x50_000, 0x60_000, w).unwrap(),
+            class: MemoryClass::Unknown,
+        },
+        // Second disjoint usable range [0x100_000..0x110_000): 16 frames.
+        RawMemoryRegion {
+            range: PhysRange::new(0x100_000, 0x110_000, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+    ];
+    let overlays = [ReservationOverlay {
+        range: PhysRange::new(0x102_000, 0x104_000, w).unwrap(),
+        kind: ReservationKind::KernelImage,
+    }];
+    let contract = build_test_contract(&raw, &overlays);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    let stats = pmm.init_from_boot_contract(&contract).unwrap();
+
+    // 5 frames from first + (16 - 2 reserved kernel frames) = 19 frames.
+    assert_eq!(stats.total_admitted_frames, 19);
+    assert_eq!(stats.free_frames, 19);
+    assert_eq!(stats.allocated_frames, 0);
+    assert!(pmm.verify_accounting().is_ok());
+
+    // Verify no allocation overlaps reserved kernel range [0x102_000..0x104_000).
+    let mut handles = Vec::new();
+    while let Ok(h) = pmm.allocate_frames(1, 1) {
+        assert!(
+            h.range().end() <= 0x102_000 || h.range().start() >= 0x104_000,
+            "allocated inside reserved kernel overlay: {:?}",
+            h.range()
+        );
+        handles.push(h);
+    }
+    assert_eq!(handles.len(), 19);
+    assert_eq!(pmm.stats().free_frames, 0);
+    assert_eq!(pmm.stats().allocated_frames, 19);
+}
+
+#[test]
+fn pmm_alignment_fragmentation_and_invalid_requests() {
+    let w = PhysAddrWidth::new(36).unwrap();
+    let contract = build_test_contract(
+        &[RawMemoryRegion {
+            range: PhysRange::new(0x10_000, 0x20_000, w).unwrap(), // 16 frames
+            class: MemoryClass::Usable,
+        }],
+        &[],
+    );
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+
+    assert_eq!(pmm.allocate_frames(0, 1), Err(PmmError::ZeroFrameCount));
+    assert_eq!(pmm.allocate_frames(1, 0), Err(PmmError::InvalidAlignment));
+    assert_eq!(pmm.allocate_frames(1, 3), Err(PmmError::InvalidAlignment));
+    assert_eq!(
+        pmm.allocate_frames(u64::MAX, 1),
+        Err(PmmError::ArithmeticOverflow)
+    );
+
+    // 4-frame alignment (16 KiB = 0x4000) -> 0x10_000..0x14_000..0x18_000..
+    let h1 = pmm.allocate_frames(1, 1).unwrap();
+    assert_eq!(h1.start_phys(), 0x10_000);
+    let h2 = pmm.allocate_frames(4, 4).unwrap();
+    assert_eq!(h2.start_phys(), 0x14_000);
+    assert_eq!(h2.align_bytes(), 4 * FRAME_SIZE);
+
+    // Remaining: [0x11_000..0x14_000) (3 frames) and [0x18_000..0x20_000) (8 frames).
+    // Request 9 contiguous frames -> fragmentation failure, accounting unchanged.
+    assert_eq!(
+        pmm.allocate_frames(9, 1),
+        Err(PmmError::FragmentedOrExhausted)
+    );
+    assert_eq!(pmm.stats().allocated_frames, 5);
+    assert_eq!(pmm.stats().free_frames, 11);
+}
+
+#[test]
+fn pmm_mem007_mem008_identity_generations_rollback_and_quarantine() {
+    let w = PhysAddrWidth::new(36).unwrap();
+    let contract = build_test_contract(
+        &[RawMemoryRegion {
+            range: PhysRange::new(0x10_000, 0x18_000, w).unwrap(),
+            class: MemoryClass::Usable,
+        }],
+        &[],
+    );
+    let mut pmm1 = Box::new(PmmAllocator::uninit());
+    let mut pmm2 = Box::new(PmmAllocator::uninit());
+    pmm1.init_from_boot_contract(&contract).unwrap();
+    pmm2.init_from_boot_contract(&contract).unwrap();
+
+    let h1 = pmm1.allocate_frames(2, 1).unwrap();
+    assert_eq!(pmm2.mark_published(&h1), Err(PmmError::ForeignAllocator));
+
+    // Unpublished rollback succeeds.
+    assert!(pmm1.rollback_unpublished(h1).is_ok());
+    assert_eq!(pmm1.stats().free_frames, 8);
+
+    // Published extent cannot be rolled back as unpublished.
+    let h2 = pmm1.allocate_frames(2, 1).unwrap();
+    assert!(pmm1.mark_published(&h2).is_ok());
+    assert!(pmm1.pin(&h2).is_ok());
+    // Incomplete evidence -> quarantined (MEM-008), never returned to free!
+    assert_eq!(
+        pmm1.reclaim_or_quarantine(h2, ReclamationEvidence::uncertain()),
+        Ok(ReclaimOutcome::Quarantined)
+    );
+    assert_eq!(pmm1.stats().quarantined_frames, 2);
+    assert_eq!(pmm1.stats().free_frames, 6);
+
+    // Published extent without pins + proven complete evidence -> Freed + coalesced.
+    let h3 = pmm1.allocate_frames(2, 1).unwrap();
+    assert!(pmm1.mark_published(&h3).is_ok());
+    assert_eq!(
+        pmm1.reclaim_or_quarantine(h3, ReclamationEvidence::proven_complete()),
+        Ok(ReclaimOutcome::Freed)
+    );
+    assert_eq!(pmm1.stats().free_frames, 6);
+
+    // Generation wrap retires the slot permanently.
+    // Force an empty slot (slot 3) to u32::MAX, allocate into it, and reclaim.
+    let h4_pre = pmm1.allocate_frames(1, 1).unwrap();
+    let idx = h4_pre.slot_idx() as usize;
+    pmm1.rollback_unpublished(h4_pre).unwrap();
+    pmm1.force_slot_max_generation(idx);
+    let h4 = pmm1.allocate_frames(1, 1).unwrap();
+    assert_eq!(h4.slot_idx() as usize, idx);
+    assert_eq!(
+        pmm1.reclaim_or_quarantine(h4, ReclamationEvidence::proven_complete()),
+        Ok(ReclaimOutcome::Freed)
+    );
+    assert!(pmm1.slot_is_retired(idx));
+}
+
+#[test]
+fn pmm_metadata_exhaustion_and_property_invariants() {
+    let w = PhysAddrWidth::new(36).unwrap();
+    let mut raw = Vec::new();
+    // Create 1025 disjoint 1-frame usable regions (exceeds MAX_FREE_EXTENTS = 1024).
+    for i in 0..(MAX_FREE_EXTENTS + 1) {
+        let base = 0x100_000 + (i as u64) * 0x2000;
+        raw.push(RawMemoryRegion {
+            range: PhysRange::from_base_len(base, FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        });
+    }
+    // NormalizedMemoryMap has MAX_NORMALIZED_REGIONS = 1024, so use 512 raw regions in 1 contract
+    // and test slot exhaustion at MAX_ALLOCATED_EXTENTS = 1024 instead.
+    raw.truncate(1);
+    raw[0] = RawMemoryRegion {
+        range: PhysRange::from_base_len(
+            0x100_000,
+            (MAX_ALLOCATED_EXTENTS as u64 + 10) * FRAME_SIZE,
+            w,
+        )
+        .unwrap(),
+        class: MemoryClass::Usable,
+    };
+    let contract = build_test_contract(&raw, &[]);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..MAX_ALLOCATED_EXTENTS {
+        handles.push(pmm.allocate_frames(1, 1).unwrap());
+    }
+    assert_eq!(pmm.allocate_frames(1, 1), Err(PmmError::MetadataExhausted));
+
+    // Verify all allocated extents are disjoint, aligned, and accounting reconciles.
+    for pair in handles.windows(2) {
+        assert!(pair[0].range().end() <= pair[1].range().start());
+        assert_eq!(pair[0].start_phys() % FRAME_SIZE, 0);
+    }
+    assert!(pmm.verify_accounting().is_ok());
+
+    // Roll back every other handle and verify free extents remain sorted & coalesced.
+    let mut kept = Vec::new();
+    for (idx, h) in handles.into_iter().enumerate() {
+        if idx % 2 == 0 {
+            pmm.rollback_unpublished(h).unwrap();
+        } else {
+            kept.push(h);
+        }
+    }
+    let (exts, len) = pmm.free_extents_snapshot();
+    assert!(len > 1);
+    for i in 0..len - 1 {
+        assert!(exts[i].end_frame().unwrap() < exts[i + 1].start_frame);
+    }
+    assert!(pmm.verify_accounting().is_ok());
+
+    // PmmSlot initializes in place safely.
+    let slot = Box::new(PmmSlot::new());
+    assert!(!slot.is_ready());
+    let stats = slot.init_from_contract(&contract).unwrap();
+    assert!(slot.is_ready());
+    assert_eq!(
+        stats.total_admitted_frames,
+        MAX_ALLOCATED_EXTENTS as u64 + 10
+    );
+    assert_eq!(
+        slot.init_from_contract(&contract),
+        Err(PmmError::AlreadyInitialized)
+    );
+    let _ = kept;
+}

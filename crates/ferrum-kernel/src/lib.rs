@@ -11,4 +11,5 @@ pub mod boot;
 pub mod diag;
 pub mod init_state;
 pub mod irq;
+pub mod pmm;
 pub mod time;
