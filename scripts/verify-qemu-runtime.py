@@ -244,7 +244,7 @@ def main() -> None:
     log_dir = REPO_ROOT / "target" / "uefi"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normal UEFI boot -> ExceptionReady + NMI on IST2
+    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 TimerProgressVerified + NMI on IST2
     esp, syms = build_image("kernel-image")
     boot_log = log_dir / "boot-serial.log"
     boot_log.unlink(missing_ok=True)
@@ -252,7 +252,7 @@ def main() -> None:
         esp,
         ovmf,
         boot_log,
-        "[INFO] ExceptionReady",
+        "[INFO] TimerProgressVerified",
         syms,
         "__entry_stack_bottom",
         "__entry_stack_top",
@@ -266,6 +266,13 @@ def main() -> None:
         "[INFO] BootContractValidated",
         "[INFO] ArchitectureInitialized",
         "[INFO] ExceptionReady",
+        "[INFO] InterruptControllerReady",
+        "[INFO] TimerReady",
+        "[INFO] InterruptsActive",
+        "[INFO] TimerTick tick=1 ns=",
+        "[INFO] TimerTick tick=2 ns=",
+        "[INFO] TimerTick tick=3 ns=",
+        "[INFO] TimerProgressVerified",
     ]
     pos = -1
     for marker in expected_markers:
@@ -273,12 +280,17 @@ def main() -> None:
         if idx <= pos:
             raise SystemExit(f"Missing or out-of-order marker '{marker}' in:\n{text}")
         pos = idx
+    ticks_ns = [int(m) for m in re.findall(r"\[INFO\] TimerTick tick=\d+ ns=(\d+)", text)]
+    if len(ticks_ns) < 3 or not (0 < ticks_ns[0] < ticks_ns[1] < ticks_ns[2]):
+        raise SystemExit(f"Non-monotonic or missing timer tick timestamps: {ticks_ns}\n{text}")
     if "[FATAL]" in text:
         raise SystemExit(f"Unexpected [FATAL] marker in normal boot:\n{text}")
     if text.count("BdsDxe: loading") > 1:
         raise SystemExit(f"Unexpected guest reboot detected:\n{text}")
 
-    print(f"Normal boot OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} (EntryStack, cli;hlt;jmp signature) IF=0")
+    print(
+        f"Normal boot + WP-03 timer OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} ns={ticks_ns[:3]} (EntryStack, cli;hlt;jmp signature) IF=0"
+    )
     print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} (IST2, cli;hlt;jmp signature) IF=0")
 
     # 2. Controlled exception configurations
@@ -303,6 +315,27 @@ def main() -> None:
             "df.log",
             "__df_ist_bottom",
             "__df_ist_top",
+        ),
+        (
+            "test-wp03-queue-overflow",
+            "[INFO] DeferredOverflowVerified",
+            "wp03-overflow.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-wp03-storm",
+            "[INFO] StormContained",
+            "wp03-storm.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-wp03-timer-fail",
+            "[FATAL] timer delivery failed",
+            "wp03-timer-fail.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
         ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:

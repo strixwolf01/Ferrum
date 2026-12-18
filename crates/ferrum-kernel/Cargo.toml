@@ -15,6 +15,9 @@ kernel-image = []
 test-fault-ud2 = ["kernel-image"]
 test-fault-gp = ["kernel-image"]
 test-fault-df = ["kernel-image"]
+test-wp03-queue-overflow = ["kernel-image"]
+test-wp03-storm = ["kernel-image"]
+test-wp03-timer-fail = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

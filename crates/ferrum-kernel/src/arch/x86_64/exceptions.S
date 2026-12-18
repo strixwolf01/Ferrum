@@ -31,6 +31,17 @@ _isr_stub_\vec:
 .size _isr_stub_\vec, .-_isr_stub_\vec
 .endm
 
+.macro ISR_IRQ vec
+.balign 16
+.global _isr_stub_\vec
+.type _isr_stub_\vec,@function
+_isr_stub_\vec:
+    push 0
+    push \vec
+    jmp _irq_common
+.size _isr_stub_\vec, .-_isr_stub_\vec
+.endm
+
 .balign 16
 .global _isr_stub_2
 .type _isr_stub_2,@function
@@ -72,7 +83,11 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
-.irp hi, 2,3,4,5,6,7,8,9,a,b,c,d,e,f
+.irp lo, 0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f
+ISR_IRQ 0x2\lo
+.endr
+
+.irp hi, 3,4,5,6,7,8,9,a,b,c,d,e,f
 .irp lo, 0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f
 ISR_NOERR 0x\hi\lo
 .endr
@@ -131,6 +146,47 @@ _nmi_entry:
     cli
     hlt
     jmp .Lnmi_halt
+
+.balign 16
+_irq_common:
+    cld
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    mov rbp, rsp
+    and rsp, -16
+    call ferrum_irq_dispatch
+    mov rsp, rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
 
 .section .rodata.idt_stubs,"a",@progbits
 .balign 8

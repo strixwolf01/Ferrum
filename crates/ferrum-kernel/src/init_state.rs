@@ -13,6 +13,9 @@ pub enum InitState {
     BootContractValidated = 2,
     ArchitectureInitialized = 3,
     ExceptionReady = 4,
+    InterruptControllerReady = 5,
+    TimerReady = 6,
+    InterruptsActive = 7,
 }
 
 impl InitState {
@@ -22,7 +25,10 @@ impl InitState {
             1 => Self::EntryStabilized,
             2 => Self::BootContractValidated,
             3 => Self::ArchitectureInitialized,
-            _ => Self::ExceptionReady,
+            4 => Self::ExceptionReady,
+            5 => Self::InterruptControllerReady,
+            6 => Self::TimerReady,
+            _ => Self::InterruptsActive,
         }
     }
 }
@@ -57,7 +63,11 @@ impl InitStateMachine {
     }
 
     pub fn is_exception_ready(&self) -> bool {
-        !self.is_failed() && self.current() == InitState::ExceptionReady
+        !self.is_failed() && (self.current() as u8) >= (InitState::ExceptionReady as u8)
+    }
+
+    pub fn is_interrupts_active(&self) -> bool {
+        !self.is_failed() && self.current() == InitState::InterruptsActive
     }
 
     /// Advances exactly one step forward; rejects skips, regressions, and

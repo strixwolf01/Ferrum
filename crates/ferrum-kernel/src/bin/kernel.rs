@@ -41,12 +41,20 @@ use ferrum_kernel::diag::buffer::{
 };
 use ferrum_kernel::diag::serial::{COM1_PORT, Com1, X86PortIo};
 use ferrum_kernel::init_state::{INIT_STATE, InitState};
+use ferrum_kernel::irq::deferred::{DEFERRED_QUEUE, DeferredKind, DeferredWorkItem};
+use ferrum_kernel::irq::pic::{DualPic, X86PicIo};
+use ferrum_kernel::irq::storm::{STORM_DETECTOR, StormAction};
+use ferrum_kernel::irq::{IrqSource, VECTOR_TABLE, VectorTable};
+use ferrum_kernel::time::clock::{MONOTONIC_CLOCK, MonotonicInstant};
+use ferrum_kernel::time::pit::{PIT_DEFAULT_HZ, PitTimer, X86PitIo};
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
 core::arch::global_asm!(include_str!("../arch/x86_64/exceptions.S"));
 
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
 static mut EARLY_COM1: Com1<X86PortIo> = Com1::new(X86PortIo, COM1_PORT);
+static mut EARLY_PIC: DualPic<X86PicIo> = DualPic::new(X86PicIo);
+static EARLY_PIT: PitTimer<X86PitIo> = PitTimer::new(X86PitIo);
 
 fn terminal_halt() -> ! {
     loop {
@@ -98,6 +106,97 @@ pub extern "C" fn ferrum_exception_fatal(
         msg[28 + i] = HEX[nibble];
     }
     emit_fatal_and_halt(EVENT_EXCEPTION, &msg);
+}
+
+fn format_u64_dec(mut v: u64, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    if v == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    while v > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    let out_len = n.min(buf.len());
+    for i in 0..out_len {
+        buf[i] = tmp[n - 1 - i];
+    }
+    out_len
+}
+
+fn emit_timer_tick(tick: u64, ns: u64) {
+    let mut msg = [0u8; 64];
+    let prefix = b"TimerTick tick=";
+    msg[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    pos += format_u64_dec(tick, &mut msg[pos..]);
+    let mid = b" ns=";
+    msg[pos..pos + mid.len()].copy_from_slice(mid);
+    pos += mid.len();
+    pos += format_u64_dec(ns, &mut msg[pos..]);
+    emit_info(&msg[..pos]);
+}
+
+/// Bounded, non-blocking external IRQ dispatcher called by `_irq_common` (`IF=0`).
+/// Never allocates, never acquires ordinary locks, and never writes to COM1.
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_irq_dispatch(frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame) {
+    let vec = (frame.vector & 0xff) as u8;
+    let Some(irq) = VectorTable::vector_to_pic_irq(vec) else {
+        return;
+    };
+    // SAFETY: Single-core Kernel (`IF=0` inside Interrupt Gate); `EARLY_PIC` was initialized before `sti`.
+    let pic = unsafe { &mut *core::ptr::addr_of_mut!(EARLY_PIC) };
+
+    if pic.check_spurious(irq) {
+        let _ = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem {
+            kind: DeferredKind::SpuriousIrq,
+            irq,
+            tick: 0,
+            timestamp_ns: MONOTONIC_CLOCK.now().as_nanos(),
+            detail: vec as u64,
+        });
+        return;
+    }
+
+    if VECTOR_TABLE.owner_of_irq(irq) == IrqSource::TimerTick {
+        match STORM_DETECTOR.record_irq(irq) {
+            StormAction::ContainSource(line) => {
+                let _ = pic.mask_irq(line);
+                let _ = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem {
+                    kind: DeferredKind::StormContained,
+                    irq: line,
+                    tick: MONOTONIC_CLOCK.ticks(),
+                    timestamp_ns: MONOTONIC_CLOCK.now().as_nanos(),
+                    detail: 0,
+                });
+                pic.send_eoi(irq);
+                return;
+            }
+            StormAction::AlreadyContained => {
+                pic.send_eoi(irq);
+                return;
+            }
+            StormAction::Allow => {}
+        }
+
+        let (tick, ns) = MONOTONIC_CLOCK.advance_tick();
+        let _ = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem {
+            kind: DeferredKind::TimerTick,
+            irq,
+            tick,
+            timestamp_ns: ns,
+            detail: 0,
+        });
+    }
+
+    pic.send_eoi(irq);
 }
 
 #[unsafe(no_mangle)]
@@ -181,6 +280,138 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     // SAFETY: Controlled QEMU test-only #DF injection by setting unmapped RSP then ud2.
     unsafe {
         core::arch::asm!("mov rsp, 0", "ud2", options(noreturn));
+    }
+
+    // --- WP-03: Interrupt Controller, Timer, Deferred Work, and Activation ---
+    if VECTOR_TABLE.bind_pic_irq(0, IrqSource::TimerTick).is_err()
+        || VECTOR_TABLE
+            .bind_pic_irq(7, IrqSource::SpuriousMaster)
+            .is_err()
+        || VECTOR_TABLE
+            .bind_pic_irq(15, IrqSource::SpuriousSlave)
+            .is_err()
+    {
+        emit_fatal_and_halt(EVENT_STAGE, b"irq vector bind failed");
+    }
+    // SAFETY: Single-core boot (`IF=0`), initialize and mask 8259A PIC before enabling IRQs.
+    if unsafe { (*core::ptr::addr_of_mut!(EARLY_PIC)).init_and_mask_all() }.is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"pic init failed");
+    }
+    if INIT_STATE
+        .advance(InitState::InterruptControllerReady)
+        .is_err()
+    {
+        emit_fatal_and_halt(EVENT_STAGE, b"pic state failed");
+    }
+    emit_info(b"InterruptControllerReady");
+
+    let Ok(ns_per_tick) = EARLY_PIT.init_periodic(PIT_DEFAULT_HZ) else {
+        emit_fatal_and_halt(EVENT_STAGE, b"pit init failed");
+    };
+    MONOTONIC_CLOCK.configure_ns_per_tick(ns_per_tick);
+    if INIT_STATE.advance(InitState::TimerReady).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"timer state failed");
+    }
+    emit_info(b"TimerReady");
+
+    #[cfg(feature = "test-wp03-queue-overflow")]
+    {
+        use ferrum_kernel::irq::deferred::{DEFERRED_QUEUE_CAP, DeferredQueueError};
+        for i in 0..DEFERRED_QUEUE_CAP {
+            let _ = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem {
+                kind: DeferredKind::TimerTick,
+                irq: 0,
+                tick: (i + 1) as u64,
+                timestamp_ns: 0,
+                detail: 0,
+            });
+        }
+        let ovf = DEFERRED_QUEUE.enqueue_from_irq(DeferredWorkItem::empty());
+        if ovf == Err(DeferredQueueError::Full) && DEFERRED_QUEUE.overflow_count() == 1 {
+            while DEFERRED_QUEUE.drain_one().is_some() {}
+            emit_info(b"DeferredOverflowVerified");
+        } else {
+            emit_fatal_and_halt(EVENT_STAGE, b"deferred overflow check failed");
+        }
+    }
+
+    #[cfg(not(feature = "test-wp03-timer-fail"))]
+    // SAFETY: Single-core boot (`IF=0`); IDT + PIC + PIT are validated, unmask IRQ0 only.
+    if unsafe { (*core::ptr::addr_of_mut!(EARLY_PIC)).unmask_irq(0) }.is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"pic unmask irq0 failed");
+    }
+
+    if INIT_STATE.advance(InitState::InterruptsActive).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"interrupts active state failed");
+    }
+    emit_info(b"InterruptsActive");
+
+    // Controlled IF activation only after InterruptsActive is published.
+    // SAFETY: Final 256-entry IDT, masked PIC except IRQ0, and PIT are all active.
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+
+    #[cfg(feature = "test-wp03-storm")]
+    {
+        // Trigger storm containment on IRQ0 by draining without calling record_drain_progress
+        // (or waiting for >32 consecutive ticks) until StormDetector masks IRQ0.
+        let mut storm_seen = false;
+        for _ in 0..2_000_000 {
+            if let Some(item) = DEFERRED_QUEUE.drain_one()
+                && item.kind == DeferredKind::StormContained
+            {
+                storm_seen = true;
+                break;
+            }
+            // SAFETY: IF=1, wait for next timer interrupt.
+            unsafe {
+                core::arch::asm!("hlt", options(nomem, nostack));
+            }
+        }
+        if storm_seen && STORM_DETECTOR.is_contained(0) {
+            emit_info(b"StormContained");
+        } else {
+            emit_fatal_and_halt(EVENT_STAGE, b"storm containment failed");
+        }
+    }
+
+    #[cfg(not(feature = "test-wp03-storm"))]
+    {
+        let mut drained_ticks = 0u64;
+        let mut prev_ns = MonotonicInstant::ZERO;
+        let budget: usize = if cfg!(feature = "test-wp03-timer-fail") {
+            500
+        } else {
+            2_000_000
+        };
+        for _ in 0..budget {
+            while let Some(item) = DEFERRED_QUEUE.drain_one() {
+                if item.kind == DeferredKind::TimerTick {
+                    STORM_DETECTOR.record_drain_progress(item.irq);
+                    emit_timer_tick(item.tick, item.timestamp_ns);
+                    let cur = MONOTONIC_CLOCK.now();
+                    if cur <= prev_ns {
+                        emit_fatal_and_halt(EVENT_STAGE, b"monotonic clock did not advance");
+                    }
+                    prev_ns = cur;
+                    drained_ticks += 1;
+                }
+            }
+            if drained_ticks >= 3 {
+                break;
+            }
+            if !cfg!(feature = "test-wp03-timer-fail") {
+                // SAFETY: IF=1; halt until next timer interrupt wakes CPU.
+                unsafe {
+                    core::arch::asm!("hlt", options(nomem, nostack));
+                }
+            }
+        }
+        if drained_ticks == 0 {
+            emit_fatal_and_halt(EVENT_STAGE, b"timer delivery failed");
+        }
+        emit_info(b"TimerProgressVerified");
     }
 
     #[allow(unreachable_code)]
