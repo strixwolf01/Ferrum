@@ -252,7 +252,7 @@ def main() -> None:
     log_dir = REPO_ROOT / "target" / "uefi"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 TimerProgressVerified -> WP-04 PmmReady + NMI on IST2
+    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 -> WP-04 PmmReady -> WP-05 VmmReady + NMI on IST2
     esp, syms = build_image("kernel-image")
     boot_log = log_dir / "boot-serial.log"
     boot_log.unlink(missing_ok=True)
@@ -260,7 +260,7 @@ def main() -> None:
         esp,
         ovmf,
         boot_log,
-        "[INFO] PmmReady frames=",
+        "[INFO] VmmReady",
         syms,
         "__entry_stack_bottom",
         "__entry_stack_top",
@@ -282,6 +282,7 @@ def main() -> None:
         "[INFO] TimerTick tick=3 ns=",
         "[INFO] TimerProgressVerified",
         "[INFO] PmmReady frames=",
+        "[INFO] VmmReady",
     ]
     pos = -1
     for marker in expected_markers:
@@ -353,6 +354,20 @@ def main() -> None:
             "test-wp04-pmm",
             "[INFO] Wp04PmmVerified",
             "wp04-pmm.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-wp05-vmm",
+            "[INFO] Wp05VmmVerified",
+            "wp05-vmm.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-wp05-pf",
+            "[FATAL] page fault class=NotPresent vec=014 err=00000000",
+            "wp05-pf.log",
             "__entry_stack_bottom",
             "__entry_stack_top",
         ),

@@ -163,6 +163,27 @@ impl ReclamationEvidence {
         }
     }
 
+    /// Crate-internal trusted constructor for VMM teardown (`WP-05`, `MEM-007`).
+    ///
+    /// Caller (`vmm`) must only set flags to `true` after:
+    /// 1. Mapping admission is closed and PTEs are removed (`unmapped`),
+    /// 2. Local TLB invalidation (`invlpg` or CR3 flush) completed (`tlb_invalidated`),
+    /// 3. Mapping references/pins are released (`pins_released`),
+    /// 4. No untrusted DMA authority has been granted (`dma_quiescent`).
+    pub(crate) const fn from_trusted_vmm_teardown(
+        unmapped: bool,
+        tlb_invalidated: bool,
+        pins_released: bool,
+        dma_quiescent: bool,
+    ) -> Self {
+        Self {
+            unmapped,
+            tlb_invalidated,
+            pins_released,
+            dma_quiescent,
+        }
+    }
+
     pub const fn is_complete(self) -> bool {
         self.unmapped && self.tlb_invalidated && self.pins_released && self.dma_quiescent
     }

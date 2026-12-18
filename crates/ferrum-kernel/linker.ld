@@ -18,15 +18,21 @@ SECTIONS
 
     .text ALIGN(0x1000) :
     {
+        __text_start = .;
         KEEP(*(.text.entry))
         . = ALIGN(0x1000);
         KEEP(*(.text.early_exception))
         *(.text .text.*)
+        . = ALIGN(0x1000);
+        __text_end = .;
     } :text
 
     .rodata ALIGN(0x1000) :
     {
+        __rodata_start = .;
         *(.rodata .rodata.*)
+        . = ALIGN(0x1000);
+        __rodata_end = .;
     } :rodata
 
     /*
@@ -35,6 +41,7 @@ SECTIONS
      */
     .requests ALIGN(0x1000) :
     {
+        __data_start = .;
         KEEP(*(.requests_start_marker))
         KEEP(*(.requests))
         KEEP(*(.requests_end_marker))

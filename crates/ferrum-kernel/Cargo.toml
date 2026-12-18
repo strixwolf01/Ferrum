@@ -19,6 +19,8 @@ test-wp03-queue-overflow = ["kernel-image"]
 test-wp03-storm = ["kernel-image"]
 test-wp03-timer-fail = ["kernel-image"]
 test-wp04-pmm = ["kernel-image"]
+test-wp05-vmm = ["kernel-image"]
+test-wp05-pf = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

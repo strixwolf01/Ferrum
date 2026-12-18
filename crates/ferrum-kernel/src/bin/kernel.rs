@@ -48,6 +48,9 @@ use ferrum_kernel::irq::{IrqSource, VECTOR_TABLE, VectorTable};
 use ferrum_kernel::pmm::KERNEL_PMM;
 use ferrum_kernel::time::clock::{MONOTONIC_CLOCK, MonotonicInstant};
 use ferrum_kernel::time::pit::{PIT_DEFAULT_HZ, PitTimer, X86PitIo};
+use ferrum_kernel::vmm::fault::{PageFaultClass, classify_page_fault, read_cr2};
+use ferrum_kernel::vmm::paging::X86Tlb;
+use ferrum_kernel::vmm::{HhdmPageAccessor, KERNEL_VMM, KernelLayoutInfo, VirtRange};
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
 core::arch::global_asm!(include_str!("../arch/x86_64/exceptions.S"));
@@ -95,6 +98,33 @@ fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
 pub extern "C" fn ferrum_exception_fatal(
     frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
 ) -> ! {
+    if frame.vector == 14 {
+        let info = classify_page_fault(frame.error_code, read_cr2());
+        let cls: &[u8] = match info.class {
+            PageFaultClass::NotPresent => b"NotPresent",
+            PageFaultClass::ProtectionViolation => b"Protection",
+            PageFaultClass::ReservedBitViolation => b"ReservedBit",
+            PageFaultClass::NonCanonicalAccess => b"NonCanonical",
+            PageFaultClass::UnsupportedUserMapping => b"UserMapping",
+        };
+        let mut msg = [0u8; 64];
+        let p = b"page fault class=";
+        msg[..p.len()].copy_from_slice(p);
+        let mut pos = p.len();
+        msg[pos..pos + cls.len()].copy_from_slice(cls);
+        pos += cls.len();
+        let mid = b" vec=014 err=";
+        msg[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        let err = frame.error_code as u32;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for i in 0..8 {
+            msg[pos + i] = HEX[((err >> ((7 - i) * 4)) & 0xf) as usize];
+        }
+        pos += 8;
+        emit_fatal_and_halt(EVENT_EXCEPTION, &msg[..pos]);
+    }
+
     let mut msg = *b"fatal exception vec=000 err=00000000";
     let v = (frame.vector & 0xff) as u8;
     msg[20] = b'0' + (v / 100);
@@ -249,9 +279,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     }
     emit_info(b"BootContractValidated");
 
-    if ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu().is_err() {
+    let Ok(cpu_caps) = ferrum_kernel::arch::x86_64::cpu::probe_and_validate_cpu() else {
         emit_fatal_and_halt(EVENT_STAGE, b"cpu validation failed");
-    }
+    };
     if ferrum_kernel::arch::x86_64::gdt_tss::validate_kernel_gdt_and_tss().is_err() {
         emit_fatal_and_halt(EVENT_STAGE, b"gdt/tss validation failed");
     }
@@ -447,12 +477,204 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     }
     emit_pmm_ready(pmm_stats.total_admitted_frames, pmm_stats.free_frames);
 
+    // --- WP-05: Kernel-owned root Page Table, CR3 activation, and VMM ---
+    unsafe extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+        static __rodata_start: u8;
+        static __rodata_end: u8;
+        static __data_start: u8;
+        static __kernel_image_end: u8;
+    }
+    let Some(hhdm_offset) = contract.hhdm_offset else {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm missing hhdm");
+    };
+    let t_start = core::ptr::addr_of!(__text_start) as u64;
+    let t_end = core::ptr::addr_of!(__text_end) as u64;
+    let r_start = core::ptr::addr_of!(__rodata_start) as u64;
+    let r_end = core::ptr::addr_of!(__rodata_end) as u64;
+    let d_start = core::ptr::addr_of!(__data_start) as u64;
+    let d_end = core::ptr::addr_of!(__kernel_image_end) as u64;
+    let Ok(text_vr) = VirtRange::from_base_pages(t_start, (t_end - t_start) / 4096) else {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm invalid text range");
+    };
+    let Ok(ro_vr) = VirtRange::from_base_pages(r_start, (r_end - r_start) / 4096) else {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm invalid rodata range");
+    };
+    let Ok(data_vr) = VirtRange::from_base_pages(d_start, (d_end - d_start) / 4096) else {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm invalid data range");
+    };
+    let layout = KernelLayoutInfo {
+        text: text_vr,
+        rodata: ro_vr,
+        data: data_vr,
+        kernel_phys_base: contract.kernel_image.phys_range.start(),
+        kernel_virt_base: contract.kernel_image.virtual_base,
+        hhdm_offset,
+    };
+    let mut hhdm_mem = HhdmPageAccessor {
+        hhdm_offset,
+        phys_limit: contract.phys_addr_width.exclusive_limit(),
+    };
+    let hw_tlb = X86Tlb;
+    if KERNEL_VMM
+        .init_kernel_space(
+            &mut hhdm_mem,
+            &hw_tlb,
+            contract,
+            layout,
+            cpu_caps.nx_enabled,
+        )
+        .is_err()
+    {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm kernel space init failed");
+    }
+    if INIT_STATE.advance(InitState::VmmReady).is_err() {
+        emit_fatal_and_halt(EVENT_STAGE, b"vmm state failed");
+    }
+    emit_info(b"VmmReady");
+
+    #[cfg(feature = "test-wp05-vmm")]
+    {
+        use ferrum_kernel::pmm::ReclaimOutcome;
+        use ferrum_kernel::vmm::{KERNEL_HALF_BASE, MapPermissions, VmmError};
+
+        let ok = KERNEL_VMM.with_vmm(|vmm| {
+            KERNEL_PMM
+                .with_allocator(|pmm| {
+                    let h = vmm.create_address_space(pmm, &mut hhdm_mem).ok()?;
+                    if vmm.activate(&hw_tlb, &h) != Err(VmmError::NotPublished) {
+                        return None;
+                    }
+                    let b1 = pmm.allocate_frames(1, 1).ok()?;
+                    let b1_phys = b1.start_phys();
+                    let vr = VirtRange::from_base_pages(0x0040_0000, 1).ok()?;
+                    vmm.map_user_range(
+                        pmm,
+                        &mut hhdm_mem,
+                        &hw_tlb,
+                        &h,
+                        vr,
+                        b1_phys,
+                        MapPermissions::USER_RW,
+                    )
+                    .ok()?;
+
+                    // Reject upper-half mutation.
+                    let kr = VirtRange::from_base_pages(KERNEL_HALF_BASE, 1).ok()?;
+                    if vmm.map_user_range(
+                        pmm,
+                        &mut hhdm_mem,
+                        &hw_tlb,
+                        &h,
+                        kr,
+                        b1_phys,
+                        MapPermissions::KERNEL_RW,
+                    ) != Err(VmmError::ProtectedKernelRange)
+                    {
+                        return None;
+                    }
+
+                    vmm.publish(&hhdm_mem, &h).ok()?;
+                    vmm.activate(&hw_tlb, &h).ok()?;
+
+                    // Hardware translation write/read at 0x0040_0000!
+                    // SAFETY: 0x0040_0000 is freshly mapped RW in active CR3.
+                    unsafe {
+                        let ptr = 0x0040_0000u64 as *mut u64;
+                        core::ptr::write_volatile(ptr, 0x5750_3035_564D_4D21u64);
+                        if core::ptr::read_volatile(ptr) != 0x5750_3035_564D_4D21u64 {
+                            return None;
+                        }
+                    }
+
+                    // Active protect downgrade RW -> R + invlpg.
+                    vmm.protect_user_range(&mut hhdm_mem, &hw_tlb, &h, vr, MapPermissions::USER_R)
+                        .ok()?;
+
+                    // Active unmap + invlpg -> safe PMM Freed.
+                    let inv = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr).ok()?;
+                    if !inv
+                        || vmm.reclaim_unmapped_backing(pmm, b1, inv).ok()? != ReclaimOutcome::Freed
+                    {
+                        return None;
+                    }
+
+                    // Inactive unmap -> Quarantined.
+                    let b2 = pmm.allocate_frames(1, 1).ok()?;
+                    let b2_phys = b2.start_phys();
+                    let vr2 = VirtRange::from_base_pages(0x0050_0000, 1).ok()?;
+                    vmm.map_user_range(
+                        pmm,
+                        &mut hhdm_mem,
+                        &hw_tlb,
+                        &h,
+                        vr2,
+                        b2_phys,
+                        MapPermissions::USER_RW,
+                    )
+                    .ok()?;
+                    vmm.deactivate_to_kernel(&hw_tlb).ok()?;
+                    let inv2 = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr2).ok()?;
+                    if inv2
+                        || vmm.reclaim_unmapped_backing(pmm, b2, inv2).ok()?
+                            != ReclaimOutcome::Quarantined
+                    {
+                        return None;
+                    }
+
+                    vmm.destroy(pmm, h).ok()?;
+                    Some(())
+                })
+                .ok()
+                .flatten()
+        });
+        if matches!(ok, Ok(Some(()))) {
+            emit_info(b"Wp05VmmVerified");
+        } else {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp05 vmm runtime test failed");
+        }
+    }
+
+    #[cfg(feature = "test-wp05-pf")]
+    {
+        use ferrum_kernel::vmm::MapPermissions;
+        let _ = KERNEL_VMM.with_vmm(|vmm| {
+            KERNEL_PMM.with_allocator(|pmm| {
+                let h = vmm.create_address_space(pmm, &mut hhdm_mem).ok()?;
+                let b1 = pmm.allocate_frames(1, 1).ok()?;
+                let vr = VirtRange::from_base_pages(0x0040_0000, 1).ok()?;
+                vmm.map_user_range(
+                    pmm,
+                    &mut hhdm_mem,
+                    &hw_tlb,
+                    &h,
+                    vr,
+                    b1.start_phys(),
+                    MapPermissions::USER_RW,
+                )
+                .ok()?;
+                vmm.publish(&hhdm_mem, &h).ok()?;
+                vmm.activate(&hw_tlb, &h).ok()?;
+                let _ = vmm.unmap_user_range(&mut hhdm_mem, &hw_tlb, &h, vr).ok()?;
+                // Hardware access after invlpg must trigger #PF (NotPresent)!
+                // SAFETY: Intentionally triggers controlled #PF after unmap + invlpg.
+                unsafe {
+                    let _ = core::ptr::read_volatile(0x0040_0000u64 as *const u64);
+                }
+                Some(())
+            })
+        });
+        emit_fatal_and_halt(EVENT_STAGE, b"wp05 pf did not trigger");
+    }
+
     #[cfg(feature = "test-wp04-pmm")]
     {
         use ferrum_kernel::boot::MemoryClass;
         use ferrum_kernel::pmm::PmmError;
 
         let ok = KERNEL_PMM.with_allocator(|pmm| {
+            let before = pmm.stats();
             let h1 = pmm.allocate_frames(1, 1).ok()?;
             let h2 = pmm.allocate_frames(4, 4).ok()?;
             if h1.start_phys() % 4096 != 0 || h2.start_phys() % 16384 != 0 {
@@ -476,7 +698,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 return None;
             }
             let st = pmm.stats();
-            if st.allocated_frames != 5 || st.free_frames != st.total_admitted_frames - 5 {
+            if st.allocated_frames != before.allocated_frames + 5
+                || st.free_frames != before.free_frames - 5
+            {
                 return None;
             }
             if pmm.allocate_frames(0, 1) != Err(PmmError::ZeroFrameCount) {
@@ -505,7 +729,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             pmm.rollback_unpublished(h1).ok()?;
             pmm.rollback_unpublished(h2).ok()?;
             let after = pmm.stats();
-            if after.allocated_frames != 0 || after.free_frames != after.total_admitted_frames {
+            if after != before {
                 return None;
             }
             Some(())

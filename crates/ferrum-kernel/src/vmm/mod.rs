@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Virtual Memory Manager and Address Space subsystem (`WP-05`, `AC-03`).
+
+pub mod address_space;
+pub mod fault;
+pub mod paging;
+#[cfg(test)]
+mod tests;
+
+pub use address_space::{
+    AddressSpaceHandle, AddressSpaceState, KERNEL_VMM, KernelLayoutInfo, MAX_ADDRESS_SPACES,
+    MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE, MAX_PT_FRAMES_PER_SPACE, MappingRecord,
+    VmmManager, VmmSlot, VmmStats,
+};
+pub use fault::{PageFaultClass, PageFaultInfo, classify_page_fault};
+pub use paging::{
+    HardwareTlb, HhdmPageAccessor, KERNEL_HALF_BASE, MapPermissions, PAGE_SIZE, PTE_GLOBAL,
+    PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PageTable, PageTableEntry,
+    PhysPageAccessor, USER_HALF_END, VirtAddr, VirtRange, VmmError,
+};

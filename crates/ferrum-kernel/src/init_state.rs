@@ -17,6 +17,7 @@ pub enum InitState {
     TimerReady = 6,
     InterruptsActive = 7,
     PmmReady = 8,
+    VmmReady = 9,
 }
 
 impl InitState {
@@ -30,7 +31,8 @@ impl InitState {
             5 => Self::InterruptControllerReady,
             6 => Self::TimerReady,
             7 => Self::InterruptsActive,
-            _ => Self::PmmReady,
+            8 => Self::PmmReady,
+            _ => Self::VmmReady,
         }
     }
 }
@@ -73,7 +75,11 @@ impl InitStateMachine {
     }
 
     pub fn is_pmm_ready(&self) -> bool {
-        !self.is_failed() && self.current() == InitState::PmmReady
+        !self.is_failed() && (self.current() as u8) >= (InitState::PmmReady as u8)
+    }
+
+    pub fn is_vmm_ready(&self) -> bool {
+        !self.is_failed() && self.current() == InitState::VmmReady
     }
 
     /// Advances exactly one step forward; rejects skips, regressions, and
