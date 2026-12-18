@@ -995,6 +995,41 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
     for e in extras {
         vmm.destroy(&mut pmm, &mut mem, e).unwrap();
     }
+
+    // Case 5: PMM accounting failure during `destroy` preserves all PT/root handles and never frees them.
+    {
+        let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+        let b = pmm.allocate_frames(1, 1).unwrap();
+        vmm.map_user_range(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let root_frame = as_h.root_phys().start() / PAGE_SIZE;
+        pmm.corrupt_free_frames_for_test(1);
+
+        assert_eq!(
+            vmm.destroy(&mut pmm, &mut mem, as_h),
+            Err(VmmError::PmmError(PmmError::AccountingInconsistency))
+        );
+        assert_eq!(
+            vmm.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 3, true)
+        );
+        let (free_exts, free_len) = pmm.free_extents_snapshot();
+        for ext in &free_exts[..free_len] {
+            let ext_end = ext.end_frame().unwrap();
+            assert!(root_frame < ext.start_frame || root_frame >= ext_end);
+        }
+        let _ = b;
+    }
 }
 
 #[test]

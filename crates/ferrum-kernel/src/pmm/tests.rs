@@ -408,3 +408,80 @@ fn pmm_free_extent_middle_split_metadata_exhaustion() {
     handles.push(h_ok);
     let _ = handles;
 }
+
+#[test]
+fn pmm_reclaim_preserving_accounting_failure_is_transactional() {
+    use super::allocator::PreservedReclaim;
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x200 * FRAME_SIZE, 8 * FRAME_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let contract = build_test_contract(&raw, &[]);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+
+    // Normal `Freed` outcome retires the allocation identity and preserves valid accounting.
+    let h_ok = pmm.allocate_frames(1, 1).unwrap();
+    let h_ok_slot = h_ok.slot_idx() as usize;
+    assert_eq!(
+        pmm.reclaim_or_quarantine_preserving(
+            h_ok,
+            ReclamationEvidence::proven_complete_for_tests()
+        ),
+        PreservedReclaim::Freed
+    );
+    assert!(pmm.verify_accounting().is_ok());
+    assert_eq!(pmm.stats().allocated_frames, 0);
+    assert!(!pmm.slot_is_retired(h_ok_slot));
+
+    let h1 = pmm.allocate_frames(1, 1).unwrap();
+    let h2 = pmm.allocate_frames(1, 1).unwrap();
+    let h1_start_frame = h1.range().start() / FRAME_SIZE;
+    let h2_start_frame = h2.range().start() / FRAME_SIZE;
+
+    // Corrupt PMM accounting before reclamation: both complete and uncertain paths MUST fail
+    // closed, preserve the unresolved handle, and never insert the extent into `free_extents`.
+    pmm.corrupt_free_frames_for_test(1);
+
+    let res1 =
+        pmm.reclaim_or_quarantine_preserving(h1, ReclamationEvidence::proven_complete_for_tests());
+    let h1_back = match res1 {
+        PreservedReclaim::Failed(PmmError::AccountingInconsistency, h) => h,
+        other => panic!("expected AccountingInconsistency, got {other:?}"),
+    };
+    assert_eq!(pmm.pin_count(&h1_back), Ok(0));
+    let (free_exts, free_len) = pmm.free_extents_snapshot();
+    for ext in &free_exts[..free_len] {
+        let ext_end = ext.end_frame().unwrap();
+        assert!(
+            h1_start_frame < ext.start_frame || h1_start_frame >= ext_end,
+            "unresolved extent must not appear in free list"
+        );
+    }
+
+    let res2 = pmm.reclaim_or_quarantine_preserving(h2, ReclamationEvidence::uncertain());
+    let h2_back = match res2 {
+        PreservedReclaim::Failed(PmmError::AccountingInconsistency, h) => h,
+        other => panic!("expected AccountingInconsistency on quarantine path, got {other:?}"),
+    };
+    assert_eq!(pmm.pin_count(&h2_back), Ok(0));
+    let (free_exts2, free_len2) = pmm.free_extents_snapshot();
+    for ext in &free_exts2[..free_len2] {
+        let ext_end = ext.end_frame().unwrap();
+        assert!(
+            h2_start_frame < ext.start_frame || h2_start_frame >= ext_end,
+            "unresolved extent must not appear in free list"
+        );
+    }
+
+    // Drain all remaining allocatable frames and verify neither unresolved extent can be allocated.
+    let mut drained = Vec::new();
+    while let Ok(h) = pmm.allocate_frames(1, 1) {
+        assert_ne!(h.range(), h1_back.range());
+        assert_ne!(h.range(), h2_back.range());
+        drained.push(h);
+    }
+    let _ = (h1_back, h2_back, drained);
+}

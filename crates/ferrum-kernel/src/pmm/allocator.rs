@@ -693,26 +693,41 @@ impl PmmAllocator {
 
         let start_frame = self.slots[idx].start_frame;
         let frame_count = self.slots[idx].frame_count;
+        if let Err(e) = self.verify_accounting() {
+            return PreservedReclaim::Failed(e, handle);
+        }
+        let Some(new_allocated) = self.allocated_frames.checked_sub(frame_count) else {
+            return PreservedReclaim::Failed(PmmError::AccountingInconsistency, handle);
+        };
+
         if evidence.is_complete() && pins == 0 {
+            let Some(new_free) = self.free_frames.checked_add(frame_count) else {
+                return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
+            };
             if self.insert_free_extent(start_frame, frame_count).is_err() {
-                // Metadata full: preserve/quarantine rather than corrupting state.
+                // Metadata full: quarantine rather than corrupting free-extent table.
+                let Some(new_quarantined) = self.quarantined_frames.checked_add(frame_count) else {
+                    return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
+                };
                 self.slots[idx].state = ExtentSlotState::Quarantined;
-                self.allocated_frames -= frame_count;
-                self.quarantined_frames += frame_count;
-                let _ = self.verify_accounting();
+                self.allocated_frames = new_allocated;
+                self.quarantined_frames = new_quarantined;
+                if let Err(e) = self.verify_accounting() {
+                    return PreservedReclaim::Failed(e, handle);
+                }
                 return PreservedReclaim::Quarantined(handle);
             }
-            self.free_frames += frame_count;
-            self.allocated_frames -= frame_count;
+            self.free_frames = new_free;
+            self.allocated_frames = new_allocated;
             self.retire_or_advance_slot(idx);
-            if let Err(e) = self.verify_accounting() {
-                return PreservedReclaim::Failed(e, handle);
-            }
             PreservedReclaim::Freed
         } else {
+            let Some(new_quarantined) = self.quarantined_frames.checked_add(frame_count) else {
+                return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
+            };
             self.slots[idx].state = ExtentSlotState::Quarantined;
-            self.allocated_frames -= frame_count;
-            self.quarantined_frames += frame_count;
+            self.allocated_frames = new_allocated;
+            self.quarantined_frames = new_quarantined;
             if let Err(e) = self.verify_accounting() {
                 return PreservedReclaim::Failed(e, handle);
             }
@@ -882,6 +897,11 @@ impl PmmAllocator {
         if let ExtentSlotState::Allocated { pins, .. } = &mut self.slots[slot_idx].state {
             *pins += 1;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_free_frames_for_test(&mut self, delta: u64) {
+        self.free_frames = self.free_frames.saturating_add(delta);
     }
 
     #[cfg(test)]
