@@ -6,8 +6,8 @@ from __future__ import annotations
 import os
 import re
 import socket
+import struct
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -28,7 +28,36 @@ def find_ovmf() -> str:
     raise SystemExit("OVMF firmware (OVMF_CODE.fd) not found")
 
 
-def build_image(features: str) -> Path:
+def read_elf_symbols(elf_path: Path) -> dict[str, tuple[int, int]]:
+    data = elf_path.read_bytes()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    symbols: dict[str, tuple[int, int]] = {}
+    for idx in range(e_shnum):
+        sh_off = e_shoff + idx * e_shentsize
+        _name, sh_type, _flags, _addr, offset, size, link, _info, _align, entsize = (
+            struct.unpack_from("<IIQQQQIIQQ", data, sh_off)
+        )
+        if sh_type != 2:  # SHT_SYMTAB
+            continue
+        str_off, str_size = struct.unpack_from("<QQ", data, e_shoff + link * e_shentsize + 24)
+        strings = data[str_off : str_off + str_size]
+        for pos in range(offset, offset + size, entsize):
+            name_off, _info, _other, _shndx, value, sym_size = struct.unpack_from(
+                "<IBBHQQ", data, pos
+            )
+            if name_off >= len(strings):
+                continue
+            end = strings.find(b"\0", name_off)
+            if end < 0:
+                continue
+            name = strings[name_off:end].decode("ascii", errors="ignore")
+            if name:
+                symbols[name] = (value, sym_size)
+    return symbols
+
+
+def build_image(features: str) -> tuple[Path, dict[str, tuple[int, int]]]:
     env = os.environ.copy()
     env["FERRUM_KERNEL_FEATURES"] = features
     subprocess.run(
@@ -37,7 +66,8 @@ def build_image(features: str) -> Path:
         env=env,
         check=True,
     )
-    return REPO_ROOT / "target" / "uefi" / "ferrum-esp.img"
+    elf_path = REPO_ROOT / "target" / "x86_64-unknown-none" / "debug" / "kernel"
+    return REPO_ROOT / "target" / "uefi" / "ferrum-esp.img", read_elf_symbols(elf_path)
 
 
 def hmp_cmd(sock_path: Path, cmd: str) -> str:
@@ -65,6 +95,43 @@ def hmp_cmd(sock_path: Path, cmd: str) -> str:
         return "".join(chunks)
 
 
+def parse_regs(regs: str, label: str) -> tuple[int, int, int]:
+    m_rip = re.search(r"RIP=([0-9a-fA-F]{16})", regs)
+    m_rsp = re.search(r"RSP=([0-9a-fA-F]{16})", regs)
+    m_rfl = re.search(r"RFL=([0-9a-fA-F]+)", regs)
+    if not (m_rip and m_rsp and m_rfl):
+        raise SystemExit(f"{label}: could not parse registers:\n{regs}")
+    return int(m_rip.group(1), 16), int(m_rsp.group(1), 16), int(m_rfl.group(1), 16)
+
+
+def assert_halted_in_stack(
+    regs1: str,
+    regs2: str,
+    symbols: dict[str, tuple[int, int]],
+    stack_bottom_sym: str,
+    stack_top_sym: str,
+    label: str,
+) -> tuple[int, int]:
+    rip1, rsp1, rfl1 = parse_regs(regs1, label)
+    rip2, rsp2, rfl2 = parse_regs(regs2, label)
+    if rip1 < 0xFFFFFFFF80000000 or rip2 < 0xFFFFFFFF80000000:
+        raise SystemExit(f"{label}: RIP not in higher-half Kernel (0x{rip1:016x}, 0x{rip2:016x})")
+    if rip1 != rip2 or rsp1 != rsp2:
+        raise SystemExit(
+            f"{label}: guest is not stably halted (RIP 0x{rip1:016x}->0x{rip2:016x}, RSP 0x{rsp1:016x}->0x{rsp2:016x})"
+        )
+    if (rfl1 & (1 << 9)) != 0 or (rfl2 & (1 << 9)) != 0:
+        raise SystemExit(f"{label}: RFLAGS.IF is set (RFL=0x{rfl1:x})")
+
+    bot = symbols[stack_bottom_sym][0]
+    top = symbols[stack_top_sym][0]
+    if not (bot <= rsp1 < top):
+        raise SystemExit(
+            f"{label}: RSP=0x{rsp1:016x} outside {stack_bottom_sym}..{stack_top_sym} [0x{bot:016x}, 0x{top:016x})"
+        )
+    return rip1, rsp1
+
+
 def run_qemu(
     esp_img: Path,
     ovmf: str,
@@ -72,7 +139,7 @@ def run_qemu(
     wait_marker: str | None,
     timeout_s: float = 20.0,
     inject_nmi: bool = False,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
         mon_sock = Path(tmp) / "hmp.sock"
         cmd = [
@@ -105,16 +172,17 @@ def run_qemu(
                 if serial_log and serial_log.is_file():
                     text = serial_log.read_text(errors="replace")
                     if wait_marker and wait_marker in text:
-                        time.sleep(0.2)
+                        time.sleep(0.25)
                         text = serial_log.read_text(errors="replace")
                         break
                 elif wait_marker is None and mon_sock.exists():
-                    # Serial-unavailable mode: poll HMP until Kernel reaches higher-half halt.
                     regs = hmp_cmd(mon_sock, "info registers")
                     m_rip = re.search(r"RIP=([0-9a-fA-F]{16})", regs)
                     if m_rip and int(m_rip.group(1), 16) >= 0xFFFFFFFF80000000:
-                        return "", regs, ""
-                    time.sleep(0.5)
+                        time.sleep(0.2)
+                        regs2 = hmp_cmd(mon_sock, "info registers")
+                        return "", regs, regs2, "", ""
+                    time.sleep(0.4)
                     continue
                 time.sleep(0.1)
             else:
@@ -122,15 +190,23 @@ def run_qemu(
                     f"Timed out waiting for {'higher-half halt' if wait_marker is None else repr(wait_marker)}. Serial:\n{text}"
                 )
 
-            regs_before = hmp_cmd(mon_sock, "info registers")
-            regs_after = ""
+            regs1 = hmp_cmd(mon_sock, "info registers")
+            time.sleep(0.2)
+            regs2 = hmp_cmd(mon_sock, "info registers")
+            nmi_regs1 = ""
+            nmi_regs2 = ""
+            text_after = text
             if inject_nmi:
                 hmp_cmd(mon_sock, "nmi")
                 time.sleep(0.3)
-                regs_after = hmp_cmd(mon_sock, "info registers")
+                nmi_regs1 = hmp_cmd(mon_sock, "info registers")
+                time.sleep(0.2)
+                nmi_regs2 = hmp_cmd(mon_sock, "info registers")
                 if serial_log:
-                    text = serial_log.read_text(errors="replace")
-            return text, regs_before, regs_after
+                    text_after = serial_log.read_text(errors="replace")
+                    if text_after != text:
+                        raise SystemExit("NMI modified or corrupted committed normal serial log")
+            return text_after, regs1, regs2, nmi_regs1, nmi_regs2
         finally:
             proc.terminate()
             try:
@@ -140,32 +216,16 @@ def run_qemu(
                 proc.wait()
 
 
-def assert_higher_half_halted_if0(regs: str, label: str) -> tuple[int, int]:
-    m_rip = re.search(r"RIP=([0-9a-fA-F]{16})", regs)
-    m_rsp = re.search(r"RSP=([0-9a-fA-F]{16})", regs)
-    m_rfl = re.search(r"RFL=([0-9a-fA-F]+)", regs)
-    if not (m_rip and m_rsp and m_rfl):
-        raise SystemExit(f"{label}: could not parse registers:\n{regs}")
-    rip = int(m_rip.group(1), 16)
-    rsp = int(m_rsp.group(1), 16)
-    rfl = int(m_rfl.group(1), 16)
-    if rip < 0xFFFFFFFF80000000:
-        raise SystemExit(f"{label}: RIP=0x{rip:016x} is not in higher-half Kernel")
-    if (rfl & (1 << 9)) != 0:
-        raise SystemExit(f"{label}: RFLAGS.IF is set (RFL=0x{rfl:x})")
-    return rip, rsp
-
-
 def main() -> None:
     ovmf = find_ovmf()
     log_dir = REPO_ROOT / "target" / "uefi"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normal UEFI boot -> ExceptionReady + NMI injection
-    esp = build_image("kernel-image")
+    # 1. Normal UEFI boot -> ExceptionReady + NMI on IST2
+    esp, syms = build_image("kernel-image")
     boot_log = log_dir / "boot-serial.log"
     boot_log.unlink(missing_ok=True)
-    text, regs_before, regs_after = run_qemu(
+    text, regs1, regs2, nmi1, nmi2 = run_qemu(
         esp, ovmf, boot_log, "[INFO] ExceptionReady", inject_nmi=True
     )
     expected_markers = [
@@ -185,34 +245,56 @@ def main() -> None:
     if text.count("BdsDxe: loading") > 1:
         raise SystemExit(f"Unexpected guest reboot detected:\n{text}")
 
-    rip0, rsp0 = assert_higher_half_halted_if0(regs_before, "normal boot")
-    rip_nmi, rsp_nmi = assert_higher_half_halted_if0(regs_after, "after NMI")
-    if rsp_nmi == rsp0:
-        raise SystemExit(f"NMI did not switch stack via IST2 (RSP remained 0x{rsp0:016x})")
-    print(f"Normal boot OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} IF=0")
-    print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} IF=0")
+    rip0, rsp0 = assert_halted_in_stack(
+        regs1, regs2, syms, "__entry_stack_bottom", "__entry_stack_top", "normal boot"
+    )
+    rip_nmi, rsp_nmi = assert_halted_in_stack(
+        nmi1, nmi2, syms, "__nmi_ist_bottom", "__nmi_ist_top", "NMI IST2"
+    )
+    print(f"Normal boot OK: RIP=0x{rip0:016x} RSP=0x{rsp0:016x} (EntryStack) IF=0")
+    print(f"NMI IST2 OK:    RIP=0x{rip_nmi:016x} RSP=0x{rsp_nmi:016x} (IST2) IF=0")
 
     # 2. Controlled exception configurations
     cases = [
-        ("test-fault-ud2", "[FATAL] fatal exception vec=006 err=00000000", "ud2.log"),
-        ("test-fault-gp", "[FATAL] fatal exception vec=013 err=00001230", "gp.log"),
-        ("test-fault-df", "[FATAL] fatal exception vec=008 err=00000000", "df.log"),
+        (
+            "test-fault-ud2",
+            "[FATAL] fatal exception vec=006 err=00000000",
+            "ud2.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-fault-gp",
+            "[FATAL] fatal exception vec=013 err=00001230",
+            "gp.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
+        (
+            "test-fault-df",
+            "[FATAL] fatal exception vec=008 err=00000000",
+            "df.log",
+            "__df_ist_bottom",
+            "__df_ist_top",
+        ),
     ]
-    for feat, expected_fatal, fname in cases:
-        esp_f = build_image(feat)
+    for feat, expected_fatal, fname, s_bot, s_top in cases:
+        esp_f, syms_f = build_image(feat)
         flog = log_dir / fname
         flog.unlink(missing_ok=True)
-        ftext, fregs, _ = run_qemu(esp_f, ovmf, flog, expected_fatal)
+        ftext, fr1, fr2, _, _ = run_qemu(esp_f, ovmf, flog, expected_fatal)
         if ftext.count("BdsDxe: loading") > 1:
             raise SystemExit(f"{feat}: guest rebooted instead of halting:\n{ftext}")
-        f_rip, f_rsp = assert_higher_half_halted_if0(fregs, feat)
-        print(f"{feat} OK: {expected_fatal} (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x})")
+        f_rip, f_rsp = assert_halted_in_stack(fr1, fr2, syms_f, s_bot, s_top, feat)
+        print(f"{feat} OK: {expected_fatal} (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x} in {s_bot}..{s_top})")
 
     # 3. Serial-unavailable bounded execution
-    esp_normal = build_image("kernel-image")
-    _, sregs, _ = run_qemu(esp_normal, ovmf, None, None)
-    s_rip, s_rsp = assert_higher_half_halted_if0(sregs, "serial-unavailable")
-    print(f"Serial-unavailable OK: RIP=0x{s_rip:016x} RSP=0x{s_rsp:016x} IF=0")
+    esp_normal, syms_s = build_image("kernel-image")
+    _, sr1, sr2, _, _ = run_qemu(esp_normal, ovmf, None, None)
+    s_rip, s_rsp = assert_halted_in_stack(
+        sr1, sr2, syms_s, "__entry_stack_bottom", "__entry_stack_top", "serial-unavailable"
+    )
+    print(f"Serial-unavailable OK: RIP=0x{s_rip:016x} RSP=0x{s_rsp:016x} (EntryStack) IF=0")
 
 
 if __name__ == "__main__":

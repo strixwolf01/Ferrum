@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Fixed-capacity 64 × 128-byte diagnostic ring/buffer, reserved Fatal slot,
+//! Fixed-capacity 64 × 128-byte diagnostic buffer, reserved Fatal slot,
 //! and lock-free NMI emergency slot.
 
 use core::cell::UnsafeCell;
@@ -24,9 +24,13 @@ pub const EVENT_EXCEPTION: u16 = 2;
 pub const EVENT_PANIC: u16 = 3;
 pub const EVENT_NMI: u16 = 4;
 
+const SLOT_EMPTY: u8 = 0;
+const SLOT_WRITING: u8 = 1;
+const SLOT_COMMITTED: u8 = 2;
+
 /// Fixed 128-byte diagnostic record (`repr(C)`).
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiagRecord {
     pub sequence: u64,
     pub level: u8,
@@ -72,25 +76,38 @@ impl DiagRecord {
 }
 
 /// 8 KiB fixed diagnostic buffer (63 ordinary slots + 1 reserved Fatal slot).
+///
+/// Every slot (`0..=63`) enforces a monotonic `SLOT_EMPTY -> SLOT_WRITING -> SLOT_COMMITTED`
+/// atomic state machine:
+/// - Writers atomically reserve a unique slot index and claim `SLOT_WRITING`
+///   via `compare_exchange(SLOT_EMPTY, SLOT_WRITING, AcqRel, Acquire)`.
+/// - Writers publish `SLOT_COMMITTED` with `Ordering::Release` only after the
+///   entire `DiagRecord` has been written.
+/// - Readers load the slot state with `Ordering::Acquire` and return `None`
+///   unless the state is `SLOT_COMMITTED`.
 pub struct DiagBuffer {
     records: UnsafeCell<[DiagRecord; DIAG_TOTAL_RECORDS]>,
-    ordinary_count: AtomicU8,
+    ordinary_states: [AtomicU8; DIAG_ORDINARY_CAPACITY],
+    ordinary_reserved: AtomicU8,
     overflowed: AtomicBool,
-    fatal_claimed: AtomicBool,
+    fatal_state: AtomicU8,
     next_seq: AtomicU64,
 }
 
-// SAFETY: Single-core WP-02 boot (`IF=0`), Fatal slot uses `fatal_claimed` CAS
-// independently of ordinary slots, and NMI never touches `DiagBuffer`.
+// SAFETY: Every slot `0..=63` is exclusively written only after transitioning
+// its per-slot atomic state `SLOT_EMPTY -> SLOT_WRITING` via CAS, and read only
+// after observing `SLOT_COMMITTED` via `Acquire` load. WP-02 is single-core and
+// NMI never touches `DiagBuffer`.
 unsafe impl Sync for DiagBuffer {}
 
 impl DiagBuffer {
     pub const fn new() -> Self {
         Self {
             records: UnsafeCell::new([DiagRecord::empty(); DIAG_TOTAL_RECORDS]),
-            ordinary_count: AtomicU8::new(0),
+            ordinary_states: [const { AtomicU8::new(SLOT_EMPTY) }; DIAG_ORDINARY_CAPACITY],
+            ordinary_reserved: AtomicU8::new(0),
             overflowed: AtomicBool::new(false),
-            fatal_claimed: AtomicBool::new(false),
+            fatal_state: AtomicU8::new(SLOT_EMPTY),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -111,29 +128,58 @@ impl DiagBuffer {
         }
     }
 
-    /// Appends an ordinary record if capacity (`63`) remains; never overwrites.
+    /// Atomically reserves and publishes an ordinary record (`0..63`);
+    /// non-blocking, bounded, and never overwrites committed records.
     pub fn record_ordinary(&self, level: u8, event_id: u16, msg: &[u8]) -> Option<DiagRecord> {
-        let idx = self.ordinary_count.load(Ordering::Acquire) as usize;
-        if idx >= DIAG_ORDINARY_CAPACITY {
-            self.overflowed.store(true, Ordering::Release);
+        let idx = loop {
+            let cur = self.ordinary_reserved.load(Ordering::Acquire);
+            if (cur as usize) >= DIAG_ORDINARY_CAPACITY {
+                self.overflowed.store(true, Ordering::Release);
+                return None;
+            }
+            if self
+                .ordinary_reserved
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break cur as usize;
+            }
+        };
+
+        if self.ordinary_states[idx]
+            .compare_exchange(
+                SLOT_EMPTY,
+                SLOT_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return None;
         }
+
         let seq = self.alloc_seq();
         let rec = DiagRecord::from_bytes(seq, level, event_id, msg, false);
-        // SAFETY: Single ordinary writer on WP-02 boot core (`idx < 63`).
+        // SAFETY: `idx < DIAG_ORDINARY_CAPACITY` and `ordinary_states[idx] == SLOT_WRITING`
+        // grants exclusive write access to `records[idx]`.
         unsafe {
             (*self.records.get())[idx] = rec;
         }
-        self.ordinary_count
-            .store((idx + 1) as u8, Ordering::Release);
+        self.ordinary_states[idx].store(SLOT_COMMITTED, Ordering::Release);
         Some(rec)
     }
 
-    /// Claims the reserved Fatal slot (`63`) once; independent of ordinary slots.
+    /// Claims and publishes the reserved Fatal slot (`63`) once via
+    /// `SLOT_EMPTY -> SLOT_WRITING -> SLOT_COMMITTED`.
     pub fn record_fatal(&self, event_id: u16, msg: &[u8]) -> Option<DiagRecord> {
         if self
-            .fatal_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .fatal_state
+            .compare_exchange(
+                SLOT_EMPTY,
+                SLOT_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return None;
@@ -141,33 +187,38 @@ impl DiagBuffer {
         let seq = self.alloc_seq();
         let ovf = self.overflowed.load(Ordering::Acquire);
         let rec = DiagRecord::from_bytes(seq, LEVEL_FATAL, event_id, msg, ovf);
-        // SAFETY: Exclusive owner of slot 63 after `fatal_claimed` CAS.
+        // SAFETY: `fatal_state == SLOT_WRITING` grants exclusive write access to slot 63.
         unsafe {
             (*self.records.get())[DIAG_FATAL_SLOT] = rec;
         }
+        self.fatal_state.store(SLOT_COMMITTED, Ordering::Release);
         Some(rec)
     }
 
     pub fn ordinary_len(&self) -> usize {
-        self.ordinary_count.load(Ordering::Acquire) as usize
+        (self.ordinary_reserved.load(Ordering::Acquire) as usize).min(DIAG_ORDINARY_CAPACITY)
     }
 
     pub fn is_overflowed(&self) -> bool {
         self.overflowed.load(Ordering::Acquire)
     }
 
+    /// Returns the Fatal record only once `fatal_state == SLOT_COMMITTED`.
     pub fn fatal_record(&self) -> Option<DiagRecord> {
-        if self.fatal_claimed.load(Ordering::Acquire) {
-            // SAFETY: Slot 63 is immutable once `fatal_claimed` is true.
+        if self.fatal_state.load(Ordering::Acquire) == SLOT_COMMITTED {
+            // SAFETY: Slot 63 is immutable once `fatal_state == SLOT_COMMITTED`.
             Some(unsafe { (*self.records.get())[DIAG_FATAL_SLOT] })
         } else {
             None
         }
     }
 
+    /// Returns ordinary record `idx` only once `ordinary_states[idx] == SLOT_COMMITTED`.
     pub fn ordinary_record(&self, idx: usize) -> Option<DiagRecord> {
-        if idx < self.ordinary_len() {
-            // SAFETY: Indices `< ordinary_len()` were committed before Release store.
+        if idx < DIAG_ORDINARY_CAPACITY
+            && self.ordinary_states[idx].load(Ordering::Acquire) == SLOT_COMMITTED
+        {
+            // SAFETY: Slot `idx` is immutable once `ordinary_states[idx] == SLOT_COMMITTED`.
             Some(unsafe { (*self.records.get())[idx] })
         } else {
             None
@@ -266,9 +317,13 @@ mod tests {
     #[test]
     fn diag_buffer_capacity_sequence_overflow_and_fatal_isolation() {
         let buf = DiagBuffer::new();
+        assert!(buf.ordinary_record(0).is_none());
+        assert!(buf.fatal_record().is_none());
+
         for i in 0..DIAG_ORDINARY_CAPACITY {
             let rec = buf.record_ordinary(LEVEL_INFO, EVENT_STAGE, b"ok").unwrap();
             assert_eq!(rec.sequence, (i + 1) as u64);
+            assert_eq!(buf.ordinary_record(i), Some(rec));
         }
         assert_eq!(buf.ordinary_len(), DIAG_ORDINARY_CAPACITY);
         assert!(!buf.is_overflowed());
@@ -285,14 +340,42 @@ mod tests {
         let fatal = buf.record_fatal(EVENT_PANIC, b"fatal").unwrap();
         assert_eq!(fatal.level, LEVEL_FATAL);
         assert_ne!(fatal.flags & FLAG_OVERFLOW, 0);
-        assert!(buf.fatal_record().is_some());
+        assert_eq!(buf.fatal_record(), Some(fatal));
         // Second fatal write does not overwrite first fatal record.
         assert!(buf.record_fatal(EVENT_PANIC, b"second").is_none());
+        assert_eq!(buf.fatal_record(), Some(fatal));
+    }
+
+    #[test]
+    fn diag_buffer_writing_state_hides_uncommitted_records_and_blocks_reentrant_claim() {
+        let buf = DiagBuffer::new();
+
+        // Simulate an in-flight ordinary writer holding slot 0 in SLOT_WRITING.
+        buf.ordinary_states[0].store(SLOT_WRITING, Ordering::Release);
+        assert!(buf.ordinary_record(0).is_none());
+        // A reentrant caller claiming slot 0 fails safely without corrupting slot 0.
+        assert!(
+            buf.record_ordinary(LEVEL_INFO, EVENT_STAGE, b"reentrant")
+                .is_none()
+        );
+        assert!(buf.ordinary_record(0).is_none());
+        // Next reservation moves to slot 1 and succeeds independently.
+        let rec1 = buf
+            .record_ordinary(LEVEL_INFO, EVENT_STAGE, b"slot1")
+            .unwrap();
+        assert_eq!(buf.ordinary_record(1), Some(rec1));
+
+        // Simulate an in-flight Fatal writer holding slot 63 in SLOT_WRITING.
+        buf.fatal_state.store(SLOT_WRITING, Ordering::Release);
+        assert!(buf.fatal_record().is_none());
+        assert!(buf.record_fatal(EVENT_PANIC, b"second").is_none());
+        assert!(buf.fatal_record().is_none());
     }
 
     #[test]
     fn nmi_emergency_slot_handles_reentrancy_without_corruption() {
         let slot = NmiEmergencySlot::new();
+        assert!(slot.committed_record().is_none());
         assert!(slot.record_nmi(0x1111, 0x2222));
         assert!(!slot.record_nmi(0x3333, 0x4444));
         assert_eq!(slot.reentrant_count(), 1);
