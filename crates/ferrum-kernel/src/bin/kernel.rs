@@ -37,6 +37,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
+core::arch::global_asm!(include_str!("../arch/x86_64/exceptions.S"));
 
 /// Monotonic WP-02 initialization states (WP02-37).
 #[repr(u8)]
@@ -55,6 +56,20 @@ fn terminal_halt() -> ! {
             core::arch::asm!("cli", "hlt", options(nomem, nostack));
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_exception_fatal(
+    _frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
+) -> ! {
+    terminal_halt();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrum_nmi_emergency(
+    _frame: &ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
+) -> ! {
+    terminal_halt();
 }
 
 /// Non-returning System V AMD64 Rust kernel entry called from `_start`.
@@ -76,6 +91,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     )
     .is_err()
     {
+        terminal_halt();
+    }
+    if ferrum_kernel::arch::x86_64::idt::install_final_idt().is_err() {
         terminal_halt();
     }
     terminal_halt();

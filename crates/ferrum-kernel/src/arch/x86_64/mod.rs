@@ -5,3 +5,4 @@
 pub mod cpu;
 pub mod cpu_local;
 pub mod gdt_tss;
+pub mod idt;
