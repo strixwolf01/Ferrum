@@ -11,7 +11,7 @@
 AC-06 leaves interrupt-controller and timer selection open. For Ferrum's first single-core virtual-first slice (before VMM page-table allocation in WP-05 and before ACPI MADT/HPET parsing), the Kernel selects:
 
 - **Interrupt Controller:** Dual **8259A PIC** (`0x20/0x21` master, `0xA0/0xA1` slave).
-- **Timer / Clocksource:** **8254 PIT Channel 0** (`0x40..0x43`) at `100 Hz` (`divisor = 11_932`, `10_000_000 ns` nominal per tick).
+- **Timer / Clocksource:** **8254 PIT Channel 0** (`0x40..0x43`) at nominal `100 Hz` (`divisor = 11_932` rounded to nearest integer; actual PIT rate `1_193_182 / 11_932 ≈ 99.9985 Hz`; `10_000_000 ns` nominal per tick).
 
 ### Alternatives Evaluated
 
@@ -29,12 +29,12 @@ AC-06 leaves interrupt-controller and timer selection open. For Ferrum's first s
 
 ## 2. Interrupt-Controller Architecture & IRQ Vector Policy
 
-- **Vectors `0..32` (`0x00..=0x1F`):** Architectural CPU exceptions (`#DE`..`#SX`, `#DF` on `IST1`, `NMI` on `IST2`, `#MC` on `IST3`). Never allocated to external IRQs.
-- **Vectors `32..48` (`0x20..=0x2F`):** External 8259A PIC IRQ lines (`IRQ0..=IRQ15` mapped to `0x20 + irq`):
+- **Vectors `0..31` (`0x00..=0x1F`):** Architectural CPU exceptions (`#DE`..`#SX`, `#DF` on `IST1`, `NMI` on `IST2`, `#MC` on `IST3`). Never allocated to external IRQs.
+- **Vectors `32..47` (`0x20..=0x2F`):** External 8259A PIC IRQ lines (`IRQ0..=IRQ15` mapped to `0x20 + irq`):
   - `0x20` (32): `IRQ0` — PIT Channel 0 periodic timer (`IrqSource::TimerTick`).
   - `0x27` (39): `IRQ7` — Master PIC spurious check vector.
   - `0x2F` (47): `IRQ15` — Slave PIC spurious check vector.
-- **Vectors `48..256` (`0x30..=0xFF`):** Unallocated/reserved; remain wired to `_exception_common` (`ferrum_exception_fatal`) so unexpected external vectors fail closed with a bounded fatal diagnostic.
+- **Vectors `48..255` (`0x30..=0xFF`):** Unallocated/reserved; remain wired to `_exception_common` (`ferrum_exception_fatal`) so unexpected external vectors fail closed with a bounded fatal diagnostic.
 
 `VectorTable` (`crates/ferrum-kernel/src/irq/mod.rs`) explicitly separates vector numbers from `IrqSource` ownership (`IRQ-002`) and rejects exception-range vectors or duplicate line claims.
 

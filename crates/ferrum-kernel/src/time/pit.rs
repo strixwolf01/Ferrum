@@ -47,16 +47,17 @@ impl PitPortIo for X86PitIo {
     }
 }
 
-/// Computes the 16-bit PIT divisor and nominal nanoseconds per tick for `hz`.
+/// Computes the nearest 16-bit PIT divisor and nominal nanoseconds per tick for `hz`.
 pub const fn compute_pit_divisor(hz: u32) -> Result<(u16, u64), PitError> {
     if hz < PIT_MIN_HZ || hz > PIT_MAX_HZ {
         return Err(PitError::UnsupportedFrequency);
     }
-    let div = PIT_BASE_HZ / hz;
+    let hz_u64 = hz as u64;
+    let div = ((PIT_BASE_HZ as u64) + (hz_u64 / 2)) / hz_u64;
     if div == 0 || div > 0xFFFF {
         return Err(PitError::UnsupportedFrequency);
     }
-    let ns_per_tick = 1_000_000_000u64 / (hz as u64);
+    let ns_per_tick = 1_000_000_000u64 / hz_u64;
     Ok((div as u16, ns_per_tick))
 }
 
@@ -136,13 +137,23 @@ mod tests {
     #[test]
     fn pit_divisor_validation_and_unresponsive_detection() {
         assert_eq!(compute_pit_divisor(0), Err(PitError::UnsupportedFrequency));
+        assert_eq!(compute_pit_divisor(18), Err(PitError::UnsupportedFrequency));
         assert_eq!(
-            compute_pit_divisor(20_000),
+            compute_pit_divisor(10_001),
             Err(PitError::UnsupportedFrequency)
         );
+        assert_eq!(compute_pit_divisor(PIT_MIN_HZ), Ok((62_799, 52_631_578)));
+        assert_eq!(compute_pit_divisor(PIT_MAX_HZ), Ok((119, 100_000)));
+
         let (div, ns) = compute_pit_divisor(100).unwrap();
-        assert_eq!(div, 11_931);
+        assert_eq!(div, 11_932);
         assert_eq!(ns, 10_000_000);
+
+        // Verify 11_932 is the closest representable PIT divisor to 100 Hz.
+        let err_chosen = (PIT_BASE_HZ as i64 - (div as i64) * 100).abs();
+        let err_lo = (PIT_BASE_HZ as i64 - ((div - 1) as i64) * 100).abs();
+        let err_hi = (PIT_BASE_HZ as i64 - ((div + 1) as i64) * 100).abs();
+        assert!(err_chosen <= err_lo && err_chosen <= err_hi);
 
         let pit_ok = PitTimer::new(MockPitIo::new(11_900));
         assert_eq!(pit_ok.init_periodic(100), Ok(10_000_000));

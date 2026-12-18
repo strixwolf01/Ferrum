@@ -194,13 +194,21 @@ def run_qemu(
                     regs = hmp_cmd(mon_sock, "info registers")
                     m_rip = re.search(r"RIP=([0-9a-fA-F]{16})", regs)
                     if m_rip and int(m_rip.group(1), 16) >= 0xFFFFFFFF80000000:
-                        time.sleep(0.2)
+                        time.sleep(0.25)
                         regs2 = hmp_cmd(mon_sock, "info registers")
-                        pos_s = assert_terminal_halt_loop_signature(
-                            mon_sock, regs, regs2, symbols, stack_bottom_sym, stack_top_sym, label
-                        )
-                        return "", pos_s, None
-                    time.sleep(0.4)
+                        rip1, rsp1, rfl1 = parse_regs(regs, label)
+                        rip2, rsp2, rfl2 = parse_regs(regs2, label)
+                        if (
+                            rip1 == rip2
+                            and rsp1 == rsp2
+                            and (rfl1 & (1 << 9)) == 0
+                            and (rfl2 & (1 << 9)) == 0
+                        ):
+                            pos_s = assert_terminal_halt_loop_signature(
+                                mon_sock, regs, regs2, symbols, stack_bottom_sym, stack_top_sym, label
+                            )
+                            return "", pos_s, None
+                    time.sleep(0.25)
                     continue
                 time.sleep(0.1)
             else:
