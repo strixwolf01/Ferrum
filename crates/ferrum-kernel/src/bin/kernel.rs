@@ -524,6 +524,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             contract,
             layout,
             cpu_caps.nx_enabled,
+            cpu_caps.wp_enabled,
         )
         .is_err()
     {
@@ -706,6 +707,17 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             })
         });
         emit_fatal_and_halt(EVENT_STAGE, b"wp05 nx fault did not trigger");
+    }
+
+    #[cfg(feature = "test-wp05-ro-write")]
+    {
+        // Attempt supervisor-mode write to read-only Kernel `.rodata` mapping.
+        // With CR0.WP enabled, hardware traps with #PF ProtectionViolation (P=1, W=1, U=0 -> 0x03).
+        // SAFETY: Intentionally triggers controlled CR0.WP protection fault on `.rodata`.
+        unsafe {
+            core::ptr::write_volatile(r_start as *mut u64, 0xDEAD_BEEF_CAFE_BABEu64);
+        }
+        emit_fatal_and_halt(EVENT_STAGE, b"wp05 ro write did not trigger");
     }
 
     #[cfg(feature = "test-wp04-pmm")]

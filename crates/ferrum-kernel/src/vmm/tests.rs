@@ -173,8 +173,16 @@ fn setup_kernel_vmm() -> (Box<PmmAllocator>, Box<VmmManager>, MockPhysMem, MockT
     let mut vmm = Box::new(VmmManager::uninit());
     let mut mem = MockPhysMem::new();
     let tlb = MockTlb::new();
-    vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, default_layout(), true)
-        .unwrap();
+    vmm.init_kernel_space(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &contract,
+        default_layout(),
+        true,
+        true,
+    )
+    .unwrap();
     (pmm, vmm, mem, tlb)
 }
 
@@ -213,8 +221,28 @@ fn vmm_canonical_wx_nx_required_and_pte_validation() {
     let mut mem = MockPhysMem::new();
     let tlb = MockTlb::new();
     assert_eq!(
-        vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, default_layout(), false),
+        vmm.init_kernel_space(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &contract,
+            default_layout(),
+            false,
+            true
+        ),
         Err(VmmError::NxNotSupported)
+    );
+    assert_eq!(
+        vmm.init_kernel_space(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &contract,
+            default_layout(),
+            true,
+            false
+        ),
+        Err(VmmError::WriteProtectNotSupported)
     );
     assert_eq!(pmm.stats().free_frames, free_before);
     assert!(tlb.cr3_writes.borrow().is_empty());
@@ -602,4 +630,211 @@ fn vmm_capacity_exhaustion_and_page_fault_classification() {
         classify_page_fault(0x4, 0x1000).class,
         PageFaultClass::UnsupportedUserMapping
     );
+}
+
+#[test]
+fn vmm_map_user_range_per_page_failure_and_rollback_quarantine() {
+    let (mut pmm, mut vmm, mut mem, tlb) = setup_kernel_vmm();
+    let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    let b = pmm.allocate_frames(3, 1).unwrap();
+    let ur = VirtRange::from_base_pages(0x0040_0000, 3).unwrap();
+
+    // Pre-allocate intermediate page-table frames so `map_user_range` issues 1 `page_mut` per leaf PTE.
+    vmm.map_user_range(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &as_h,
+        ur,
+        &b,
+        0,
+        MapPermissions::USER_RW,
+    )
+    .unwrap();
+    vmm.unmap_user_range(&mut pmm, &mut mem, &tlb, &as_h, ur)
+        .unwrap();
+    assert_eq!(pmm.pin_count(&b), Ok(0));
+
+    // Forward failure at every page index (0, 1, 2) with successful rollback.
+    for fail_call in 1..=3 {
+        let mut fmem = FailingPhysMem::new(&mut mem, fail_call, false);
+        assert_eq!(
+            vmm.map_user_range(
+                &mut pmm,
+                &mut fmem,
+                &tlb,
+                &as_h,
+                ur,
+                &b,
+                0,
+                MapPermissions::USER_RW,
+            ),
+            Err(VmmError::HardwareAccessFailed)
+        );
+        assert_eq!(
+            vmm.space_state(&as_h),
+            Ok(AddressSpaceState::PrivateBuilding)
+        );
+        assert_eq!(pmm.pin_count(&b), Ok(0));
+        for page in 0..3 {
+            assert_eq!(
+                vmm.translate_software(&mem, as_h.root_phys().start(), 0x0040_0000 + page * 0x1000),
+                Err(VmmError::NotMapped)
+            );
+        }
+    }
+
+    // Rollback failure after installing page 0: space MUST be Quarantined and pin MUST be retained!
+    {
+        let mut fmem = FailingPhysMem::new(&mut mem, 2, true);
+        assert_eq!(
+            vmm.map_user_range(
+                &mut pmm,
+                &mut fmem,
+                &tlb,
+                &as_h,
+                ur,
+                &b,
+                0,
+                MapPermissions::USER_RW,
+            ),
+            Err(VmmError::HardwareAccessFailed)
+        );
+    }
+    assert_eq!(vmm.space_state(&as_h), Ok(AddressSpaceState::Quarantined));
+    assert_eq!(pmm.pin_count(&b), Ok(1));
+    assert_eq!(pmm.rollback_unpublished(b), Err(PmmError::ExtentPinned));
+    assert_eq!(
+        vmm.publish(&mem, &as_h),
+        Err(VmmError::InvalidLifecycleState)
+    );
+}
+
+#[test]
+fn vmm_protect_and_unmap_per_page_and_rollback_failures() {
+    let (mut pmm, mut vmm, mut mem, tlb) = setup_kernel_vmm();
+    let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    let b = pmm.allocate_frames(3, 1).unwrap();
+    let ur = VirtRange::from_base_pages(0x0040_0000, 3).unwrap();
+    vmm.map_user_range(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &as_h,
+        ur,
+        &b,
+        0,
+        MapPermissions::USER_RW,
+    )
+    .unwrap();
+    vmm.publish(&mem, &as_h).unwrap();
+    vmm.activate(&tlb, &as_h).unwrap();
+
+    // Active protect & unmap failure at every page index (0, 1, 2).
+    for fail_call in 1..=3 {
+        tlb.invlpgs.borrow_mut().clear();
+        {
+            let mut fmem = FailingPhysMem::new(&mut mem, fail_call, false);
+            assert_eq!(
+                vmm.protect_user_range(&mut fmem, &tlb, &as_h, ur, MapPermissions::USER_R),
+                Err(VmmError::HardwareAccessFailed)
+            );
+        }
+        assert_eq!(vmm.space_state(&as_h), Ok(AddressSpaceState::Published));
+        for page in 0..3 {
+            let pte = vmm
+                .translate_software(&mem, as_h.root_phys().start(), 0x0040_0000 + page * 0x1000)
+                .unwrap();
+            assert!(pte.is_present() && pte.is_writable());
+        }
+        if fail_call > 1 {
+            assert!(!tlb.invlpgs.borrow().is_empty());
+        }
+
+        {
+            let mut fmem = FailingPhysMem::new(&mut mem, fail_call, false);
+            assert_eq!(
+                vmm.unmap_user_range(&mut pmm, &mut fmem, &tlb, &as_h, ur),
+                Err(VmmError::HardwareAccessFailed)
+            );
+        }
+        assert_eq!(pmm.pin_count(&b), Ok(1));
+        for page in 0..3 {
+            assert!(
+                vmm.translate_software(&mem, as_h.root_phys().start(), 0x0040_0000 + page * 0x1000)
+                    .unwrap()
+                    .is_present()
+            );
+        }
+    }
+
+    // Inactive unmap failure at every page index (0, 1, 2).
+    vmm.deactivate_to_kernel(&tlb).unwrap();
+    for fail_call in 1..=3 {
+        let mut fmem = FailingPhysMem::new(&mut mem, fail_call, false);
+        assert_eq!(
+            vmm.unmap_user_range(&mut pmm, &mut fmem, &tlb, &as_h, ur),
+            Err(VmmError::HardwareAccessFailed)
+        );
+        assert_eq!(pmm.pin_count(&b), Ok(1));
+    }
+
+    // Unmap rollback failure -> Quarantined and pin retained!
+    {
+        let mut fmem = FailingPhysMem::new(&mut mem, 2, true);
+        assert_eq!(
+            vmm.unmap_user_range(&mut pmm, &mut fmem, &tlb, &as_h, ur),
+            Err(VmmError::HardwareAccessFailed)
+        );
+    }
+    assert_eq!(vmm.space_state(&as_h), Ok(AddressSpaceState::Quarantined));
+    assert_eq!(pmm.pin_count(&b), Ok(1));
+    let _ = b;
+}
+
+#[test]
+fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
+    let (mut pmm, mut vmm, mut mem, tlb) = setup_kernel_vmm();
+    let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    let b = pmm.allocate_frames(1, 1).unwrap();
+    let ur = VirtRange::from_base_pages(0x0040_0000, 1).unwrap();
+    vmm.map_user_range(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &as_h,
+        ur,
+        &b,
+        0,
+        MapPermissions::USER_RW,
+    )
+    .unwrap();
+
+    // Force-quarantine one of the intermediate PT frame slots in PMM so `destroy` fails
+    // specifically during page-table-frame reclamation (not backing unpin).
+    let slot_idx = as_h.slot_idx();
+    let pt_slot = vmm.pt_slot_idx(&as_h, 0).unwrap();
+    pmm.force_quarantine_slot_for_test(pt_slot as usize);
+
+    assert_eq!(
+        vmm.destroy(&mut pmm, &mut mem, as_h),
+        Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+    );
+    let (state, unresolved_pts, _has_root) = vmm.slot_state_and_unresolved_counts(slot_idx);
+    assert_eq!(state, AddressSpaceState::Quarantined);
+    assert!(unresolved_pts >= 1);
+
+    // Quarantined slot cannot be reused by subsequent `create_address_space` calls.
+    let mut extras = Vec::new();
+    for _ in 1..MAX_ADDRESS_SPACES {
+        extras.push(vmm.create_address_space(&mut pmm, &mut mem).unwrap());
+    }
+    assert_eq!(
+        vmm.create_address_space(&mut pmm, &mut mem),
+        Err(VmmError::AddressSpaceCapacityExhausted)
+    );
+    for e in extras {
+        vmm.destroy(&mut pmm, &mut mem, e).unwrap();
+    }
+    let _ = b;
 }

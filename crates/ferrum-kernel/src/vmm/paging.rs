@@ -29,6 +29,7 @@ pub enum VmmError {
     PhysAddressOutOfRange,
     WxViolation,
     NxNotSupported,
+    WriteProtectNotSupported,
     ProtectedKernelRange,
     SupervisorPermissionInUserSpace,
     KernelUserOverlap,

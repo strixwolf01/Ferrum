@@ -378,6 +378,13 @@ def main() -> None:
             "__entry_stack_bottom",
             "__entry_stack_top",
         ),
+        (
+            "test-wp05-ro-write",
+            "[FATAL] page fault class=Protection vec=014 err=00000003",
+            "wp05-ro-write.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:
         esp_f, syms_f = build_image(feat)

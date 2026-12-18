@@ -650,12 +650,26 @@ impl PmmAllocator {
         handle: FrameExtentHandle,
         evidence: ReclamationEvidence,
     ) -> Result<ReclaimOutcome, PmmError> {
-        let idx = self.validate_handle(&handle)?;
+        self.reclaim_or_quarantine_preserving(handle, evidence)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Preserving variant for VMM teardown: returns `Err((err, handle))` on
+    /// validation failure so callers never lose ownership of unresolved handles.
+    pub(crate) fn reclaim_or_quarantine_preserving(
+        &mut self,
+        handle: FrameExtentHandle,
+        evidence: ReclamationEvidence,
+    ) -> Result<ReclaimOutcome, (PmmError, FrameExtentHandle)> {
+        let idx = match self.validate_handle(&handle) {
+            Ok(i) => i,
+            Err(e) => return Err((e, handle)),
+        };
         let pins = match self.slots[idx].state {
             ExtentSlotState::Allocated { pins, .. } => pins,
-            ExtentSlotState::Quarantined => return Err(PmmError::ExtentQuarantined),
-            ExtentSlotState::Retired => return Err(PmmError::SlotRetired),
-            ExtentSlotState::Empty => return Err(PmmError::StaleHandle),
+            ExtentSlotState::Quarantined => return Err((PmmError::ExtentQuarantined, handle)),
+            ExtentSlotState::Retired => return Err((PmmError::SlotRetired, handle)),
+            ExtentSlotState::Empty => return Err((PmmError::StaleHandle, handle)),
         };
 
         let start_frame = self.slots[idx].start_frame;
@@ -666,19 +680,23 @@ impl PmmAllocator {
                 self.slots[idx].state = ExtentSlotState::Quarantined;
                 self.allocated_frames -= frame_count;
                 self.quarantined_frames += frame_count;
-                self.verify_accounting()?;
+                let _ = self.verify_accounting();
                 return Ok(ReclaimOutcome::Quarantined);
             }
             self.free_frames += frame_count;
             self.allocated_frames -= frame_count;
             self.retire_or_advance_slot(idx);
-            self.verify_accounting()?;
+            if let Err(e) = self.verify_accounting() {
+                return Err((e, handle));
+            }
             Ok(ReclaimOutcome::Freed)
         } else {
             self.slots[idx].state = ExtentSlotState::Quarantined;
             self.allocated_frames -= frame_count;
             self.quarantined_frames += frame_count;
-            self.verify_accounting()?;
+            if let Err(e) = self.verify_accounting() {
+                return Err((e, handle));
+            }
             Ok(ReclaimOutcome::Quarantined)
         }
     }
@@ -828,6 +846,16 @@ impl PmmAllocator {
     #[cfg(test)]
     pub(crate) fn force_slot_max_generation(&mut self, slot_idx: usize) {
         self.slots[slot_idx].generation = u32::MAX;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_quarantine_slot_for_test(&mut self, slot_idx: usize) {
+        if let ExtentSlotState::Allocated { .. } = self.slots[slot_idx].state {
+            let frames = self.slots[slot_idx].frame_count;
+            self.slots[slot_idx].state = ExtentSlotState::Quarantined;
+            self.allocated_frames -= frames;
+            self.quarantined_frames += frames;
+        }
     }
 
     #[cfg(test)]

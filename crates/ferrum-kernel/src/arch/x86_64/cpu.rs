@@ -17,6 +17,7 @@ pub enum CpuError {
     UnsupportedFiveLevelPaging,
     InvalidNxState,
     NxNotSupported,
+    WriteProtectFailed,
     InterruptsEnabled,
     UnsupportedPcidState,
 }
@@ -40,6 +41,7 @@ pub struct CpuSnapshot {
 pub struct CpuCapabilities {
     pub nx_supported: bool,
     pub nx_enabled: bool,
+    pub wp_enabled: bool,
 }
 
 const LEAF1_EDX_MSR: u32 = 1 << 5;
@@ -49,6 +51,7 @@ const EXT1_EDX_NX: u32 = 1 << 20;
 const EXT1_EDX_LM: u32 = 1 << 29;
 
 const CR0_PE: u64 = 1 << 0;
+const CR0_WP: u64 = 1 << 16;
 const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const CR4_LA57: u64 = 1 << 12;
@@ -99,6 +102,7 @@ pub const fn validate_cpu_snapshot(snap: &CpuSnapshot) -> Result<CpuCapabilities
     Ok(CpuCapabilities {
         nx_supported,
         nx_enabled,
+        wp_enabled: (snap.cr0 & CR0_WP) != 0,
     })
 }
 
@@ -122,57 +126,81 @@ pub const fn validate_nx_activation(
     Ok(true)
 }
 
-/// Probes the running x86_64 CPU, validates mandatory baseline invariants, and
-/// ensures NX (`IA32_EFER.NXE`) is enabled (activating it if supported but disabled).
+/// Validates `CR0.WP` (bit 16) readback after activation.
+pub const fn validate_wp_activation(after_cr0: u64) -> Result<bool, CpuError> {
+    if (after_cr0 & CR0_WP) == 0 {
+        Err(CpuError::WriteProtectFailed)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Probes the running x86_64 CPU, validates mandatory baseline invariants,
+/// activates `IA32_EFER.NXE` (if supported and disabled), and activates `CR0.WP`
+/// (supervisor write protection) with readback verification.
 #[cfg(target_arch = "x86_64")]
 pub fn ensure_nx_enabled() -> Result<CpuCapabilities, CpuError> {
     let caps = probe_and_validate_cpu()?;
     if !caps.nx_supported {
         return Err(CpuError::NxNotSupported);
     }
-    if caps.nx_enabled {
-        return Ok(caps);
+    if !caps.nx_enabled {
+        let efer_lo: u32;
+        let efer_hi: u32;
+        // SAFETY: MSR presence and NX support were verified by `probe_and_validate_cpu`.
+        unsafe {
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") 0xC000_0080u32,
+                out("eax") efer_lo,
+                out("edx") efer_hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        let before_efer = ((efer_hi as u64) << 32) | (efer_lo as u64);
+        let target_efer = before_efer | EFER_NXE;
+        let new_lo = target_efer as u32;
+        let new_hi = (target_efer >> 32) as u32;
+        let rb_lo: u32;
+        let rb_hi: u32;
+        // SAFETY: Setting IA32_EFER.NXE (bit 11) after CPUID NX verification, with readback.
+        unsafe {
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") 0xC000_0080u32,
+                in("eax") new_lo,
+                in("edx") new_hi,
+                options(nomem, nostack, preserves_flags)
+            );
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") 0xC000_0080u32,
+                out("eax") rb_lo,
+                out("edx") rb_hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        let after_efer = ((rb_hi as u64) << 32) | (rb_lo as u64);
+        validate_nx_activation(caps.nx_supported, before_efer, after_efer)?;
     }
-    let efer_lo: u32;
-    let efer_hi: u32;
-    // SAFETY: MSR presence and NX support were verified by `probe_and_validate_cpu`.
-    unsafe {
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") 0xC000_0080u32,
-            out("eax") efer_lo,
-            out("edx") efer_hi,
-            options(nomem, nostack, preserves_flags)
-        );
+
+    if !caps.wp_enabled {
+        let cur_cr0: u64;
+        let rb_cr0: u64;
+        // SAFETY: Enabling CR0.WP (bit 16) in ring 0 with readback verification.
+        unsafe {
+            core::arch::asm!("mov {}, cr0", out(reg) cur_cr0, options(nomem, nostack, preserves_flags));
+            let next_cr0 = cur_cr0 | CR0_WP;
+            core::arch::asm!("mov cr0, {}", in(reg) next_cr0, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("mov {}, cr0", out(reg) rb_cr0, options(nomem, nostack, preserves_flags));
+        }
+        validate_wp_activation(rb_cr0)?;
     }
-    let before_efer = ((efer_hi as u64) << 32) | (efer_lo as u64);
-    let target_efer = before_efer | EFER_NXE;
-    let new_lo = target_efer as u32;
-    let new_hi = (target_efer >> 32) as u32;
-    let rb_lo: u32;
-    let rb_hi: u32;
-    // SAFETY: Setting IA32_EFER.NXE (bit 11) after CPUID NX verification, with readback.
-    unsafe {
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") 0xC000_0080u32,
-            in("eax") new_lo,
-            in("edx") new_hi,
-            options(nomem, nostack, preserves_flags)
-        );
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") 0xC000_0080u32,
-            out("eax") rb_lo,
-            out("edx") rb_hi,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    let after_efer = ((rb_hi as u64) << 32) | (rb_lo as u64);
-    validate_nx_activation(caps.nx_supported, before_efer, after_efer)?;
+
     Ok(CpuCapabilities {
         nx_supported: true,
         nx_enabled: true,
+        wp_enabled: true,
     })
 }
 
@@ -301,6 +329,11 @@ mod tests {
                 EFER_LME | EFER_LMA | EFER_NXE
             ),
             Err(CpuError::InvalidNxState)
+        );
+        assert_eq!(validate_wp_activation(CR0_PE | CR0_PG | CR0_WP), Ok(true));
+        assert_eq!(
+            validate_wp_activation(CR0_PE | CR0_PG),
+            Err(CpuError::WriteProtectFailed)
         );
     }
 }

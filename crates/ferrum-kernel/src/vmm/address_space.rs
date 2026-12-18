@@ -162,7 +162,8 @@ impl VmmManager {
     }
 
     /// Initializes the Kernel-owned 4-level root page table from `BootContract` and `layout`,
-    /// then switches `CR3` to it. Fails closed if hardware NX is not enabled.
+    /// then switches `CR3` to it. Fails closed if hardware NX or CR0.WP is not enabled.
+    #[allow(clippy::too_many_arguments)]
     pub fn init_kernel_space(
         &mut self,
         pmm: &mut PmmAllocator,
@@ -171,12 +172,16 @@ impl VmmManager {
         contract: &BootContract,
         layout: KernelLayoutInfo,
         nx_enabled: bool,
+        wp_enabled: bool,
     ) -> Result<VmmStats, VmmError> {
         if self.initialized {
             return Err(VmmError::AlreadyInitialized);
         }
         if !nx_enabled {
             return Err(VmmError::NxNotSupported);
+        }
+        if !wp_enabled {
+            return Err(VmmError::WriteProtectNotSupported);
         }
         let vmm_id = alloc_vmm_id(&NEXT_VMM_ID)?;
         self.phys_addr_width = contract.phys_addr_width;
@@ -556,15 +561,37 @@ impl VmmManager {
             })();
 
             if let Err(e) = res {
+                let is_active = self.active_slot == Some(idx);
+                let mut rollback_ok = true;
                 for r in 0..mapped_pages {
-                    let _ = Self::write_existing_leaf_pte(
-                        mem,
-                        root_phys,
-                        vrange.start() + (r as u64) * PAGE_SIZE,
-                        PageTableEntry::EMPTY,
-                    );
+                    let rv = vrange.start() + (r as u64) * PAGE_SIZE;
+                    if Self::write_leaf_pte_restore(mem, root_phys, rv, PageTableEntry::EMPTY)
+                        .is_err()
+                    {
+                        rollback_ok = false;
+                        break;
+                    }
+                    if is_active {
+                        tlb.invlpg(rv);
+                    }
                 }
-                let _ = pmm.unpin(backing);
+                if rollback_ok && pmm.unpin(backing).is_ok() {
+                    return Err(e);
+                }
+                // Rollback or unpin failed: quarantine space and retain pin + mapping ownership.
+                self.spaces[idx].state = AddressSpaceState::Quarantined;
+                let m_idx = self.spaces[idx].mapping_len;
+                self.spaces[idx].mappings[m_idx] = MappingRecord {
+                    vrange,
+                    phys_start,
+                    perms,
+                    active: true,
+                    backing_allocator_id: backing.allocator_id(),
+                    backing_slot_idx: backing.slot_idx(),
+                    backing_generation: backing.generation(),
+                    pin_held: true,
+                };
+                self.spaces[idx].mapping_len += 1;
                 return Err(e);
             }
         }
@@ -900,13 +927,14 @@ impl VmmManager {
         let evidence = ReclamationEvidence::from_trusted_vmm_teardown(true, true, true, true);
         for slot in &mut self.spaces[idx].pt_frames[..self.spaces[idx].pt_len] {
             if let Some(h) = slot.take() {
-                match pmm.reclaim_or_quarantine(h, evidence) {
+                match pmm.reclaim_or_quarantine_preserving(h, evidence) {
                     Ok(ReclaimOutcome::Freed) => {}
                     Ok(ReclaimOutcome::Quarantined) => {
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
                         return Err(VmmError::InvalidLifecycleState);
                     }
-                    Err(e) => {
+                    Err((e, h_back)) => {
+                        *slot = Some(h_back);
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
                         return Err(VmmError::PmmError(e));
                     }
@@ -917,13 +945,14 @@ impl VmmManager {
         self.spaces[idx].mapping_len = 0;
 
         if let Some(root) = self.spaces[idx].root_frame.take() {
-            match pmm.reclaim_or_quarantine(root, evidence) {
+            match pmm.reclaim_or_quarantine_preserving(root, evidence) {
                 Ok(ReclaimOutcome::Freed) => {}
                 Ok(ReclaimOutcome::Quarantined) => {
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
                     return Err(VmmError::InvalidLifecycleState);
                 }
-                Err(e) => {
+                Err((e, root_back)) => {
+                    self.spaces[idx].root_frame = Some(root_back);
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
                     return Err(VmmError::PmmError(e));
                 }
@@ -943,6 +972,30 @@ impl VmmManager {
     pub fn space_state(&self, handle: &AddressSpaceHandle) -> Result<AddressSpaceState, VmmError> {
         let idx = self.validate_handle(handle)?;
         Ok(self.spaces[idx].state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_state_and_unresolved_counts(
+        &self,
+        slot_idx: u16,
+    ) -> (AddressSpaceState, usize, bool) {
+        let idx = slot_idx as usize;
+        let pt_some = self.spaces[idx]
+            .pt_frames
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        (
+            self.spaces[idx].state,
+            pt_some,
+            self.spaces[idx].root_frame.is_some(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pt_slot_idx(&self, handle: &AddressSpaceHandle, i: usize) -> Option<u16> {
+        let idx = handle.slot_idx() as usize;
+        self.spaces[idx].pt_frames[i].as_ref().map(|h| h.slot_idx())
     }
 
     pub fn translate_software(
@@ -1138,6 +1191,7 @@ impl VmmSlot {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn init_kernel_space(
         &self,
         mem: &mut dyn PhysPageAccessor,
@@ -1145,6 +1199,7 @@ impl VmmSlot {
         contract: &BootContract,
         layout: KernelLayoutInfo,
         nx_enabled: bool,
+        wp_enabled: bool,
     ) -> Result<VmmStats, VmmError> {
         if self
             .state
@@ -1156,7 +1211,8 @@ impl VmmSlot {
         let res = KERNEL_PMM.with_allocator(|pmm| {
             // SAFETY: `VMM_INITING` grants exclusive initialization access.
             unsafe {
-                (*self.inner.get()).init_kernel_space(pmm, mem, tlb, contract, layout, nx_enabled)
+                (*self.inner.get())
+                    .init_kernel_space(pmm, mem, tlb, contract, layout, nx_enabled, wp_enabled)
             }
         });
         match res {
