@@ -1,6 +1,6 @@
 # WP-06 Design — Single-Core Synchronization Core
 
-**Status:** Implemented for review (`dev`); awaiting independent review and owner acceptance.  
+**Status:** ACCEPTED / CLOSED (`7aecb2cbdefdaadf6ff60716defdecca76eb4dde`, CI [Run #50349407781](https://github.com/strixwolf01/Ferrum/actions/runs/50349407781); see [WP-06 log](WP-06.md)).  
 **Normative baseline:** [AC-06 §6.1](../architecture/docs/CONTRACTS/06-boot-platform-scheduler.md), [AC-03](../architecture/docs/CONTRACTS/03-memory.md), [FREEZE-01](../architecture/docs/CONTRACTS/FREEZE-01-kernel-core.md), [WP-02](WP-02.md), [WP-03](WP-03.md), [WP-04](WP-04.md), [WP-05](WP-05.md).
 
 ---

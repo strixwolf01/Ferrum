@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod arch;
 pub mod boot;
+pub mod cap;
 pub mod diag;
 pub mod init_state;
 pub mod irq;

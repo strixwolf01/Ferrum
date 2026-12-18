@@ -22,6 +22,8 @@ impl LockRank {
     pub const VMM: Self = Self(10);
     pub const PMM: Self = Self(20);
     pub const WAIT_QUEUE: Self = Self(30);
+    pub const CAP_DOMAIN: Self = Self(40);
+    pub const REVOCATION: Self = Self(50);
 
     pub const fn new(rank: u8) -> Self {
         Self(rank)
