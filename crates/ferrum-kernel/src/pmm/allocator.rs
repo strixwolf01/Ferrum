@@ -236,6 +236,7 @@ const fn align_down_u64(val: u64, align: u64) -> Option<u64> {
 pub struct PmmAllocator {
     allocator_id: u32,
     initialized: bool,
+    invariant_broken: bool,
     phys_addr_width: PhysAddrWidth,
     free_extents: [FreeExtent; MAX_FREE_EXTENTS],
     free_len: usize,
@@ -252,6 +253,7 @@ impl PmmAllocator {
         Self {
             allocator_id: 0,
             initialized: false,
+            invariant_broken: false,
             phys_addr_width: match PhysAddrWidth::new(36) {
                 Ok(w) => w,
                 Err(_) => panic!("valid baseline width"),
@@ -287,6 +289,7 @@ impl PmmAllocator {
         }
         let alloc_id = alloc_monotonic_id(id_counter)?;
 
+        self.invariant_broken = false;
         self.free_len = 0;
         self.total_admitted_frames = 0;
         self.free_frames = 0;
@@ -346,6 +349,7 @@ impl PmmAllocator {
 
     fn reset_uninit(&mut self) {
         self.initialized = false;
+        self.invariant_broken = false;
         self.free_len = 0;
         self.total_admitted_frames = 0;
         self.free_frames = 0;
@@ -374,6 +378,12 @@ impl PmmAllocator {
     }
 
     pub fn verify_accounting(&self) -> Result<(), PmmError> {
+        if self.invariant_broken {
+            return Err(PmmError::AccountingInconsistency);
+        }
+        if self.free_len > MAX_FREE_EXTENTS {
+            return Err(PmmError::AccountingInconsistency);
+        }
         let sum = self
             .free_frames
             .checked_add(self.allocated_frames)
@@ -399,6 +409,45 @@ impl PmmAllocator {
         if free_sum != self.free_frames {
             return Err(PmmError::AccountingInconsistency);
         }
+
+        let free_slice = &self.free_extents[..self.free_len];
+        let mut alloc_sum = 0u64;
+        let mut quar_sum = 0u64;
+        for slot in &self.slots {
+            let is_quar = match slot.state {
+                ExtentSlotState::Allocated { .. } => false,
+                ExtentSlotState::Quarantined => true,
+                ExtentSlotState::Empty | ExtentSlotState::Retired => continue,
+            };
+            if slot.frame_count == 0 {
+                return Err(PmmError::AccountingInconsistency);
+            }
+            let s_end = slot
+                .start_frame
+                .checked_add(slot.frame_count)
+                .ok_or(PmmError::ArithmeticOverflow)?;
+            if is_quar {
+                quar_sum = quar_sum
+                    .checked_add(slot.frame_count)
+                    .ok_or(PmmError::ArithmeticOverflow)?;
+            } else {
+                alloc_sum = alloc_sum
+                    .checked_add(slot.frame_count)
+                    .ok_or(PmmError::ArithmeticOverflow)?;
+            }
+            let pos = free_slice.partition_point(|ext| ext.start_frame < s_end);
+            if pos > 0 {
+                let cand_end = free_slice[pos - 1]
+                    .end_frame()
+                    .ok_or(PmmError::ArithmeticOverflow)?;
+                if cand_end > slot.start_frame {
+                    return Err(PmmError::AccountingInconsistency);
+                }
+            }
+        }
+        if alloc_sum != self.allocated_frames || quar_sum != self.quarantined_frames {
+            return Err(PmmError::AccountingInconsistency);
+        }
         Ok(())
     }
 
@@ -410,6 +459,13 @@ impl PmmAllocator {
     ) -> Result<FrameExtentHandle, PmmError> {
         if !self.initialized {
             return Err(PmmError::NotInitialized);
+        }
+        if self.invariant_broken {
+            return Err(PmmError::AccountingInconsistency);
+        }
+        if let Err(e) = self.verify_accounting() {
+            self.invariant_broken = true;
+            return Err(e);
         }
         if frame_count == 0 {
             return Err(PmmError::ZeroFrameCount);
@@ -593,6 +649,13 @@ impl PmmAllocator {
         if !self.initialized {
             return Err(PmmError::NotInitialized);
         }
+        if self.invariant_broken {
+            return Err(PmmError::AccountingInconsistency);
+        }
+        if let Err(e) = self.verify_accounting() {
+            self.invariant_broken = true;
+            return Err(e);
+        }
         if allocator_id != self.allocator_id {
             return Err(PmmError::ForeignAllocator);
         }
@@ -694,41 +757,59 @@ impl PmmAllocator {
         let start_frame = self.slots[idx].start_frame;
         let frame_count = self.slots[idx].frame_count;
         if let Err(e) = self.verify_accounting() {
+            self.invariant_broken = true;
             return PreservedReclaim::Failed(e, handle);
         }
         let Some(new_allocated) = self.allocated_frames.checked_sub(frame_count) else {
+            self.invariant_broken = true;
             return PreservedReclaim::Failed(PmmError::AccountingInconsistency, handle);
         };
 
         if evidence.is_complete() && pins == 0 {
             let Some(new_free) = self.free_frames.checked_add(frame_count) else {
+                self.invariant_broken = true;
                 return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
             };
-            if self.insert_free_extent(start_frame, frame_count).is_err() {
-                // Metadata full: quarantine rather than corrupting free-extent table.
-                let Some(new_quarantined) = self.quarantined_frames.checked_add(frame_count) else {
-                    return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
-                };
-                self.slots[idx].state = ExtentSlotState::Quarantined;
-                self.allocated_frames = new_allocated;
-                self.quarantined_frames = new_quarantined;
-                if let Err(e) = self.verify_accounting() {
-                    return PreservedReclaim::Failed(e, handle);
+            match self.insert_free_extent(start_frame, frame_count) {
+                Ok(()) => {
+                    self.free_frames = new_free;
+                    self.allocated_frames = new_allocated;
+                    self.retire_or_advance_slot(idx);
+                    PreservedReclaim::Freed
                 }
-                return PreservedReclaim::Quarantined(handle);
+                Err(PmmError::MetadataExhausted) => {
+                    // Genuine metadata-capacity failure (free list untouched): safe quarantine fallback.
+                    let Some(new_quarantined) = self.quarantined_frames.checked_add(frame_count)
+                    else {
+                        self.invariant_broken = true;
+                        return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
+                    };
+                    self.slots[idx].state = ExtentSlotState::Quarantined;
+                    self.allocated_frames = new_allocated;
+                    self.quarantined_frames = new_quarantined;
+                    if let Err(e) = self.verify_accounting() {
+                        self.invariant_broken = true;
+                        return PreservedReclaim::Failed(e, handle);
+                    }
+                    PreservedReclaim::Quarantined(handle)
+                }
+                Err(e) => {
+                    // Unexpected insertion error (e.g., overlap/arithmetic): fail closed and
+                    // prevent any further allocation from an inconsistent PMM.
+                    self.invariant_broken = true;
+                    PreservedReclaim::Failed(e, handle)
+                }
             }
-            self.free_frames = new_free;
-            self.allocated_frames = new_allocated;
-            self.retire_or_advance_slot(idx);
-            PreservedReclaim::Freed
         } else {
             let Some(new_quarantined) = self.quarantined_frames.checked_add(frame_count) else {
+                self.invariant_broken = true;
                 return PreservedReclaim::Failed(PmmError::ArithmeticOverflow, handle);
             };
             self.slots[idx].state = ExtentSlotState::Quarantined;
             self.allocated_frames = new_allocated;
             self.quarantined_frames = new_quarantined;
             if let Err(e) = self.verify_accounting() {
+                self.invariant_broken = true;
                 return PreservedReclaim::Failed(e, handle);
             }
             PreservedReclaim::Quarantined(handle)
@@ -902,6 +983,30 @@ impl PmmAllocator {
     #[cfg(test)]
     pub(crate) fn corrupt_free_frames_for_test(&mut self, delta: u64) {
         self.free_frames = self.free_frames.saturating_add(delta);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_overlapping_free_extent_for_test(
+        &mut self,
+        start_frame: u64,
+        frame_count: u64,
+    ) {
+        // Inject a duplicate/overlapping extent while keeping `free_frames` matching
+        // `free_sum` and `total_admitted_frames` balanced so ONLY the slot-overlap check catches it.
+        if self.free_len < MAX_FREE_EXTENTS {
+            let pos =
+                self.free_extents[..self.free_len].partition_point(|e| e.start_frame < start_frame);
+            for j in (pos..self.free_len).rev() {
+                self.free_extents[j + 1] = self.free_extents[j];
+            }
+            self.free_extents[pos] = FreeExtent {
+                start_frame,
+                frame_count,
+            };
+            self.free_len += 1;
+            self.free_frames += frame_count;
+            self.total_admitted_frames += frame_count;
+        }
     }
 
     #[cfg(test)]

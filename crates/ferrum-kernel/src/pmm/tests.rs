@@ -485,3 +485,147 @@ fn pmm_reclaim_preserving_accounting_failure_is_transactional() {
     }
     let _ = (h1_back, h2_back, drained);
 }
+
+#[test]
+fn pmm_reclaim_metadata_exhausted_quarantines_safely_and_remains_unallocatable() {
+    use super::allocator::PreservedReclaim;
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    // Region 0 (`[0x100, 0x103)`) provides 3 contiguous frames (`h_left`, `h_mid`, `h_right`)
+    // so `h_mid` is isolated from all free extents. Regions 1..=3 are 1-frame `4k+1` extents
+    // skipped by `allocate_frames(1, 4)`, and Region 4 (`4 * 1025` frames) provides 1020 splits
+    // without exhausting -> `free_len == 4 + 1020 = MAX_FREE_EXTENTS` (1024) using 1023 slots.
+    let raw = [
+        RawMemoryRegion {
+            range: PhysRange::from_base_len(0x100 * FRAME_SIZE, 3 * FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::from_base_len(0x201 * FRAME_SIZE, 4 * 1025 * FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::from_base_len(0x4001 * FRAME_SIZE, FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::from_base_len(0x4005 * FRAME_SIZE, FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+        RawMemoryRegion {
+            range: PhysRange::from_base_len(0x4009 * FRAME_SIZE, FRAME_SIZE, w).unwrap(),
+            class: MemoryClass::Usable,
+        },
+    ];
+    let contract = build_test_contract(&raw, &[]);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+
+    let h_left = pmm.allocate_frames(1, 1).unwrap();
+    let h_mid = pmm.allocate_frames(1, 1).unwrap();
+    let h_right = pmm.allocate_frames(1, 1).unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..(MAX_FREE_EXTENTS - 4) {
+        handles.push(pmm.allocate_frames(1, 4).unwrap());
+    }
+    assert_eq!(pmm.stats().free_extent_count, MAX_FREE_EXTENTS);
+
+    // `h_mid` is surrounded by `h_left` and `h_right` (not adjacent to any free extent),
+    // so reclaiming it requires inserting a new free extent into an already-full table -> `MetadataExhausted`.
+    let h_mid_range = h_mid.range();
+    let res = pmm
+        .reclaim_or_quarantine_preserving(h_mid, ReclamationEvidence::proven_complete_for_tests());
+    let h_mid_back = match res {
+        PreservedReclaim::Quarantined(h) => h,
+        other => panic!("expected MetadataExhausted quarantine fallback, got {other:?}"),
+    };
+    assert_eq!(h_mid_back.range(), h_mid_range);
+    assert!(pmm.verify_accounting().is_ok());
+
+    // Quarantined extent is absent from free extents and cannot be allocated again.
+    let (free_exts, free_len) = pmm.free_extents_snapshot();
+    let h_mid_frame = h_mid_range.start() / FRAME_SIZE;
+    for ext in &free_exts[..free_len] {
+        let ext_end = ext.end_frame().unwrap();
+        assert!(h_mid_frame < ext.start_frame || h_mid_frame >= ext_end);
+    }
+    let extra = pmm.allocate_frames(1, 1).unwrap();
+    assert_ne!(extra.range(), h_mid_range);
+    let _ = (h_left, h_right, handles, h_mid_back, extra);
+}
+
+#[test]
+fn pmm_reclaim_detects_free_list_overlap_with_allocated_and_quarantined_slots() {
+    use super::allocator::PreservedReclaim;
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x300 * FRAME_SIZE, 16 * FRAME_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let contract = build_test_contract(&raw, &[]);
+
+    // Subcase A: free extent overlaps an active `Allocated` slot.
+    {
+        let mut pmm = Box::new(PmmAllocator::uninit());
+        pmm.init_from_boot_contract(&contract).unwrap();
+        let h_left = pmm.allocate_frames(1, 1).unwrap();
+        let h_mid = pmm.allocate_frames(1, 1).unwrap();
+        let h_right = pmm.allocate_frames(1, 1).unwrap();
+        let mid_frame = h_mid.range().start() / FRAME_SIZE;
+
+        pmm.inject_overlapping_free_extent_for_test(mid_frame, 1);
+        assert_eq!(
+            pmm.verify_accounting(),
+            Err(PmmError::AccountingInconsistency)
+        );
+
+        // Must fail closed (`Failed`), NOT `Freed` or `Quarantined`, and preserve the unresolved handle.
+        let res = pmm.reclaim_or_quarantine_preserving(
+            h_mid,
+            ReclamationEvidence::proven_complete_for_tests(),
+        );
+        let h_mid_back = match res {
+            PreservedReclaim::Failed(PmmError::AccountingInconsistency, h) => h,
+            other => panic!("expected AccountingInconsistency, got {other:?}"),
+        };
+        assert_eq!(h_mid_back.range().start() / FRAME_SIZE, mid_frame);
+        // Subsequent allocations are blocked on inconsistent PMM.
+        assert_eq!(
+            pmm.allocate_frames(1, 1),
+            Err(PmmError::AccountingInconsistency)
+        );
+        let _ = (h_left, h_mid_back, h_right);
+    }
+
+    // Subcase B: free extent overlaps a `Quarantined` slot.
+    {
+        let mut pmm = Box::new(PmmAllocator::uninit());
+        pmm.init_from_boot_contract(&contract).unwrap();
+        let h_left = pmm.allocate_frames(1, 1).unwrap();
+        let h_mid = pmm.allocate_frames(1, 1).unwrap();
+        let h_right = pmm.allocate_frames(1, 1).unwrap();
+        let mid_frame = h_mid.range().start() / FRAME_SIZE;
+        pmm.quarantine(h_mid).unwrap();
+
+        pmm.inject_overlapping_free_extent_for_test(mid_frame, 1);
+        assert_eq!(
+            pmm.verify_accounting(),
+            Err(PmmError::AccountingInconsistency)
+        );
+
+        let res = pmm.reclaim_or_quarantine_preserving(
+            h_right,
+            ReclamationEvidence::proven_complete_for_tests(),
+        );
+        let h_right_back = match res {
+            PreservedReclaim::Failed(PmmError::AccountingInconsistency, h) => h,
+            other => panic!("expected AccountingInconsistency, got {other:?}"),
+        };
+        assert_eq!(
+            pmm.allocate_frames(1, 1),
+            Err(PmmError::AccountingInconsistency)
+        );
+        let _ = (h_left, h_right_back);
+    }
+}

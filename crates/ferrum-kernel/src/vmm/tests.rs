@@ -1030,6 +1030,42 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         }
         let _ = b;
     }
+
+    // Case 6: Free-list overlap with an allocated VMM frame during `destroy` fails closed,
+    // preserves all PT/root handles, and blocks subsequent allocations from inconsistent PMM.
+    {
+        let (mut pmm2, mut vmm2, mut mem2, tlb2) = setup_kernel_vmm();
+        let as_h = vmm2.create_address_space(&mut pmm2, &mut mem2).unwrap();
+        let b = pmm2.allocate_frames(1, 1).unwrap();
+        vmm2.map_user_range(
+            &mut pmm2,
+            &mut mem2,
+            &tlb2,
+            &as_h,
+            ur,
+            &b,
+            0,
+            MapPermissions::USER_RW,
+        )
+        .unwrap();
+        let slot_idx = as_h.slot_idx();
+        let root_frame = as_h.root_phys().start() / PAGE_SIZE;
+        pmm2.inject_overlapping_free_extent_for_test(root_frame, 1);
+
+        assert_eq!(
+            vmm2.destroy(&mut pmm2, &mut mem2, as_h),
+            Err(VmmError::PmmError(PmmError::AccountingInconsistency))
+        );
+        assert_eq!(
+            vmm2.slot_state_and_unresolved_counts(slot_idx),
+            (AddressSpaceState::Quarantined, 3, true)
+        );
+        assert_eq!(
+            pmm2.allocate_frames(1, 1),
+            Err(PmmError::AccountingInconsistency)
+        );
+        let _ = b;
+    }
 }
 
 #[test]
