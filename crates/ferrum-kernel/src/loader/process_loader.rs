@@ -266,7 +266,12 @@ pub fn load_and_spawn_user_process(
         return Err(LoadError::DomainCreateFailed);
     }
 
-    // 6. Pin AddressSpace for the User Thread, allocate & initialize via initialize_user_thread.
+    // 6. Publish AddressSpace, then pin it for the User Thread and initialize_user_thread.
+    if vmm.publish(mem, &as_handle).is_err() {
+        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
+        rollback_as(pmm, vmm, mem, as_handle);
+        return Err(LoadError::VmmPublishFailed);
+    }
     let as_pin = match vmm.pin_for_thread(&as_handle) {
         Ok(p) => p,
         Err(_) => {
@@ -322,16 +327,11 @@ pub fn load_and_spawn_user_process(
         return Err(LoadError::ThreadInitFailed);
     }
 
-    // 7. Attach Thread to Process, publish AddressSpace, commit Process.
+    // 7. Attach Thread to Process and commit Process.
     if procs.attach_thread(threads, proc_id, thread_id).is_err() {
         let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
         rollback_as(pmm, vmm, mem, as_handle);
         return Err(LoadError::ThreadCreateFailed);
-    }
-    if vmm.publish(mem, &as_handle).is_err() {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::VmmPublishFailed);
     }
     if procs
         .commit_process(domains, threads, sched, proc_id)
