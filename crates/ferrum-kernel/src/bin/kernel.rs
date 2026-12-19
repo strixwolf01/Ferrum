@@ -273,6 +273,17 @@ pub extern "C" fn ferrum_exception_fatal(
             msg[pos + i] = HEX[((err >> ((7 - i) * 4)) & 0xf) as usize];
         }
         pos += 8;
+        #[cfg(feature = "test-wp10-user")]
+        {
+            let mut detail = *b"pf cr2=0000000000000000 rip=0000000000000000";
+            let cr2_v = read_cr2();
+            let rip_v = frame.rip;
+            for i in 0..16 {
+                detail[7 + i] = HEX[((cr2_v >> ((15 - i) * 4)) & 0xf) as usize];
+                detail[28 + i] = HEX[((rip_v >> ((15 - i) * 4)) & 0xf) as usize];
+            }
+            emit_info(&detail);
+        }
         emit_fatal_and_halt(EVENT_EXCEPTION, &msg[..pos]);
     }
 
@@ -2213,6 +2224,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         }
 
         // 6. Publish & activate user CR3, set TSS.rsp0 & CpuLocal.current_kernel_rsp, and enter Ring 3!
+        emit_info(b"wp10:activate");
         set_runtime_tss_rsp0(kstack_top);
         cpu_local_mut().current_kernel_rsp = kstack_top;
         let act_ok = KERNEL_VMM.with_vmm(|vmm| {
@@ -2222,6 +2234,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if act_ok.ok().and_then(|r| r.ok()).is_none() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 activate cr3 failed");
         }
+        emit_info(b"wp10:enter");
 
         let frame = SyscallFrame {
             r15: 0,
