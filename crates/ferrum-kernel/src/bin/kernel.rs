@@ -2162,36 +2162,52 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             heap_base: 0,
             reserved: 0,
         };
-        let loaded = KERNEL_VMM
-            .with_vmm(|vmm| {
-                KERNEL_PMM.with_allocator(|pmm| {
-                    load_and_spawn_user_process(
-                        pmm,
-                        vmm,
-                        &mut accessor,
-                        &X86Tlb,
-                        &wp10_user_state::DOMAINS,
-                        &wp10_user_state::REVOCATION,
-                        &wp10_user_state::PROCS,
-                        &wp10_user_state::THREADS,
-                        &wp10_user_state::SCHED,
-                        LoadUserParams {
-                            service_tag: 0x1010,
-                            elf_bytes,
-                            hhdm_offset: hhdm,
-                            kstack,
-                            trampoline: wp10_user_trampoline,
-                            user_enter: _user_thread_enter as *const () as usize,
-                            priority: ThreadPriority::Normal,
-                            boot_info: placeholder_binfo,
-                        },
-                    )
-                })
+        let loaded = match KERNEL_VMM.with_vmm(|vmm| {
+            KERNEL_PMM.with_allocator(|pmm| {
+                load_and_spawn_user_process(
+                    pmm,
+                    vmm,
+                    &mut accessor,
+                    &X86Tlb,
+                    &wp10_user_state::DOMAINS,
+                    &wp10_user_state::REVOCATION,
+                    &wp10_user_state::PROCS,
+                    &wp10_user_state::THREADS,
+                    &wp10_user_state::SCHED,
+                    LoadUserParams {
+                        service_tag: 0x1010,
+                        elf_bytes,
+                        hhdm_offset: hhdm,
+                        kstack,
+                        trampoline: wp10_user_trampoline,
+                        user_enter: _user_thread_enter as *const () as usize,
+                        priority: ThreadPriority::Normal,
+                        boot_info: placeholder_binfo,
+                    },
+                )
             })
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|r| r.ok())
-            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 staged load failed"));
+        }) {
+            Ok(Ok(Ok(l))) => l,
+            Ok(Ok(Err(e))) => {
+                use ferrum_kernel::loader::LoadError;
+                let msg: &[u8] = match e {
+                    LoadError::Elf(_) => b"wp10 load: elf",
+                    LoadError::PmmAllocFailed => b"wp10 load: pmm alloc",
+                    LoadError::VmmCreateFailed => b"wp10 load: vmm create",
+                    LoadError::VmmMapFailed => b"wp10 load: vmm map",
+                    LoadError::VmmPinFailed => b"wp10 load: vmm pin",
+                    LoadError::VmmPublishFailed => b"wp10 load: vmm publish",
+                    LoadError::ProcessCreateFailed => b"wp10 load: proc create",
+                    LoadError::DomainCreateFailed => b"wp10 load: dom create",
+                    LoadError::ThreadCreateFailed => b"wp10 load: thread create",
+                    LoadError::ThreadInitFailed => b"wp10 load: thread init",
+                    LoadError::SchedulerEnqueueFailed => b"wp10 load: sched enqueue",
+                };
+                emit_fatal_and_halt(EVENT_STAGE, msg);
+            }
+            Ok(Err(_)) => emit_fatal_and_halt(EVENT_STAGE, b"wp10 load: pmm lock"),
+            Err(_) => emit_fatal_and_halt(EVENT_STAGE, b"wp10 load: vmm lock"),
+        };
 
         // 4. Grant real DiagnosticSink Handle+Cap and real cross-Domain IPC ChannelPair.
         let diag_rights =
