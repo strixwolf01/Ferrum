@@ -763,6 +763,42 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         kernel_virt_base: contract.kernel_image.virtual_base,
         hhdm_offset,
     };
+    // Stage `/boot/wp10-user.elf` into a PMM-owned Usable RAM extent while Limine's
+    // initial CR3 (which maps BootModule pages in HHDM) is still active.
+    #[cfg(feature = "test-wp10-user")]
+    let wp10_staged_elf: Option<(u64, usize)> = {
+        use ferrum_kernel::boot::MAX_BOOT_MODULES;
+        let mut found = None;
+        for i in 0..MAX_BOOT_MODULES {
+            if let Some(m) = contract.modules.get(i) {
+                let name = m.name.as_bytes();
+                if name.ends_with(b"wp10-user.elf") || name == b"wp10-user" {
+                    found = Some(m.phys_range);
+                    break;
+                }
+            }
+        }
+        let mod_range =
+            found.unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 module not found"));
+        let mod_len = mod_range.len() as usize;
+        if mod_len == 0 || mod_len > ferrum_kernel::loader::MAX_USER_ELF_SIZE {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp10 module size invalid");
+        }
+        let pages = mod_range.len().div_ceil(4096);
+        let ext = KERNEL_PMM
+            .with_allocator(|pmm| pmm.allocate_frames(pages, 1))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 stage alloc failed"));
+        let dst = (hhdm_offset.saturating_add(ext.start_phys())) as *mut u8;
+        let src = (hhdm_offset.saturating_add(mod_range.start())) as *const u8;
+        // SAFETY: Limine's active CR3 maps both BootModule `src` and PMM-owned `dst` in HHDM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst, mod_len);
+        }
+        Some((ext.start_phys(), mod_len))
+    };
+
     let mut hhdm_mem = HhdmPageAccessor {
         hhdm_offset,
         phys_limit: contract.phys_addr_width.exclusive_limit(),
@@ -1977,7 +2013,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             KERNEL_TSS_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR, install_runtime_gdt,
             set_runtime_tss_rsp0,
         };
-        use ferrum_kernel::boot::{MAX_BOOT_MODULES, published_contract};
+        use ferrum_kernel::boot::published_contract;
         use ferrum_kernel::cap::{CapScope, RIGHT_USE, RIGHT_WRITE, ResourceKind, ResourceRights};
         use ferrum_kernel::domain::DomainKind;
         use ferrum_kernel::loader::{PAGE_SIZE, validate_static_elf64};
@@ -2008,29 +2044,16 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 syscall msrs failed");
         }
 
-        // 2. Locate and validate `/boot/wp10-user.elf` from published BootContract.
+        // 2. Validate staged `/boot/wp10-user.elf` (copied into PMM-owned RAM before VMM switch).
+        let (staged_phys, staged_len) = wp10_staged_elf
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 module not staged"));
         let contract = published_contract()
             .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 no boot contract"));
-        let mut mod_phys = None;
-        for i in 0..MAX_BOOT_MODULES {
-            if let Some(m) = contract.modules.get(i) {
-                let name = m.name.as_bytes();
-                if name.ends_with(b"wp10-user.elf") || name == b"wp10-user" {
-                    mod_phys = Some(m.phys_range);
-                    break;
-                }
-            }
-        }
-        let mod_range =
-            mod_phys.unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 module not found"));
         let hhdm = contract
             .hhdm_offset
             .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 no hhdm"));
         let elf_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (hhdm.saturating_add(mod_range.start())) as *const u8,
-                mod_range.len() as usize,
-            )
+            core::slice::from_raw_parts((hhdm.saturating_add(staged_phys)) as *const u8, staged_len)
         };
         let elf = validate_static_elf64(elf_bytes)
             .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 elf validation failed"));
@@ -2038,7 +2061,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         // 3. Create user AddressSpace and map segments with strict W^X.
         let mut accessor = HhdmPageAccessor {
             hhdm_offset: hhdm,
-            phys_limit: 1u64 << (contract.phys_addr_width.bits().min(52) as u32),
+            phys_limit: contract.phys_addr_width.exclusive_limit(),
         };
         let as_handle = KERNEL_VMM
             .with_vmm(|vmm| {
