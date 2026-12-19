@@ -580,6 +580,7 @@ pub struct ChannelInner {
     pub dirs: [DirectionQueue; 2],
     pub pending_acks: [Option<PendingAckRecord>; MAX_PENDING_TRANSFER_RECORDS],
     pub pending_reclaims: [Option<PendingReclaimRecord>; MAX_PENDING_TRANSFER_RECORDS],
+    pub active_recovery_count: u16,
 }
 
 impl ChannelInner {
@@ -591,6 +592,7 @@ impl ChannelInner {
             dirs: [DirectionQueue::new(), DirectionQueue::new()],
             pending_acks: [None; MAX_PENDING_TRANSFER_RECORDS],
             pending_reclaims: [None; MAX_PENDING_TRANSFER_RECORDS],
+            active_recovery_count: 0,
         }
     }
 

@@ -218,6 +218,13 @@ impl TransferCoordinator {
         }
     }
 
+    /// Returns `true` if `tx_id` is still live/unresolved in the coordinator
+    /// (failing closed as `true` if the coordinator lock is contended).
+    pub(crate) fn is_tx_unresolved(&self, tx_id: TransferTxId) -> bool {
+        self.with_inner(|c| c.validate_tx(tx_id).is_ok())
+            .unwrap_or(true)
+    }
+
     fn with_inner<R>(
         &self,
         f: impl FnOnce(&mut TransferCoordinatorInner) -> R,

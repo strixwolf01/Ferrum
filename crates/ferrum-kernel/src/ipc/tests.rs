@@ -1616,7 +1616,6 @@ fn wp09_recover_transfer_install_rejects_closed_reused_and_mismatched_identities
         .unwrap();
     let _ = domains.release_lease(&rev, dom_a, src_l2);
 
-    let mut replacement_pair = None;
     let res2 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c2, || {
         let _ = ipc
             .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair2.ep_b)
@@ -1625,18 +1624,23 @@ fn wp09_recover_transfer_install_rejects_closed_reused_and_mismatched_identities
             ipc.consume_completion(c2).unwrap(),
             CompletionOutcome::PeerLost
         );
-        ipc.retire_closed_channel(pair2.channel).unwrap();
-        let rep = ipc
-            .create_channel_pair(&domains, &rev, dom_a, dom_b)
-            .unwrap();
-        assert_eq!(rep.channel.slot_idx(), pair2.channel.slot_idx());
-        assert_ne!(rep.channel.generation(), pair2.channel.generation());
-        replacement_pair = Some(rep);
+        // Channel retirement MUST be blocked while recovery still owns the Channel identity!
+        assert_eq!(
+            ipc.retire_closed_channel(pair2.channel),
+            Err(IpcError::QuiescencePending)
+        );
     });
-    assert_eq!(res2, Err(IpcError::StaleChannel));
+    assert_eq!(res2, Err(IpcError::EndpointClosed));
+    assert_eq!(ipc.ledger_count_for_test(), 0);
+    // Now retirement & reuse succeed cleanly.
+    ipc.retire_closed_channel(pair2.channel).unwrap();
+    let rep = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    assert_eq!(rep.channel.slot_idx(), pair2.channel.slot_idx());
+    assert_ne!(rep.channel.generation(), pair2.channel.generation());
 
     // Replacement Channel did NOT receive any capability!
-    let rep = replacement_pair.unwrap();
     let lease_rep_b = domains.lookup_lease(dom_b, rep.handle_b).unwrap();
     let auth_rep_b = EndpointAuth {
         domain: dom_b,
@@ -1870,5 +1874,179 @@ fn wp09_recover_transfer_install_rejects_msg_slot_reuse_and_tx_mismatch_and_quar
     domains.release_lease(&rev, dom_a, lease5a).unwrap();
 
     domains.release_lease(&rev, dom_a, src_l).unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+}
+
+#[test]
+fn wp09_recover_transfer_install_contention_pinning_and_ledger_capacity() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0xC333, 1);
+    let obj_rights =
+        ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+
+    // 1. Ledger capacity exhaustion fails BEFORE complete_committed_transfer (no irreversible install!).
+    let (src_h1, src_c1) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l1 = domains.lookup_lease(dom_a, src_h1).unwrap();
+    coord.inject_post_commit_install_failure_once();
+    let c1 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h1,
+            src_c1,
+            &src_l1,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 1, b"cap-full").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l1);
+    let tx1 = crate::cap::TransferTxId {
+        slot_idx: 0,
+        generation: 1,
+    };
+    ipc.fill_recovery_ledger_for_test(tx1, dom_b.domain_id());
+    assert_eq!(
+        ipc.recover_transfer_install(&domains, &coord, &rev, c1),
+        Err(IpcError::CapacityExceeded)
+    );
+    assert_eq!(
+        coord.tx_state_for_test(tx1),
+        Ok(crate::cap::TransferTxState::Committed)
+    );
+    ipc.clear_recovery_ledger_for_test();
+
+    // 2. Reacquire lock contention with NO active receiver lease: reclaims immediately & leaves ledger empty!
+    ipc.inject_reacquire_contention_once_for_test();
+    assert_eq!(
+        ipc.recover_transfer_install(&domains, &coord, &rev, c1),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(ipc.ledger_count_for_test(), 0);
+    assert!(!coord.is_tx_unresolved(tx1));
+    assert!(matches!(
+        domains.lookup_lease(dom_a, src_h1),
+        Err(DomainError::Cap(CapError::StaleHandle))
+    ));
+
+    // 3. Reacquire lock contention WITH active receiver lease: retains durable ledger entry,
+    //    blocks Channel retirement, and recovers idempotently once lease is released!
+    let (src_h2, src_c2) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l2 = domains.lookup_lease(dom_a, src_h2).unwrap();
+    coord.inject_post_commit_install_failure_once();
+    let c2 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h2,
+            src_c2,
+            &src_l2,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 2, b"contend-lease").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l2);
+
+    let mut held_lease = None;
+    ipc.inject_reacquire_contention_once_for_test();
+    let res_contend =
+        ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c2, || {
+            for s in 0..crate::cap::MAX_TRANSFER_RESERVATIONS as u16 {
+                for g in 1..6 {
+                    let cand = crate::cap::TransferTxId {
+                        slot_idx: s,
+                        generation: g,
+                    };
+                    if coord.tx_state_for_test(cand)
+                        == Ok(crate::cap::TransferTxState::InstalledPendingAcknowledgment)
+                        && let Some(h) = coord.installed_handle_for_test(cand)
+                        && let Ok(l) = domains.lookup_lease(dom_b, h)
+                    {
+                        held_lease = Some(l);
+                    }
+                }
+            }
+        });
+    assert_eq!(res_contend, Err(IpcError::Sync(SyncError::BusyOrRecursive)));
+    assert_eq!(ipc.ledger_count_for_test(), 1);
+    assert_eq!(
+        ipc.inspect_quarantine(pair.channel)
+            .unwrap()
+            .quarantined_transfers,
+        1
+    );
+
+    // Close endpoint while ledger still holds entry -> Quarantined, cannot retire!
+    assert_eq!(
+        ipc.close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair.ep_b)
+            .unwrap(),
+        ChannelLifecycleState::Quarantined
+    );
+    assert_eq!(
+        ipc.retire_closed_channel(pair.channel),
+        Err(IpcError::ChannelQuarantined)
+    );
+
+    // Release active receiver lease -> recover_ledger_entries resolves it, clears ledger, and is idempotent!
+    domains
+        .release_lease(&rev, dom_b, held_lease.unwrap())
+        .unwrap();
+    assert_eq!(
+        ipc.recover_ledger_entries(&domains, &coord, &rev).unwrap(),
+        0
+    );
+    assert_eq!(
+        ipc.recover_ledger_entries(&domains, &coord, &rev).unwrap(),
+        0
+    );
+    assert_eq!(ipc.ledger_count_for_test(), 0);
+
+    assert_eq!(
+        ipc.recover_quarantined_channel(&coord, &domains, &rev, pair.channel)
+            .unwrap(),
+        ChannelLifecycleState::Closed
+    );
+    assert_eq!(
+        ipc.consume_completion(c1).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    assert_eq!(
+        ipc.consume_completion(c2).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    ipc.retire_closed_channel(pair.channel).unwrap();
     domains.release_lease(&rev, dom_a, lease_a).unwrap();
 }

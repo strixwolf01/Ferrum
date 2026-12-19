@@ -3,7 +3,7 @@
 //! Global lock-rank ordering and Debug lockdep validation (`WP06-06`).
 //!
 //! Acquisition order is strictly increasing:
-//! `VMM (10) -> PMM (20) -> PROCESS (25) -> DOMAIN_MGR (28) -> WAIT_QUEUE (30) -> TRANSFER_COORD (35) -> CAP_DOMAIN (40) -> REVOCATION (50) -> IPC_CHANNEL (52) -> THREAD (55) -> SCHEDULER (60)`.
+//! `VMM (10) -> PMM (20) -> PROCESS (25) -> DOMAIN_MGR (28) -> WAIT_QUEUE (30) -> TRANSFER_COORD (35) -> CAP_DOMAIN (40) -> REVOCATION (50) -> IPC_CHANNEL (52) -> IPC_RECOVERY (53) -> THREAD (55) -> SCHEDULER (60)`.
 //! Debug builds validate rank ordering and non-recursion in fixed-capacity storage;
 //! Release builds track only an `active_locks` counter.
 
@@ -29,6 +29,7 @@ impl LockRank {
     pub const CAP_DOMAIN: Self = Self(40);
     pub const REVOCATION: Self = Self(50);
     pub const IPC_CHANNEL: Self = Self(52);
+    pub const IPC_RECOVERY: Self = Self(53);
     pub const THREAD: Self = Self(55);
     pub const SCHEDULER: Self = Self(60);
 
