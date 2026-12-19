@@ -77,18 +77,18 @@ Audited at `a4aa2726d4bee7f009b5e4bdb4bee137c22c3d56`:
 - `IA32_LSTAR` (`0xC000_0082`): virtual address of `_syscall_entry`.
 - `IA32_FMASK` (`0xC000_0084`): `0x0004_7700` (clears `TF, IF, DF, IOPL, NT, RF, AC` on `SYSCALL` entry).
 
-### 4.2 Canonical `SyscallFrame` (`#[repr(C)]`, 160 bytes = 20 `u64`s)
+### 4.2 Canonical `SyscallFrame` (`#[repr(C)]`, 144 bytes = 18 `u64`s, 16-byte aligned)
 Every syscall entry constructs **one** non-duplicated `SyscallFrame` on the active Thread's Kernel stack (`IF=0`, `DF=0`):
-- **Hardware-canonical return tail (top of stack at exit, 5 `u64`s for `IRETQ`):**
-  - `+120`: `user_rip: u64` (initialized from hardware `RCX` at `SYSCALL` entry)
-  - `+128`: `user_cs: u64` (fixed Kernel-owned `USER_CODE_SELECTOR = 0x5B`)
-  - `+136`: `user_rflags: u64` (initialized from hardware `R11`, sanitized via `sanitize_user_rflags`)
-  - `+144`: `user_rsp: u64` (saved from `gs:[USER_RSP_SCRATCH]`)
-  - `+152`: `user_ss: u64` (fixed Kernel-owned `USER_DATA_SELECTOR = 0x53`)
-- **Saved GPRs (`+0 .. +112`, 15 `u64`s):** `r15, r14, r13, r12, rbp, rbx, r10, r9, r8, rdi, rsi, rdx, rax` (plus 2 alignment/scratch slots or 13 GPRs + `iretq` tail = 18 `u64`s = 144 bytes, 16-byte aligned).
+- **Saved GPRs (`+0 .. +96`, 13 `u64`s):** `r15` (`+0`), `r14` (`+8`), `r13` (`+16`), `r12` (`+24`), `rbp` (`+32`), `rbx` (`+40`), `r10` (`+48`), `r9` (`+56`), `r8` (`+64`), `rdi` (`+72`), `rsi` (`+80`), `rdx` (`+88`), `rax` (`+96`).
+- **Hardware-canonical return tail (`+104 .. +136`, 5 `u64`s for `IRETQ`):**
+  - `+104`: `user_rip: u64` (initialized from hardware `RCX` at `SYSCALL` entry)
+  - `+112`: `user_cs: u64` (fixed Kernel-owned `USER_CODE_SELECTOR = 0x5B`)
+  - `+120`: `user_rflags: u64` (initialized from hardware `R11`, sanitized via `sanitize_user_rflags`)
+  - `+128`: `user_rsp: u64` (saved from `gs:[USER_RSP_SCRATCH]`)
+  - `+136`: `user_ss: u64` (fixed Kernel-owned `USER_DATA_SELECTOR = 0x53`)
 
 ### 4.3 Sanitized `RFLAGS` & Return Selection Contract
-`sanitize_user_rflags(r) = (r & 0x0000_0000_0000_0CD5) | 0x0000_0000_0000_0202`: preserves arithmetic/direction flags (`CF, PF, AF, ZF, SF, OF`), forces `IF=1` and bit 1 = `1`, clears `TF, DF, IOPL, NT, RF, VM, AC, VIF, VIP, ID`.
+`sanitize_user_rflags(r) = (r & 0x0000_0000_0000_08D5) | 0x0000_0000_0000_0202` preserves only `CF (0), PF (2), AF (4), ZF (6), SF (7), OF (11)`, always clears `DF (10)`, always sets `IF (9)` and reserved bit `1`, and clears `TF, IOPL, NT, RF, VM, AC, VIF, VIP, ID`. `SYSRETQ` eligibility uses this exact canonical expression.
 
 1. **Fatal Thread Termination (Neither `SYSRETQ` nor `IRETQ`):**
    - Triggered if `user_rip > 0x0000_7FFF_FFFF_FFFF`, `user_rsp > 0x0000_7FFF_FFFF_FFFF` (non-canonical or kernel-half), `user_cs != 0x5B`, or `user_ss != 0x53`.
@@ -151,11 +151,27 @@ Exactly **10 syscalls** (`0..=9`), `RAX` = number, `RDI..R9` = args, `RAX` = sta
 | `2` | `SYS_PROC_EXIT` | `exit_code, 0, 0, 0, 0, 0` | Never returns (or err) | Process Thread | Calls `ProcessManager::exit_process_with_ipc`, exits Thread |
 | `3` | `SYS_HANDLE_CLOSE` | `handle_raw, 0, 0, 0, 0, 0` | `0` / err | Calling Domain | Non-blocking; `DomainAuthority::close_handle` (immediate revocation) |
 | `4` | `SYS_DIAG_WRITE` | `handle, cap, buf_ptr, buf_len, 0, 0` | `0` (`RDX = written`) | `DiagnosticSink` (`RIGHT_USE \| RIGHT_WRITE`) | Non-blocking; stages `<= 128` B, calls `commit_effect`, writes serial |
-| `5` | `SYS_IPC_SEND` | `ep_handle, ep_cap, req_ptr, req_len, out_comp_ptr, flags` | `0` / err | `Endpoint` `RIGHT_USE \| RIGHT_WRITE` (+ optional move/derive cap) | Non-blocking; pins `out_comp_ptr` (`24` B), stages `UserIpcSendReq`, commits send. Copy-out failure stashes `CompletionToken` in `ThreadSlot.pending_send_completion` keyed by `request_cookie`; retry via `flags = IPC_SEND_FLAG_RETRIEVE_PENDING` |
-| `6` | `SYS_IPC_RECV` | `ep_handle, ep_cap, out_ptr, out_len, flags, 0` | `0` (`RDX = bytes`) / `WouldBlock` | `Endpoint` `RIGHT_USE \| RIGHT_READ` | Non-blocking; pins `out_ptr` (`UserIpcRecvRes`), commits `receive` (and drives internal `recover_transfer_install` if head is `CommittedInstalling`). Copy-out failure stashes `DeliveredMessage` in `ThreadSlot.pending_recv_delivery`; retry returns stashed result idempotently without re-installing caps |
-| `7` | `SYS_IPC_POLL_COMPLETION` | `comp_ptr, out_outcome_ptr, flags, 0, 0, 0` | `0` (`RDX = ready_0_1`) | Sender Domain | Non-blocking; stages `UserCompletionToken`, polls or consumes (`flags & 1`), pins & writes `u32` outcome |
+| `5` | `SYS_IPC_SEND` | `ep_handle, ep_cap, req_ptr, req_len, out_comp_ptr, flags` | `0` / err | `Endpoint` `RIGHT_USE \| RIGHT_WRITE` (+ optional move/derive cap) | Non-blocking; pins `out_comp_ptr` (`UserCompletionToken`, `24` B), stages `UserIpcSendReq` (`192` B), commits send. Copy-out failure stashes `CompletionToken` in `ThreadSlot.pending_send_completion` keyed by `request_cookie`; retry via `flags = IPC_SEND_FLAG_RETRIEVE_PENDING` |
+| `6` | `SYS_IPC_RECV` | `ep_handle, ep_cap, out_ptr, out_len, flags, 0` | `0` (`RDX = bytes`) / `WouldBlock` | `Endpoint` `RIGHT_USE \| RIGHT_READ` | Non-blocking; pins `out_ptr` (`UserIpcRecvRes`, `192` B), commits `receive` (and drives internal `recover_transfer_install` if head is `CommittedInstalling`). Copy-out failure stashes `DeliveredMessage` in `ThreadSlot.pending_recv_delivery`; retry returns stashed result idempotently without re-installing caps |
+| `7` | `SYS_IPC_POLL_COMPLETION` | `comp_ptr, out_outcome_ptr, flags, 0, 0, 0` | `0` (`RDX = ready_0_1`) | Sender Domain | Non-blocking; stages `UserCompletionToken` (`24` B), pre-pins `out_outcome_ptr` (`UserCompletionOutcome`, `16` B), calls non-destructive `poll_completion`. If `Some(outcome)`, copies out **before** calling `consume_completion` (`flags & 1`). A failed copy-out does **not** consume or retire the completion slot, leaving it retryable and generation-safe; concurrent `flags & 1` losers receive `StaleCompletion` / `AlreadyTerminal` |
 | `8` | `SYS_IPC_WAIT` | `ep_handle, ep_cap, cond, deadline_ns, 0, 0` | `0` (`RDX = WaitOutcome`) | `Endpoint` `RIGHT_USE` | **May block** via `register_waiter` + `Scheduler` (no locks held, no user ptrs) |
-| `9` | `SYS_IPC_CANCEL` | `comp_ptr, 0, 0, 0, 0, 0` | `0` / err | Sender Domain | Non-blocking; stages `UserCompletionToken`, calls `cancel_submission` |
+| `9` | `SYS_IPC_CANCEL` | `comp_ptr, 0, 0, 0, 0, 0` | `0` / err | Sender Domain | Non-blocking; stages `UserCompletionToken` (`24` B), calls `cancel_submission` |
+
+### 7.1 Exact Public ABI Structure Layouts (`#[repr(C)]`, Zero Kernel Types)
+All multi-field structs validate `size == sizeof(T)` and `version == 1` (`ABI-003`), reject non-zero reserved fields, and represent handles/capabilities/tokens as opaque `u64` scalars:
+
+1. **`UserAbiInfo`** (`16` bytes, align `8`):
+   - `+0` `size: u32` (in/out, `16`), `+4` `version: u32` (in/out, `1`), `+8` `features: u64` (out, `0`).
+2. **`UserBootInfo`** (`64` bytes, align `16`, `#[repr(C, align(16))]` placed at `0x0000_7FFF_FFFE_FFC0`):
+   - `+0` `size: u32` (out, `64`), `+4` `version: u32` (out, `1`), `+8` `abi_version: u32` (out, `1`), `+12` `flags: u32` (out, `0` reserved), `+16` `diag_handle: u64` (out), `+24` `diag_cap: u64` (out), `+32` `ipc_ep_handle: u64` (out), `+40` `ipc_ep_cap: u64` (out), `+48` `heap_base: u64` (out, `0` reserved), `+56` `reserved: u64` (out, `0`).
+3. **`UserCompletionToken`** (`24` bytes, align `8`):
+   - `+0` `size: u32` (in/out, `24`), `+4` `version: u32` (in/out, `1`), `+8` `token_lo: u64` (in/out), `+16` `token_hi: u64` (in/out).
+4. **`UserCompletionOutcome`** (`16` bytes, align `8`):
+   - `+0` `size: u32` (in/out, `16`), `+4` `version: u32` (in/out, `1`), `+8` `outcome_code: u32` (out: `0=InFlight, 1=Completed, 2=Cancelled, 3=TimedOut, 4=PeerLost, 5=Failed`), `+12` `reserved: u32` (out, `0`).
+5. **`UserIpcSendReq`** (`192` bytes, align `8`):
+   - `+0` `size: u32` (in, `192`), `+4` `version: u32` (in, `1`), `+8` `flags: u32` (in: bit 0 `HAS_CAP`, bit 1 `HAS_DEADLINE`, unknown bits rejected), `+12` `payload_len: u32` (in, `<= 128`), `+16` `msg_tag: u64` (in), `+24` `request_cookie: u64` (in), `+32` `deadline_ns: u64` (in), `+40` `cap_handle: u64` (in), `+48` `cap_token: u64` (in), `+56` `transfer_mode: u32` (in: `0=None, 1=Move, 2=Derive`), `+60` `reserved: u32` (in, must be `0`), `+64` `payload: [u8; 128]` (in).
+6. **`UserIpcRecvRes`** (`192` bytes, align `8`):
+   - `+0` `size: u32` (in/out, `192`), `+4` `version: u32` (in/out, `1`), `+8` `flags: u32` (out), `+12` `payload_len: u32` (out, `0..=128`), `+16` `msg_tag: u64` (out), `+24` `accepted_seq: u64` (out), `+32` `transferred_handle: u64` (out), `+40` `transferred_cap: u64` (out), `+48` `reserved0: u64` (out, `0`), `+56` `reserved1: u64` (out, `0`), `+64` `payload: [u8; 128]` (out).
 
 ---
 
@@ -169,7 +185,19 @@ Exactly **10 syscalls** (`0..=9`), `RAX` = number, `RDI..R9` = args, `RAX` = sta
   - `USER_IMAGE_MIN_VADDR = 0x0000_0000_0040_0000`
   - `USER_IMAGE_MAX_VADDR = 0x0000_7FFF_FFFF_0000`
   - `USER_STACK_SIZE = 16 * 1024` (16 KiB) + `4096` B guard page below; `USER_STACK_TOP = 0x0000_7FFF_FFFF_0000`.
-- **Validation:** `ET_EXEC`, `EM_X86_64`, `ELFCLASS64`, `ELFDATA2LSB`, `e_ehsize == 64`, `e_phentsize == 56`, `e_phoff` + `e_phnum * 56 <= elf.len()`. Accept only `PT_LOAD (1)` and `PT_NULL (0)`; **reject** `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, `PT_SHLIB`, and unknown `PF_*` bits (`!(p_flags & !0x7 == 0)`). Enforce `p_filesz <= p_memsz`, `p_offset + p_filesz <= elf.len()`, `p_align == 0x1000` (power of 2, `(p_vaddr - p_offset) % p_align == 0`), `W^X` (`PF_W | PF_X` rejected), non-overlapping page-aligned virtual ranges, and `e_entry` inside an executable (`PF_X`, `!PF_W`) `PT_LOAD` segment.
+- **Ordered Pre-Allocation Validation Rules (executed strictly before any PMM/VMM/Process allocation):**
+  1. Verify `64 <= elf.len() <= MAX_USER_ELF_SIZE`.
+  2. Verify ELF64 identity (`0x7F,"ELF"`, `ELFCLASS64 = 2`, `ELFDATA2LSB = 1`, `EI_VERSION = 1`), `e_type == ET_EXEC (2)`, `e_machine == EM_X86_64 (62)`, `e_version == 1`, `e_ehsize == 64`, `e_phentsize == 56`, `e_phnum <= MAX_USER_ELF_PHDRS`.
+  3. Checked arithmetic: `ph_end = e_phoff.checked_add((e_phnum as u64).checked_mul(56)?)? <= elf.len() as u64` and `e_phoff >= 64`.
+  4. Scan all `e_phnum` headers: accept only `PT_NULL (0)` and `PT_LOAD (1)` (reject `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, `PT_SHLIB`, and all other types). For each `PT_LOAD`:
+     - Increment `load_count` (`<= MAX_USER_LOAD_SEGMENTS`).
+     - Reject unknown `p_flags` (`p_flags & !0x7 != 0`), zero-permission segments (`p_flags & 0x7 == 0`), and `W^X` violations (`(p_flags & 0x6) == 0x6`).
+     - Reject `p_memsz == 0` and `p_filesz > p_memsz`.
+     - Checked arithmetic: `p_offset.checked_add(p_filesz)? <= elf.len() as u64` and `vaddr_end = p_vaddr.checked_add(p_memsz)?`.
+     - Verify `p_vaddr >= USER_IMAGE_MIN_VADDR` and `vaddr_end <= USER_IMAGE_MAX_VADDR`.
+     - Verify `p_align == 0x1000` and `(p_vaddr & 0xFFF) == (p_offset & 0xFFF)`.
+     - Compute checked page-rounded range `[page_floor(p_vaddr), page_ceil(vaddr_end))` (`<= USER_IMAGE_MAX_VADDR`) and reject if it overlaps any previously accepted `PT_LOAD` page-rounded range.
+  5. Require `load_count >= 1` and verify `e_entry` lies inside `[seg.p_vaddr .. seg.p_vaddr + seg.p_memsz)` of an accepted executable (`PF_X`, `!PF_W`) `PT_LOAD` segment.
 - **TLS Policy:** **Explicitly DEFERRED in WP-10.** `PT_TLS` is rejected; `IA32_FS_BASE = 0` for all WP-10 user Threads; `crates/ferrum-rt` uses zero TLS relocations.
 - **Rollback:** Any failure before `ProcessManager::commit_process` calls `VmmManager::destroy` (or quarantines on unpin failure) and `ProcessManager::abort_creation`; zero Threads are scheduled.
 
@@ -182,7 +210,7 @@ Exactly **10 syscalls** (`0..=9`), `RAX` = number, `RDI..R9` = args, `RAX` = sta
   - `UserBootInfo` (`#[repr(C)]`, 64 bytes, 16-byte aligned) is written at `0x0000_7FFF_FFFE_FFC0` (`USER_STACK_TOP - 64`).
   - Initial `RSP = 0x0000_7FFF_FFFE_FFC0` (`RSP % 16 == 0`), `RDI = 0x0000_7FFF_FFFE_FFC0`, all other GPRs = `0`.
   - `_start` (`#[unsafe(naked)]`) calls `rust_entry(info: &UserBootInfo) -> !` (pushing return address for SysV 16-byte alignment), then calls `SYS_PROC_EXIT(code)`.
-  - **Arguments/Environment:** None (`argc = 0`); configuration is exclusively via `UserBootInfo { size, version, abi_version, diag_handle, diag_cap, ipc_ep_handle, ipc_ep_cap }`.
+  - **Arguments/Environment:** None (`argc = 0`); configuration is exclusively via `UserBootInfo` (`64` B, `#[repr(C, align(16))]` per §7.1).
 - **Allocator:** Static `64 KiB` `.bss` bump allocator (`USER_HEAP_SIZE = 65536`) synchronized via `AtomicUsize` CAS (safe even if multi-Thread user code is added later); OOM returns `null_mut()`, panic handler writes via `SYS_DIAG_WRITE` (if cap present) and calls `SYS_PROC_EXIT(1)`.
 
 ---
@@ -211,9 +239,9 @@ Preserves exact `LockRank` order (`sync/rank.rs`): `VMM (10) -> PMM (20) -> PROC
 ## 12. Invariant-to-Test Traceability & QEMU/OVMF Plan (`test-wp10-user`)
 
 Every invariant maps to positive, negative/denial, and fault-injection tests:
-- **`SYS-001`:** `SYSCALL` arg/return round-trip; unknown syscall# denied; `IRETQ` fallback verified; non-canonical `RIP`/`RSP` terminates Thread; HMP `nmi` + PIT IRQ exercise `did_swapgs`.
-- **`SYS-002` / `ABI-003`:** `SYS_ABI_INFO` valid vs malformed `size`/`version`/alignment/flags; `SYS_IPC_SEND` copy-out fault + retry via `IPC_SEND_FLAG_RETRIEVE_PENDING`; `SYS_IPC_RECV` copy-out fault + idempotent retry without re-install.
-- **`MEM-005` / `MEM-007`:** Valid static ELF64 loads; `RWX`/`PT_INTERP`/`PT_TLS`/overlap/bad `e_entry` rejected; `copy_pins` blocks `unmap`/`destroy`; `CR2` outside pinned range is fatal; `unpin` failure quarantines `AddressSpace`.
+- **`SYS-001`:** `SYSCALL` arg/return round-trip; `sanitize_user_rflags` bit-level test proving `DF=1` on input is cleared to `DF=0` and `IF=1`/bit-1 preserved; unknown syscall# denied; `IRETQ` fallback verified; non-canonical `RIP`/`RSP` terminates Thread; HMP `nmi` + PIT IRQ exercise `did_swapgs`.
+- **`SYS-002` / `ABI-003`:** `SYS_ABI_INFO` valid vs malformed `size`/`version`/alignment/flags; `SYS_IPC_SEND` copy-out fault + retry via `IPC_SEND_FLAG_RETRIEVE_PENDING`; `SYS_IPC_RECV` copy-out fault + idempotent retry without re-install; `SYS_IPC_POLL_COMPLETION` (`flags = 1`) copy-out fault does NOT consume/retire completion slot and succeeds on retry.
+- **`MEM-005` / `MEM-007`:** Valid static ELF64 loads; oversized ELF, `e_phnum > 16`, `PT_LOAD > 4`, `p_memsz == 0`, integer overflow, `RWX`, `PT_INTERP`/`PT_TLS`, page-rounded overlap, and bad `e_entry` rejected before allocation; `copy_pins` blocks `unmap`/`protect`/`destroy`; `CR2` outside pinned range is fatal; `unpin` failure quarantines `AddressSpace`.
 - **`AUTH-001` / `PROC-003`:** `SYS_DIAG_WRITE` / `SYS_IPC_*` require valid `Handle+Cap`; failed ELF load leaves zero runnable Threads.
 - **QEMU/OVMF (`test-wp10-user`):** Boots `/boot/wp10-user.elf` in real Ring 3 (`CS=0x5B, SS=0x53`), executes `SYS_ABI_INFO`, `SYS_DIAG_WRITE`, unmapped user-copy fault containment, cross-Domain `SYS_IPC_SEND`/`RECV`/`WAIT`/`POLL_COMPLETION`, and `SYS_PROC_EXIT(0)`, emitting `[INFO] Wp10UserVerified`.
 
@@ -230,8 +258,8 @@ Every invariant maps to positive, negative/denial, and fault-injection tests:
 
 - [ ] `RUNTIME_GDT` + `IA32_STAR`/`LSTAR`/`FMASK`/`EFER.SCE` + `CR4.SMAP == 0` verified without breaking `check-kernel-elf.py`.
 - [ ] `rdmsr 0xC000_0101` bit-63 `swapgs` active in `_nmi_entry`, `_exception_common`, and `_irq_common`.
-- [ ] Single `SyscallFrame`, `SYSRETQ` validation, `IRETQ` fallback, and non-canonical termination implemented.
+- [ ] Single `SyscallFrame` (`144` B), `sanitize_user_rflags` (`0x8D5 | 0x202`, `DF=0`), `SYSRETQ` validation, `IRETQ` fallback, and non-canonical termination implemented.
 - [ ] `copy_pins`, `MAX_USER_COPY_LEN = 512`, `_user_copy_bytes`, and `CR2`-checked `#PF` recovery tested.
-- [ ] All 10 `v1` syscalls + `ThreadSlot` committed-result recovery implemented and tested.
-- [ ] Static ELF64 loader (`/boot/wp10-user.elf`, `PT_TLS` deferred) + `crates/ferrum-rt` operational in Ring 3 (`[INFO] Wp10UserVerified`).
+- [ ] All 10 `v1` syscalls, exact `#[repr(C)]` ABI structs, failure-safe `SYS_IPC_POLL_COMPLETION` (`flags & 1`), and `ThreadSlot` committed-result recovery implemented and tested.
+- [ ] Static ELF64 pre-allocation validation (bounds, overflow, page-rounded overlap, `W^X`, `PT_TLS` deferred) + `crates/ferrum-rt` operational in Ring 3 (`[INFO] Wp10UserVerified`).
 - [ ] Full `cargo test --workspace --locked`, Clippy, ELF checks, `check-docs.py`, `verify-qemu-runtime.py`, and CI pass.
