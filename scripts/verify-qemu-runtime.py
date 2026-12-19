@@ -127,7 +127,11 @@ def assert_terminal_halt_loop_signature(
         raise SystemExit(f"{label}: RFLAGS.IF is set (RFL=0x{rfl1:x})")
 
     bot = symbols[stack_bottom_sym][0]
-    top = symbols[stack_top_sym][0]
+    top = (
+        bot + symbols[stack_bottom_sym][1]
+        if stack_bottom_sym == stack_top_sym
+        else symbols[stack_top_sym][0]
+    )
     if not (bot <= rsp1 < top):
         raise SystemExit(
             f"{label}: RSP=0x{rsp1:016x} outside {stack_bottom_sym}..{stack_top_sym} [0x{bot:016x}, 0x{top:016x})"
@@ -417,8 +421,8 @@ def main() -> None:
             "test-wp10-user",
             "[INFO] Wp10UserVerified",
             "wp10-user.log",
-            "__entry_stack_bottom",
-            "__entry_stack_top",
+            "WP10_KSTACK",
+            "WP10_KSTACK",
         ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:

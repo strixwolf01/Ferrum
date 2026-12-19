@@ -133,6 +133,11 @@ mod wp10_user_state {
     pub static REVOCATION: RevocationAuthority = RevocationAuthority::new();
     pub static USER_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 
+    #[repr(align(16))]
+    pub struct SyscallStack(pub [u8; 32 * 1024]);
+    #[unsafe(no_mangle)]
+    pub static mut WP10_KSTACK: SyscallStack = SyscallStack([0u8; 32 * 1024]);
+
     pub fn active_domain() -> ManagedDomainId {
         let slot = DOM_SLOT.load(Ordering::Acquire) as u16;
         let dom_gen = DOM_GEN.load(Ordering::Acquire) as u32;
@@ -2023,12 +2028,8 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         };
         use ferrum_kernel::vmm::paging::MapPermissions;
 
-        #[repr(align(16))]
-        struct SyscallStack([u8; 32 * 1024]);
-        static mut WP10_KSTACK: SyscallStack = SyscallStack([0u8; 32 * 1024]);
-
         let kstack_top = unsafe {
-            let base = core::ptr::addr_of!(WP10_KSTACK.0) as usize;
+            let base = core::ptr::addr_of!(wp10_user_state::WP10_KSTACK.0) as usize;
             (base + 32 * 1024) as u64
         };
 
@@ -2246,10 +2247,14 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 map bootinfo failed");
         }
 
-        // 6. Publish & activate user CR3, set TSS.rsp0 & CpuLocal.current_kernel_rsp, and enter Ring 3!
-        emit_info(b"wp10:activate");
+        // 6. Publish & activate user CR3, set TSS.rsp0 & CpuLocal thread state, and enter Ring 3!
         set_runtime_tss_rsp0(kstack_top);
-        cpu_local_mut().current_kernel_rsp = kstack_top;
+        {
+            let local = cpu_local_mut();
+            local.current_kernel_rsp = kstack_top;
+            local.current_thread_slot = 0;
+            local.current_thread_gen = 1;
+        }
         let act_ok = KERNEL_VMM.with_vmm(|vmm| {
             vmm.publish(&accessor, &as_handle)?;
             vmm.activate(&X86Tlb, &as_handle)
@@ -2257,7 +2262,6 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if act_ok.ok().and_then(|r| r.ok()).is_none() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 activate cr3 failed");
         }
-        emit_info(b"wp10:enter");
 
         let frame = SyscallFrame {
             r15: 0,
