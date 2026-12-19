@@ -1,8 +1,9 @@
 # WP-10 — Syscall ABI & Userspace Runtime Design
 
-**Work Package:** WP-10  
-**Status:** Design-only (`NOT STARTED` for implementation; **WP-09** is `ACCEPTED / CLOSED` at `a4aa2726d4bee7f009b5e4bdb4bee137c22c3d56`).  
-**Baseline Commit:** `a4aa2726d4bee7f009b5e4bdb4bee137c22c3d56` (`dev` == `origin/dev`; `main` == `origin/main` at `c3572932ca7a902c2337ad5c64b0800b53bd255e`).  
+**Work Package:** WP-10
+**Design Status:** **ACCEPTED / CLOSED** (explicitly owner-accepted on `2026-12-19` at design commit `63566247cdabc2524d49b713f51f1a50b7b5f6f9`; parent `bc07cbbc7d66c8971068f96a057d2f9e82c2fa42`).
+**Implementation Status:** **NOT STARTED** (requires separate explicit owner authorization; **WP-09** is `ACCEPTED / CLOSED` at `a4aa2726d4bee7f009b5e4bdb4bee137c22c3d56`).
+**Baseline Commit:** `a4aa2726d4bee7f009b5e4bdb4bee137c22c3d56` (`main` == `origin/main` at `c3572932ca7a902c2337ad5c64b0800b53bd255e`).
 **Normative Contracts:**
 - [AC-01 Identity & Authority](../architecture/docs/CONTRACTS/01-identity-authority.md)
 - [AC-02 Process & Execution](../architecture/docs/CONTRACTS/02-process-execution.md)
