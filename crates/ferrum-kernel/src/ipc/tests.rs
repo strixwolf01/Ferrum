@@ -800,7 +800,7 @@ fn wp09_capability_transfer_move_derive_fault_injection_and_quarantine_recovery(
         .unwrap();
     // Invisible to receive() while CommittedInstalling!
     assert_eq!(ipc.receive(&domains, &rev, &coord, &auth_b).unwrap(), None);
-    ipc.recover_transfer_install(&domains, &coord, c_rec)
+    ipc.recover_transfer_install(&domains, &coord, &rev, c_rec)
         .unwrap();
     let d2 = ipc
         .receive(&domains, &rev, &coord, &auth_b)
@@ -1047,7 +1047,8 @@ fn wp09_fifo_head_blocks_bypass_of_committed_installing_and_recovers_in_order() 
     assert!(matches!(w_res, IpcWaitResult::Blocked { .. }));
 
     // 2. Recover installation -> seq 1 becomes Visible at head and delivers BEFORE seq 2.
-    ipc.recover_transfer_install(&domains, &coord, c1).unwrap();
+    ipc.recover_transfer_install(&domains, &coord, &rev, c1)
+        .unwrap();
     let d1 = ipc
         .receive(&domains, &rev, &coord, &auth_b)
         .unwrap()
@@ -1505,4 +1506,369 @@ fn wp09_process_teardown_stays_exiting_while_ipc_reclaim_blocked_and_retries_cle
     assert_eq!(st3.state, ProcessState::Exited);
     assert_eq!(st3.exit_code, Some(13));
     assert!(st3.domains_reclaimed);
+}
+
+#[test]
+fn wp09_recover_transfer_install_rejects_closed_reused_and_mismatched_identities() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0xA111, 1);
+    let obj_rights = ResourceRights::new(
+        ResourceKind::MemoryObject,
+        RIGHT_READ | RIGHT_TRANSFER | RIGHT_DERIVE,
+    )
+    .unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    // 1. Channel closed during the out-of-lock transfer completion window.
+    let pair1 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease1a = domains.lookup_lease(dom_a, pair1.handle_a).unwrap();
+    let auth1a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair1.ep_a,
+        handle: pair1.handle_a,
+        cap: pair1.cap_a,
+        lease: &lease1a,
+    };
+    coord.inject_post_commit_install_failure_once();
+    let c1 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth1a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 1, b"close-win").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l);
+
+    let res1 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c1, || {
+        // Interleave: close ep_b while out-of-lock!
+        let _ = ipc
+            .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair1.ep_b)
+            .unwrap();
+    });
+    assert_eq!(res1, Err(IpcError::EndpointClosed));
+    // Moved authority is NEVER restored to sender!
+    assert!(matches!(
+        domains.lookup_lease(dom_a, src_h),
+        Err(DomainError::Cap(CapError::StaleHandle))
+    ));
+    assert_eq!(
+        ipc.consume_completion(c1).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    ipc.retire_closed_channel(pair1.channel).unwrap();
+    domains.release_lease(&rev, dom_a, lease1a).unwrap();
+
+    // 2. Channel retired and slot reused during the out-of-lock window.
+    let (src_h2, src_c2) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l2 = domains.lookup_lease(dom_a, src_h2).unwrap();
+    let pair2 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease2a = domains.lookup_lease(dom_a, pair2.handle_a).unwrap();
+    let auth2a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair2.ep_a,
+        handle: pair2.handle_a,
+        cap: pair2.cap_a,
+        lease: &lease2a,
+    };
+    coord.inject_post_commit_install_failure_once();
+    let c2 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth2a,
+            ta,
+            dom_b,
+            src_h2,
+            src_c2,
+            &src_l2,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 2, b"reuse-win").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l2);
+
+    let mut replacement_pair = None;
+    let res2 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c2, || {
+        let _ = ipc
+            .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair2.ep_b)
+            .unwrap();
+        assert_eq!(
+            ipc.consume_completion(c2).unwrap(),
+            CompletionOutcome::PeerLost
+        );
+        ipc.retire_closed_channel(pair2.channel).unwrap();
+        let rep = ipc
+            .create_channel_pair(&domains, &rev, dom_a, dom_b)
+            .unwrap();
+        assert_eq!(rep.channel.slot_idx(), pair2.channel.slot_idx());
+        assert_ne!(rep.channel.generation(), pair2.channel.generation());
+        replacement_pair = Some(rep);
+    });
+    assert_eq!(res2, Err(IpcError::StaleChannel));
+
+    // Replacement Channel did NOT receive any capability!
+    let rep = replacement_pair.unwrap();
+    let lease_rep_b = domains.lookup_lease(dom_b, rep.handle_b).unwrap();
+    let auth_rep_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: rep.ep_b,
+        handle: rep.handle_b,
+        cap: rep.cap_b,
+        lease: &lease_rep_b,
+    };
+    assert_eq!(
+        ipc.receive(&domains, &rev, &coord, &auth_rep_b).unwrap(),
+        None
+    );
+    // Moved authority is still NOT restored to sender!
+    assert!(matches!(
+        domains.lookup_lease(dom_a, src_h2),
+        Err(DomainError::Cap(CapError::StaleHandle))
+    ));
+    domains.release_lease(&rev, dom_a, lease2a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_rep_b).unwrap();
+}
+
+#[test]
+fn wp09_recover_transfer_install_rejects_msg_slot_reuse_and_tx_mismatch_and_quarantines_blocked_reclaim()
+ {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0xB222, 1);
+    let obj_rights = ResourceRights::new(
+        ResourceKind::MemoryObject,
+        RIGHT_READ | RIGHT_TRANSFER | RIGHT_DERIVE,
+    )
+    .unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    // 3. MessageSlot generation reuse during out-of-lock window.
+    coord.inject_post_commit_install_failure_once();
+    let c3 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 3, b"msg-reuse").unwrap(),
+            None,
+        )
+        .unwrap();
+    let mut c3_replacement = None;
+    let res3 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c3, || {
+        // Cancel c3 (clears & advances MessageSlot generation) and enqueue a new CommittedInstalling msg at slot 0.
+        assert_eq!(
+            ipc.cancel_submission(Some(&domains), Some(&coord), Some(&rev), c3)
+                .unwrap(),
+            CompletionOutcome::Cancelled
+        );
+        coord.inject_post_commit_install_failure_once();
+        c3_replacement = Some(
+            ipc.send_with_transfer(
+                &domains,
+                &rev,
+                &coord,
+                &auth_a,
+                ta,
+                dom_b,
+                src_h,
+                src_c,
+                &src_l,
+                TransferMode::Derive {
+                    rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                    scope: CapScope::Full,
+                },
+                IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 4, b"new-msg").unwrap(),
+                None,
+            )
+            .unwrap(),
+        );
+    });
+    assert_eq!(res3, Err(IpcError::StaleCompletion));
+    // Replacement message remains safely CommittedInstalling and can still recover cleanly!
+    let c3_rep = c3_replacement.unwrap();
+    ipc.recover_transfer_install(&domains, &coord, &rev, c3_rep)
+        .unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+    let deliv = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deliv.payload_bytes(), b"new-msg");
+    assert_eq!(
+        ipc.consume_completion(c3_rep).unwrap(),
+        CompletionOutcome::Completed
+    );
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+
+    // 4. Different TransferTxId occupying the slot is rejected.
+    coord.inject_post_commit_install_failure_once();
+    let c4 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 5, b"tx-swap").unwrap(),
+            None,
+        )
+        .unwrap();
+    let res4 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c4, || {
+        ipc.replace_msg_tx_id_for_test(
+            c4,
+            crate::cap::TransferTxId {
+                slot_idx: 31,
+                generation: 99,
+            },
+        );
+    });
+    assert_eq!(res4, Err(IpcError::StaleCompletion));
+
+    // 5. Blocked reclaim during close-in-window preserves PendingReclaimRecord & Quarantined for retry.
+    let pair5 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease5a = domains.lookup_lease(dom_a, pair5.handle_a).unwrap();
+    let auth5a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair5.ep_a,
+        handle: pair5.handle_a,
+        cap: pair5.cap_a,
+        lease: &lease5a,
+    };
+    coord.inject_post_commit_install_failure_once();
+    let c5 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth5a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 6, b"blk-reclaim").unwrap(),
+            None,
+        )
+        .unwrap();
+    let mut held_lease = None;
+    let res5 = ipc.recover_transfer_install_with_hook_for_test(&domains, &coord, &rev, c5, || {
+        // Find the newly installed handle via coordinator slot and pin a receiver lease, then close ep_b.
+        for s in 0..crate::cap::MAX_TRANSFER_RESERVATIONS as u16 {
+            for g in 1..10 {
+                let candidate = crate::cap::TransferTxId {
+                    slot_idx: s,
+                    generation: g,
+                };
+                if coord.tx_state_for_test(candidate)
+                    == Ok(crate::cap::TransferTxState::InstalledPendingAcknowledgment)
+                    && let Some(h) = coord.installed_handle_for_test(candidate)
+                    && let Ok(l) = domains.lookup_lease(dom_b, h)
+                {
+                    held_lease = Some(l);
+                }
+            }
+        }
+        let _ = ipc
+            .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair5.ep_b)
+            .unwrap();
+    });
+    assert_eq!(res5, Err(IpcError::ChannelQuarantined));
+    assert_eq!(
+        ipc.inspect_quarantine(pair5.channel).unwrap().state,
+        ChannelLifecycleState::Quarantined
+    );
+    domains
+        .release_lease(&rev, dom_b, held_lease.unwrap())
+        .unwrap();
+    assert_eq!(
+        ipc.recover_quarantined_channel(&coord, &domains, &rev, pair5.channel)
+            .unwrap(),
+        ChannelLifecycleState::Closed
+    );
+    domains.release_lease(&rev, dom_a, lease5a).unwrap();
+
+    domains.release_lease(&rev, dom_a, src_l).unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
 }

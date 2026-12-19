@@ -933,12 +933,56 @@ impl IpcManager {
         }
     }
 
-    /// Retries receiver installation for a `CommittedInstalling` transfer message.
+    /// Retries receiver installation for a `CommittedInstalling` transfer message,
+    /// revalidating the complete Channel, Endpoint, Completion, MessageSlot, and
+    /// `TransferTxId` identity after out-of-lock transfer completion.
     pub fn recover_transfer_install(
         &self,
         domains: &DomainManager,
         coord: &TransferCoordinator,
+        revocation: &RevocationAuthority,
         token: channel::CompletionToken,
+    ) -> Result<(), IpcError> {
+        self.recover_transfer_install_inner(domains, coord, revocation, token, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recover_transfer_install_with_hook_for_test(
+        &self,
+        domains: &DomainManager,
+        coord: &TransferCoordinator,
+        revocation: &RevocationAuthority,
+        token: channel::CompletionToken,
+        after_complete_hook: impl FnOnce(),
+    ) -> Result<(), IpcError> {
+        self.recover_transfer_install_inner(domains, coord, revocation, token, after_complete_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_msg_tx_id_for_test(
+        &self,
+        token: channel::CompletionToken,
+        new_tx: TransferTxId,
+    ) {
+        if let Ok(slot) = self.channel_slot(token.channel_slot)
+            && let Ok(mut ch) = slot.lock.try_lock()
+            && ch.generation == token.channel_gen
+            && let Some(c) = ch.dirs[token.dir as usize]
+                .completions
+                .get(token.comp_slot as usize)
+            && let Some(m_idx) = c.msg_slot
+        {
+            ch.dirs[token.dir as usize].messages[m_idx as usize].tx_id = Some(new_tx);
+        }
+    }
+
+    fn recover_transfer_install_inner(
+        &self,
+        domains: &DomainManager,
+        coord: &TransferCoordinator,
+        revocation: &RevocationAuthority,
+        token: channel::CompletionToken,
+        after_complete_hook: impl FnOnce(),
     ) -> Result<(), IpcError> {
         self.require_init()?;
         let slot = self.channel_slot(token.channel_slot)?;
@@ -947,17 +991,39 @@ impl IpcManager {
             if ch.generation != token.channel_gen {
                 return Err(IpcError::StaleChannel);
             }
+            match ch.state {
+                ChannelLifecycleState::Active => {}
+                ChannelLifecycleState::Closing => return Err(IpcError::ChannelClosing),
+                ChannelLifecycleState::Closed => return Err(IpcError::EndpointClosed),
+                ChannelLifecycleState::Quarantined => return Err(IpcError::ChannelQuarantined),
+                ChannelLifecycleState::Empty
+                | ChannelLifecycleState::Constructing
+                | ChannelLifecycleState::Retired => return Err(IpcError::StaleChannel),
+            }
             let dir = token.dir as usize;
             if dir >= 2 {
                 return Err(IpcError::StaleCompletion);
+            }
+            let peer_side = EndpointSide::from_idx(dir).peer() as usize;
+            if ch.endpoints[dir].state != EndpointLifecycleState::Active {
+                return Err(IpcError::EndpointClosed);
+            }
+            if ch.endpoints[peer_side].state != EndpointLifecycleState::Active {
+                return Err(IpcError::PeerLost);
             }
             let c_idx = token.comp_slot as usize;
             let c = ch.dirs[dir]
                 .completions
                 .get(c_idx)
                 .ok_or(IpcError::StaleCompletion)?;
-            if c.generation != token.comp_gen || c.sender_domain != token.sender_domain {
+            if c.generation != token.comp_gen
+                || c.sender_domain != token.sender_domain
+                || c.sender_thread != token.sender_thread
+            {
                 return Err(IpcError::StaleCompletion);
+            }
+            if c.state != CompletionSlotState::InFlight {
+                return Err(IpcError::AlreadyTerminal);
             }
             let Some(m_idx) = c.msg_slot else {
                 return Err(IpcError::AlreadyTerminal);
@@ -967,7 +1033,6 @@ impl IpcManager {
                 return Err(IpcError::AlreadyTerminal);
             }
             let tx = m.tx_id.ok_or(IpcError::NotFound)?;
-            let peer_side = EndpointSide::from_idx(dir).peer() as usize;
             (
                 tx,
                 m_idx as usize,
@@ -980,16 +1045,95 @@ impl IpcManager {
         let receiver_auth = domains.authority(recv_dom)?;
         let (handle, cap) = complete_committed_transfer(coord, receiver_auth, tx_id)?;
 
-        let mut ch = slot.lock.try_lock()?;
+        after_complete_hook();
+
         let dir = token.dir as usize;
-        let m = &mut ch.dirs[dir].messages[msg_slot];
-        if m.generation == msg_gen && m.state == MessageSlotState::CommittedInstalling {
-            m.installed_cap = Some(TransferredCapability { handle, cap });
-            m.state = MessageSlotState::Visible;
-            drop(ch);
-            let _ = slot.waiters.readable[dir].wake_all();
+        let peer_side = EndpointSide::from_idx(dir).peer() as usize;
+        let publish_check: Result<(), (IpcError, bool)> = {
+            let mut ch = slot.lock.try_lock()?;
+            if ch.generation != token.channel_gen {
+                Err((IpcError::StaleChannel, false))
+            } else if ch.state != ChannelLifecycleState::Active {
+                let err = match ch.state {
+                    ChannelLifecycleState::Closing => IpcError::ChannelClosing,
+                    ChannelLifecycleState::Closed => IpcError::EndpointClosed,
+                    ChannelLifecycleState::Quarantined => IpcError::ChannelQuarantined,
+                    _ => IpcError::StaleChannel,
+                };
+                Err((err, true))
+            } else if ch.endpoints[dir].state != EndpointLifecycleState::Active
+                || ch.endpoints[dir].domain_id != token.sender_domain
+            {
+                Err((IpcError::EndpointClosed, true))
+            } else if ch.endpoints[peer_side].state != EndpointLifecycleState::Active {
+                Err((IpcError::PeerLost, true))
+            } else if ch.endpoints[peer_side].domain_id != recv_domain_id {
+                Err((IpcError::DomainMismatch, true))
+            } else {
+                let c_idx = token.comp_slot as usize;
+                let comp_valid = ch.dirs[dir].completions.get(c_idx).is_some_and(|c| {
+                    c.generation == token.comp_gen
+                        && c.sender_domain == token.sender_domain
+                        && c.sender_thread == token.sender_thread
+                        && c.state == CompletionSlotState::InFlight
+                        && c.msg_slot == Some(msg_slot as u16)
+                });
+                let m = &mut ch.dirs[dir].messages[msg_slot];
+                if !comp_valid
+                    || m.generation != msg_gen
+                    || m.state != MessageSlotState::CommittedInstalling
+                    || m.tx_id != Some(tx_id)
+                {
+                    Err((IpcError::StaleCompletion, true))
+                } else {
+                    m.installed_cap = Some(TransferredCapability { handle, cap });
+                    m.state = MessageSlotState::Visible;
+                    Ok(())
+                }
+            }
+        };
+
+        match publish_check {
+            Ok(()) => {
+                let _ = slot.waiters.readable[dir].wake_all();
+                Ok(())
+            }
+            Err((err, same_channel)) => {
+                // Do not publish into a mismatched/stale/closed/replacement slot and never
+                // restore moved authority to sender. Reclaim receiver-side authority or retain
+                // in pending_reclaims/Quarantined if reclamation cannot yet complete.
+                let reclaim_err =
+                    reclaim_abandoned_installed(coord, receiver_auth, revocation, tx_id).err();
+                let still_unresolved = matches!(
+                    reclaim_err,
+                    Some(
+                        CapError::InProgress
+                            | CapError::SyncViolation(_)
+                            | CapError::ResourceQuarantined
+                    )
+                );
+                if still_unresolved
+                    && same_channel
+                    && let Ok(mut ch) = slot.lock.try_lock()
+                    && ch.generation == token.channel_gen
+                {
+                    let _ = ch.push_pending_reclaim(PendingReclaimRecord {
+                        tx_id,
+                        receiver_domain: recv_domain_id,
+                        dir: dir as u8,
+                        comp_slot: token.comp_slot,
+                        comp_gen: token.comp_gen,
+                    });
+                    if matches!(
+                        ch.state,
+                        ChannelLifecycleState::Closing | ChannelLifecycleState::Closed
+                    ) {
+                        ch.state = ChannelLifecycleState::Quarantined;
+                    }
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     fn abort_reserved_queue_slot(&self, q_res: QueueReservationToken) {
