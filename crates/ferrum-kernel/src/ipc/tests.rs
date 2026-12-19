@@ -2050,3 +2050,429 @@ fn wp09_recover_transfer_install_contention_pinning_and_ledger_capacity() {
     ipc.retire_closed_channel(pair.channel).unwrap();
     domains.release_lease(&rev, dom_a, lease_a).unwrap();
 }
+
+struct RecoveryTestFixture {
+    rev: Box<RevocationAuthority>,
+    domains: Box<DomainManager>,
+    coord: Box<TransferCoordinator>,
+    _threads: Box<ThreadManager>,
+    _sched: Box<Scheduler>,
+    ipc: Box<IpcManager>,
+    dom_a: ManagedDomainId,
+    dom_b: ManagedDomainId,
+    ta: ThreadId,
+    pair: ChannelPair,
+    lease_a: crate::cap::OperationLease,
+    lease_b: crate::cap::OperationLease,
+    obj_res: ResourceIdentity,
+    obj_rights: ResourceRights,
+}
+
+impl RecoveryTestFixture {
+    fn new() -> Self {
+        let (rev, domains, coord, threads, sched, ipc) = setup_ipc_env();
+        let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+        let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+        let kw = domains
+            .create_domain(DomainKind::KernelWorker, None)
+            .unwrap();
+        let ta = threads
+            .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+            .unwrap();
+        let pair = ipc
+            .create_channel_pair(&domains, &rev, dom_a, dom_b)
+            .unwrap();
+        let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+        let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+        let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0xD00D, 1);
+        let obj_rights =
+            ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+        Self {
+            rev,
+            domains,
+            coord,
+            _threads: threads,
+            _sched: sched,
+            ipc,
+            dom_a,
+            dom_b,
+            ta,
+            pair,
+            lease_a,
+            lease_b,
+            obj_res,
+            obj_rights,
+        }
+    }
+
+    fn auth_a(&self) -> EndpointAuth<'_> {
+        EndpointAuth {
+            domain: self.dom_a,
+            endpoint: self.pair.ep_a,
+            handle: self.pair.handle_a,
+            cap: self.pair.cap_a,
+            lease: &self.lease_a,
+        }
+    }
+
+    fn auth_b(&self) -> EndpointAuth<'_> {
+        EndpointAuth {
+            domain: self.dom_b,
+            endpoint: self.pair.ep_b,
+            handle: self.pair.handle_b,
+            cap: self.pair.cap_b,
+            lease: &self.lease_b,
+        }
+    }
+
+    fn send_committed_installing(&self, tag: &[u8]) -> channel::CompletionToken {
+        let (src_h, src_c) = self
+            .domains
+            .grant_root(
+                &self.rev,
+                self.dom_a,
+                self.obj_res,
+                self.obj_rights,
+                CapScope::Full,
+            )
+            .unwrap();
+        let src_l = self.domains.lookup_lease(self.dom_a, src_h).unwrap();
+        self.coord.inject_post_commit_install_failure_once();
+        let auth_a = self.auth_a();
+        let comp = self
+            .ipc
+            .send_with_transfer(
+                &self.domains,
+                &self.rev,
+                &self.coord,
+                &auth_a,
+                self.ta,
+                self.dom_b,
+                src_h,
+                src_c,
+                &src_l,
+                TransferMode::Move,
+                IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 1, tag).unwrap(),
+                None,
+            )
+            .unwrap();
+        let _ = self.domains.release_lease(&self.rev, self.dom_a, src_l);
+        comp
+    }
+
+    fn hold_first_installed_lease(&self) -> Option<crate::cap::OperationLease> {
+        for s in 0..crate::cap::MAX_TRANSFER_RESERVATIONS as u16 {
+            for g in 1..8 {
+                let cand = crate::cap::TransferTxId {
+                    slot_idx: s,
+                    generation: g,
+                };
+                if self.coord.tx_state_for_test(cand)
+                    == Ok(crate::cap::TransferTxState::InstalledPendingAcknowledgment)
+                    && let Some(h) = self.coord.installed_handle_for_test(cand)
+                    && let Ok(l) = self.domains.lookup_lease(self.dom_b, h)
+                {
+                    return Some(l);
+                }
+            }
+        }
+        None
+    }
+
+    fn release_ep_leases(self) {
+        let _ = self
+            .domains
+            .release_lease(&self.rev, self.dom_a, self.lease_a);
+        let _ = self
+            .domains
+            .release_lease(&self.rev, self.dom_b, self.lease_b);
+    }
+}
+
+#[test]
+fn wp09_worker_does_not_reclaim_while_active_publisher_owns_entry() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"active-owner");
+
+    // While active publisher is between complete_committed_transfer and publish,
+    // recover_ledger_entries must skip the owned entry and leave it intact.
+    let mut worker_remaining = 0usize;
+    f.ipc
+        .recover_transfer_install_with_hook_for_test(&f.domains, &f.coord, &f.rev, comp, || {
+            worker_remaining = f
+                .ipc
+                .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(worker_remaining, 1);
+    assert_eq!(f.ipc.ledger_count_for_test(), 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+
+    // Subsequent worker cannot reclaim already-published message; receiver receives valid cap.
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    let auth_b = f.auth_b();
+    let recvd = f
+        .ipc
+        .receive(&f.domains, &f.rev, &f.coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    let tc = recvd.transferred_cap.unwrap();
+    let rl = f.domains.lookup_lease(f.dom_b, tc.handle).unwrap();
+    let read_req = ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap();
+    let mut effect = ResourceAuditEffect;
+    f.domains
+        .commit_effect(
+            &f.rev,
+            f.dom_b,
+            tc.handle,
+            tc.cap,
+            &rl,
+            f.obj_res,
+            read_req,
+            &CapScope::Full,
+            &mut effect,
+        )
+        .unwrap();
+    f.domains.release_lease(&f.rev, f.dom_b, rl).unwrap();
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_ledger_contention_after_install_protects_and_recovers() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"after-install-1");
+
+    // Case 1: ActiveReserved -> ActiveInstalled update contended, but active_owners still
+    // blocks background worker and normal publish succeeds cleanly.
+    f.ipc.inject_ledger_contention_after_install_once_for_test();
+    let mut seen_during_hook = 0usize;
+    f.ipc
+        .recover_transfer_install_with_hook_for_test(&f.domains, &f.coord, &f.rev, comp, || {
+            seen_during_hook = f
+                .ipc
+                .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(seen_during_hook, 1);
+    assert_eq!(f.ipc.ledger_count_for_test(), 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+
+    let auth_b = f.auth_b();
+    let recvd = f
+        .ipc
+        .receive(&f.domains, &f.rev, &f.coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert!(recvd.transferred_cap.is_some());
+
+    // Case 2: Ledger contended after install AND channel reacquire contended AND receiver lease held
+    // -> entry remains ActiveReserved with active_owners == false; worker inspects coordinator
+    // state (InstalledPendingAcknowledgment), reclaims once lease is released, and clears pin.
+    let comp2 = f.send_committed_installing(b"after-install-2");
+    f.ipc.inject_ledger_contention_after_install_once_for_test();
+    f.ipc.inject_reacquire_contention_once_for_test();
+    let mut held_lease = None;
+    let res = f.ipc.recover_transfer_install_with_hook_for_test(
+        &f.domains,
+        &f.coord,
+        &f.rev,
+        comp2,
+        || {
+            held_lease = f.hold_first_installed_lease();
+        },
+    );
+    assert_eq!(res, Err(IpcError::Sync(SyncError::BusyOrRecursive)));
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // While lease held, worker still sees 1 entry.
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        1
+    );
+    f.domains
+        .release_lease(&f.rev, f.dom_b, held_lease.unwrap())
+        .unwrap();
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_ledger_contention_on_publish_keeps_message_invisible_and_recoverable() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"publish-contend");
+
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    let res = f
+        .ipc
+        .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp);
+    assert_eq!(res, Err(IpcError::Sync(SyncError::BusyOrRecursive)));
+
+    // Message MUST remain CommittedInstalling (invisible), NOT Visible, and pin/ledger retained.
+    let auth_b = f.auth_b();
+    assert_eq!(
+        f.ipc
+            .receive(&f.domains, &f.rev, &f.coord, &auth_b)
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // Background worker safely reclaims installed receiver cap and clears pin + ledger.
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_concurrent_workers_do_not_double_reclaim_claimed_entry() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"two-workers");
+
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+
+    let mut second_worker_remaining = 0usize;
+    let first_worker_remaining = f
+        .ipc
+        .recover_ledger_entries_with_hook_for_test(&f.domains, &f.coord, &f.rev, || {
+            second_worker_remaining = f
+                .ipc
+                .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(second_worker_remaining, 1);
+    assert_eq!(first_worker_remaining, 0);
+    assert_eq!(f.ipc.ledger_count_for_test(), 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_pre_install_failure_with_pin_release_contention_preserves_tx_and_recovers() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"pre-install");
+
+    // Inject handle-commit failure (with clean rollback) so complete_committed_transfer
+    // fails while tx_state remains TransferTxState::Committed.
+    f.coord.inject_handle_commit_after_cap_failure_once();
+
+    // Channel contention during pre-install pin release retains ActiveReserved + pin.
+    f.ipc
+        .inject_channel_contention_on_pin_release_once_for_test();
+    assert!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp)
+            .is_err()
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // Ledger contention during worker pin release ALSO retains pin + ledger (no orphaned pin).
+    f.ipc
+        .inject_ledger_contention_on_pin_release_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        1
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // Uncontended worker sees tx_state == Committed, releases pin WITHOUT reclaiming tx!
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+
+    // Original transfer STILL installs & delivers cleanly!
+    f.ipc
+        .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp)
+        .unwrap();
+    let auth_b = f.auth_b();
+    let recvd = f
+        .ipc
+        .receive(&f.domains, &f.rev, &f.coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert!(recvd.transferred_cap.is_some());
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_channel_retirement_blocked_until_pin_and_ledger_clear_then_reusable() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"retire-pin");
+
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // Closing both endpoints while pin/ledger remain must not allow retirement.
+    let _ = f
+        .ipc
+        .close_endpoint(Some(&f.domains), Some(&f.coord), Some(&f.rev), f.pair.ep_a)
+        .unwrap();
+    let close_b = f
+        .ipc
+        .close_endpoint(Some(&f.domains), Some(&f.coord), Some(&f.rev), f.pair.ep_b)
+        .unwrap();
+    assert_ne!(close_b, ChannelLifecycleState::Empty);
+    assert!(f.ipc.retire_closed_channel(f.pair.channel).is_err());
+
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    let _ = f
+        .ipc
+        .recover_quarantined_channel(&f.coord, &f.domains, &f.rev, f.pair.channel);
+    let _ = f.ipc.consume_completion(comp);
+    f.ipc.retire_closed_channel(f.pair.channel).unwrap();
+
+    // Slot can be reused at a strictly newer generation.
+    let reused = f
+        .ipc
+        .create_channel_pair(&f.domains, &f.rev, f.dom_a, f.dom_b)
+        .unwrap();
+    assert_eq!(reused.channel.slot_idx, f.pair.channel.slot_idx);
+    assert!(reused.channel.generation > f.pair.channel.generation);
+    f.release_ep_leases();
+}

@@ -225,6 +225,17 @@ impl TransferCoordinator {
             .unwrap_or(true)
     }
 
+    /// Returns the current transaction state for `tx_id` during IPC recovery.
+    pub(crate) fn tx_state_for_recovery(
+        &self,
+        tx_id: TransferTxId,
+    ) -> Result<TransferTxState, CapError> {
+        self.with_inner(|c| {
+            let idx = c.validate_tx(tx_id)?;
+            Ok(c.records[idx].state)
+        })?
+    }
+
     fn with_inner<R>(
         &self,
         f: impl FnOnce(&mut TransferCoordinatorInner) -> R,
@@ -277,10 +288,7 @@ impl TransferCoordinator {
         &self,
         tx_id: TransferTxId,
     ) -> Result<TransferTxState, CapError> {
-        self.with_inner(|c| {
-            let idx = c.validate_tx(tx_id)?;
-            Ok(c.records[idx].state)
-        })?
+        self.tx_state_for_recovery(tx_id)
     }
 
     #[cfg(test)]

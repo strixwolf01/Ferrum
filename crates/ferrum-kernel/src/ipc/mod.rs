@@ -331,11 +331,21 @@ impl EndpointSide {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LedgerContentionPoint {
+    AfterInstall,
+    OnPublish,
+    OnPinRelease,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryLedgerState {
-    Reserved,
-    InstalledPendingCleanup,
-    ReclaimedPendingPinRelease,
+    ActiveReserved,
+    ActiveInstalled,
+    CleanupPending,
+    CleanupClaimed,
+    PinReleasePending,
+    PinReleaseClaimed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +360,16 @@ struct RecoveryLedgerEntry {
     recv_domain_id: DomainId,
 }
 
+struct ActiveFlagGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for ActiveFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Address-stable bounded IPC subsystem manager (`MAX_CHANNELS = 16`).
 ///
 /// Must reside at a stable address while Threads may block on its `WaitQueue`s;
@@ -358,8 +378,18 @@ pub struct IpcManager {
     initialized: AtomicBool,
     channels: [ChannelSlot; MAX_CHANNELS],
     recovery_ledger: TaskLock<[Option<RecoveryLedgerEntry>; MAX_PENDING_TRANSFER_RECORDS]>,
+    active_owners: [AtomicBool; MAX_PENDING_TRANSFER_RECORDS],
+    worker_claims: [AtomicBool; MAX_PENDING_TRANSFER_RECORDS],
     #[cfg(test)]
     force_reacquire_contention_once: AtomicBool,
+    #[cfg(test)]
+    force_ledger_contention_after_install_once: AtomicBool,
+    #[cfg(test)]
+    force_ledger_contention_on_publish_once: AtomicBool,
+    #[cfg(test)]
+    force_channel_contention_on_pin_release_once: AtomicBool,
+    #[cfg(test)]
+    force_ledger_contention_on_pin_release_once: AtomicBool,
 }
 
 impl IpcManager {
@@ -371,8 +401,18 @@ impl IpcManager {
                 LockRank::IPC_RECOVERY,
                 [None; MAX_PENDING_TRANSFER_RECORDS],
             ),
+            active_owners: [const { AtomicBool::new(false) }; MAX_PENDING_TRANSFER_RECORDS],
+            worker_claims: [const { AtomicBool::new(false) }; MAX_PENDING_TRANSFER_RECORDS],
             #[cfg(test)]
             force_reacquire_contention_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_ledger_contention_after_install_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_ledger_contention_on_publish_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_channel_contention_on_pin_release_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_ledger_contention_on_pin_release_once: AtomicBool::new(false),
         }
     }
 
@@ -1078,7 +1118,7 @@ impl IpcManager {
                 return Err(IpcError::CapacityExceeded);
             };
             ledger[l_idx] = Some(RecoveryLedgerEntry {
-                state: RecoveryLedgerState::Reserved,
+                state: RecoveryLedgerState::ActiveReserved,
                 channel_slot: token.channel_slot,
                 channel_gen: token.channel_gen,
                 dir: dir as u8,
@@ -1087,31 +1127,49 @@ impl IpcManager {
                 tx_id: tx,
                 recv_domain_id: recv_dom_id,
             });
+            self.active_owners[l_idx].store(true, Ordering::Release);
             ch.active_recovery_count = next_pins;
             (tx, m_idx as usize, m_gen, recv_dom_id, l_idx)
+        };
+        let _owner_guard = ActiveFlagGuard {
+            flag: &self.active_owners[ledger_idx],
         };
 
         let recv_dom = ManagedDomainId::from_domain_id_for_ipc(recv_domain_id);
         let receiver_auth = match domains.authority(recv_dom) {
             Ok(a) => a,
             Err(e) => {
-                self.release_reserved_recovery_pin(slot, token.channel_gen, ledger_idx);
+                self.atomic_release_pin_and_clear_ledger(
+                    slot,
+                    token.channel_gen,
+                    ledger_idx,
+                    tx_id,
+                    false,
+                );
                 return Err(e.into());
             }
         };
         let (handle, cap) = match complete_committed_transfer(coord, receiver_auth, tx_id) {
             Ok(pair) => pair,
             Err(e) => {
-                self.release_reserved_recovery_pin(slot, token.channel_gen, ledger_idx);
+                self.atomic_release_pin_and_clear_ledger(
+                    slot,
+                    token.channel_gen,
+                    ledger_idx,
+                    tx_id,
+                    false,
+                );
                 return Err(e.into());
             }
         };
 
-        // Irreversible receiver installation succeeded: durably latch InstalledPendingCleanup.
-        if let Ok(mut ledger) = self.recovery_ledger.try_lock()
+        // Irreversible receiver installation succeeded: transition to ActiveInstalled
+        // (active_owners[ledger_idx] remains true even if recovery_ledger is contended).
+        if let Ok(mut ledger) = self.try_lock_recovery_ledger(LedgerContentionPoint::AfterInstall)
             && let Some(entry) = ledger[ledger_idx].as_mut()
+            && entry.tx_id == tx_id
         {
-            entry.state = RecoveryLedgerState::InstalledPendingCleanup;
+            entry.state = RecoveryLedgerState::ActiveInstalled;
         }
 
         after_complete_hook();
@@ -1148,10 +1206,6 @@ impl IpcManager {
         };
 
         let same_channel = ch.generation == token.channel_gen;
-        if same_channel {
-            ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
-        }
-
         let publish_check: Result<(), IpcError> = if !same_channel {
             Err(IpcError::StaleChannel)
         } else if ch.state != ChannelLifecycleState::Active {
@@ -1178,7 +1232,7 @@ impl IpcManager {
                     && c.state == CompletionSlotState::InFlight
                     && c.msg_slot == Some(msg_slot as u16)
             });
-            let m = &mut ch.dirs[dir].messages[msg_slot];
+            let m = &ch.dirs[dir].messages[msg_slot];
             if !comp_valid
                 || m.generation != msg_gen
                 || m.state != MessageSlotState::CommittedInstalling
@@ -1186,21 +1240,38 @@ impl IpcManager {
             {
                 Err(IpcError::StaleCompletion)
             } else {
-                m.installed_cap = Some(TransferredCapability { handle, cap });
-                m.state = MessageSlotState::Visible;
                 Ok(())
             }
         };
 
         match publish_check {
             Ok(()) => {
-                // `IPC_CHANNEL (52) -> IPC_RECOVERY (53)` strictly increasing.
-                if let Ok(mut ledger) = self.recovery_ledger.try_lock() {
-                    ledger[ledger_idx] = None;
+                // Atomic publication under `IPC_CHANNEL (52) -> IPC_RECOVERY (53)`:
+                // message becomes `Visible` ONLY if `recovery_ledger` is retired together.
+                match self.try_lock_recovery_ledger(LedgerContentionPoint::OnPublish) {
+                    Ok(mut ledger) => {
+                        let m = &mut ch.dirs[dir].messages[msg_slot];
+                        m.installed_cap = Some(TransferredCapability { handle, cap });
+                        m.state = MessageSlotState::Visible;
+                        ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
+                        if ledger[ledger_idx].is_some_and(|e| e.tx_id == tx_id) {
+                            ledger[ledger_idx] = None;
+                        }
+                        drop(ledger);
+                        drop(ch);
+                        let _ = slot.waiters.readable[dir].wake_all();
+                        Ok(())
+                    }
+                    Err(sync_err) => {
+                        drop(ch);
+                        self.try_set_ledger_state(
+                            ledger_idx,
+                            tx_id,
+                            RecoveryLedgerState::CleanupPending,
+                        );
+                        Err(IpcError::Sync(sync_err))
+                    }
                 }
-                drop(ch);
-                let _ = slot.waiters.readable[dir].wake_all();
-                Ok(())
             }
             Err(err) => {
                 drop(ch);
@@ -1220,19 +1291,106 @@ impl IpcManager {
         }
     }
 
-    fn release_reserved_recovery_pin(
+    fn try_lock_channel_pin_release<'a>(
+        &self,
+        slot: &'a ChannelSlot,
+    ) -> Result<crate::sync::TaskLockGuard<'a, channel::ChannelInner>, SyncError> {
+        #[cfg(test)]
+        if self
+            .force_channel_contention_on_pin_release_once
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(SyncError::BusyOrRecursive);
+        }
+        slot.lock.try_lock()
+    }
+
+    fn try_lock_recovery_ledger(
+        &self,
+        point: LedgerContentionPoint,
+    ) -> Result<
+        crate::sync::TaskLockGuard<'_, [Option<RecoveryLedgerEntry>; MAX_PENDING_TRANSFER_RECORDS]>,
+        SyncError,
+    > {
+        #[cfg(test)]
+        {
+            let contended = match point {
+                LedgerContentionPoint::AfterInstall => self
+                    .force_ledger_contention_after_install_once
+                    .swap(false, Ordering::AcqRel),
+                LedgerContentionPoint::OnPublish => self
+                    .force_ledger_contention_on_publish_once
+                    .swap(false, Ordering::AcqRel),
+                LedgerContentionPoint::OnPinRelease => self
+                    .force_ledger_contention_on_pin_release_once
+                    .swap(false, Ordering::AcqRel),
+            };
+            if contended {
+                return Err(SyncError::BusyOrRecursive);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = point;
+        self.recovery_ledger.try_lock()
+    }
+
+    fn try_set_ledger_state(
+        &self,
+        ledger_idx: usize,
+        tx_id: TransferTxId,
+        new_state: RecoveryLedgerState,
+    ) {
+        if let Ok(mut ledger) = self.recovery_ledger.try_lock()
+            && let Some(entry) = ledger[ledger_idx].as_mut()
+            && entry.tx_id == tx_id
+        {
+            entry.state = new_state;
+        }
+    }
+
+    /// Atomically decrements `active_recovery_count` and retires `ledger[ledger_idx]`
+    /// under `IPC_CHANNEL (52) -> IPC_RECOVERY (53)`. If either lock is contended,
+    /// neither is modified and the entry is moved to `PinReleasePending` best-effort.
+    fn atomic_release_pin_and_clear_ledger(
         &self,
         slot: &ChannelSlot,
         channel_gen: u32,
         ledger_idx: usize,
-    ) {
-        if let Ok(mut ledger) = self.recovery_ledger.try_lock() {
-            ledger[ledger_idx] = None;
-        }
-        if let Ok(mut ch) = slot.lock.try_lock()
-            && ch.generation == channel_gen
+        tx_id: TransferTxId,
+        remove_pending_reclaim: bool,
+    ) -> bool {
+        if let Ok(mut ch) = self.try_lock_channel_pin_release(slot)
+            && let Ok(mut ledger) =
+                self.try_lock_recovery_ledger(LedgerContentionPoint::OnPinRelease)
         {
-            ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
+            if ch.generation == channel_gen {
+                ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
+                if remove_pending_reclaim {
+                    ch.remove_pending_reclaim(tx_id);
+                }
+            }
+            if ledger[ledger_idx].is_some_and(|e| e.tx_id == tx_id) {
+                ledger[ledger_idx] = None;
+            }
+            return true;
+        }
+        self.try_set_ledger_state(ledger_idx, tx_id, RecoveryLedgerState::PinReleasePending);
+        false
+    }
+
+    fn resolve_installed_tx(
+        coord: &TransferCoordinator,
+        receiver_auth: &crate::cap::DomainAuthority,
+        revocation: &RevocationAuthority,
+        tx_id: TransferTxId,
+    ) -> bool {
+        match reclaim_abandoned_installed(coord, receiver_auth, revocation, tx_id) {
+            Ok(()) => true,
+            Err(CapError::TransferNotCommitted) => {
+                recover_quarantined_transfer(coord, receiver_auth, revocation, tx_id).is_ok()
+                    || !coord.is_tx_unresolved(tx_id)
+            }
+            Err(_) => !coord.is_tx_unresolved(tx_id),
         }
     }
 
@@ -1247,23 +1405,16 @@ impl IpcManager {
         ledger_idx: usize,
         tx_id: TransferTxId,
     ) {
-        let reclaimed = match reclaim_abandoned_installed(coord, receiver_auth, revocation, tx_id) {
-            Ok(()) => true,
-            Err(_) => !coord.is_tx_unresolved(tx_id),
-        };
-        if reclaimed {
-            if let Ok(mut ch) = slot.lock.try_lock() {
-                if ch.generation == channel_gen {
-                    ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
-                }
-                if let Ok(mut ledger) = self.recovery_ledger.try_lock() {
-                    ledger[ledger_idx] = None;
-                }
-            } else if let Ok(mut ledger) = self.recovery_ledger.try_lock()
-                && let Some(entry) = ledger[ledger_idx].as_mut()
-            {
-                entry.state = RecoveryLedgerState::ReclaimedPendingPinRelease;
-            }
+        if Self::resolve_installed_tx(coord, receiver_auth, revocation, tx_id) {
+            let _ = self.atomic_release_pin_and_clear_ledger(
+                slot,
+                channel_gen,
+                ledger_idx,
+                tx_id,
+                false,
+            );
+        } else {
+            self.try_set_ledger_state(ledger_idx, tx_id, RecoveryLedgerState::CleanupPending);
         }
     }
 
@@ -1280,19 +1431,14 @@ impl IpcManager {
         tx_id: TransferTxId,
         same_channel: bool,
     ) {
-        let resolved = match reclaim_abandoned_installed(coord, receiver_auth, revocation, tx_id) {
-            Ok(()) => true,
-            Err(CapError::TransferNotCommitted) => {
-                recover_quarantined_transfer(coord, receiver_auth, revocation, tx_id).is_ok()
-                    || !coord.is_tx_unresolved(tx_id)
-            }
-            Err(_) => !coord.is_tx_unresolved(tx_id),
-        };
-
-        if resolved {
-            if let Ok(mut ledger) = self.recovery_ledger.try_lock() {
-                ledger[ledger_idx] = None;
-            }
+        if Self::resolve_installed_tx(coord, receiver_auth, revocation, tx_id) {
+            let _ = self.atomic_release_pin_and_clear_ledger(
+                slot,
+                token.channel_gen,
+                ledger_idx,
+                tx_id,
+                false,
+            );
             return;
         }
 
@@ -1301,6 +1447,7 @@ impl IpcManager {
             && let Ok(mut ch) = slot.lock.try_lock()
             && ch.generation == token.channel_gen
         {
+            let mut cleared = false;
             if ch
                 .push_pending_reclaim(PendingReclaimRecord {
                     tx_id,
@@ -1312,7 +1459,11 @@ impl IpcManager {
                 .is_ok()
                 && let Ok(mut ledger) = self.recovery_ledger.try_lock()
             {
-                ledger[ledger_idx] = None;
+                ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
+                if ledger[ledger_idx].is_some_and(|e| e.tx_id == tx_id) {
+                    ledger[ledger_idx] = None;
+                }
+                cleared = true;
             }
             if matches!(
                 ch.state,
@@ -1320,6 +1471,12 @@ impl IpcManager {
             ) {
                 ch.state = ChannelLifecycleState::Quarantined;
             }
+            drop(ch);
+            if !cleared {
+                self.try_set_ledger_state(ledger_idx, tx_id, RecoveryLedgerState::CleanupPending);
+            }
+        } else {
+            self.try_set_ledger_state(ledger_idx, tx_id, RecoveryLedgerState::CleanupPending);
         }
     }
 
@@ -1331,62 +1488,154 @@ impl IpcManager {
         coord: &TransferCoordinator,
         revocation: &RevocationAuthority,
     ) -> Result<usize, IpcError> {
-        self.require_init()?;
-        let snapshot = *self.recovery_ledger.try_lock()?;
-        let mut resolved = [false; MAX_PENDING_TRANSFER_RECORDS];
+        self.recover_ledger_entries_with_hook(domains, coord, revocation, || {})
+    }
 
-        for (idx, maybe_entry) in snapshot.iter().enumerate() {
-            let Some(entry) = maybe_entry else {
+    #[cfg(test)]
+    pub(crate) fn recover_ledger_entries_with_hook_for_test(
+        &self,
+        domains: &DomainManager,
+        coord: &TransferCoordinator,
+        revocation: &RevocationAuthority,
+        after_claim_hook: impl FnOnce(),
+    ) -> Result<usize, IpcError> {
+        self.recover_ledger_entries_with_hook(domains, coord, revocation, after_claim_hook)
+    }
+
+    fn recover_ledger_entries_with_hook(
+        &self,
+        domains: &DomainManager,
+        coord: &TransferCoordinator,
+        revocation: &RevocationAuthority,
+        after_claim_hook: impl FnOnce(),
+    ) -> Result<usize, IpcError> {
+        #[derive(Clone, Copy)]
+        enum ClaimKind {
+            Cleanup,
+            PinRelease,
+            InspectReserved,
+        }
+
+        self.require_init()?;
+        let mut claimed: [Option<(RecoveryLedgerEntry, ClaimKind)>; MAX_PENDING_TRANSFER_RECORDS] =
+            [None; MAX_PENDING_TRANSFER_RECORDS];
+        let mut claim_guards: [Option<ActiveFlagGuard<'_>>; MAX_PENDING_TRANSFER_RECORDS] =
+            [const { None }; MAX_PENDING_TRANSFER_RECORDS];
+
+        {
+            let mut ledger = self.recovery_ledger.try_lock()?;
+            for idx in 0..MAX_PENDING_TRANSFER_RECORDS {
+                if self.active_owners[idx].load(Ordering::Acquire)
+                    || self.worker_claims[idx].load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                let Some(entry) = ledger[idx].as_mut() else {
+                    continue;
+                };
+                let (claim_state, kind) = match entry.state {
+                    RecoveryLedgerState::CleanupPending
+                    | RecoveryLedgerState::ActiveInstalled
+                    | RecoveryLedgerState::CleanupClaimed => {
+                        (RecoveryLedgerState::CleanupClaimed, ClaimKind::Cleanup)
+                    }
+                    RecoveryLedgerState::PinReleasePending
+                    | RecoveryLedgerState::PinReleaseClaimed => (
+                        RecoveryLedgerState::PinReleaseClaimed,
+                        ClaimKind::PinRelease,
+                    ),
+                    RecoveryLedgerState::ActiveReserved => (
+                        RecoveryLedgerState::CleanupClaimed,
+                        ClaimKind::InspectReserved,
+                    ),
+                };
+                entry.state = claim_state;
+                self.worker_claims[idx].store(true, Ordering::Release);
+                claim_guards[idx] = Some(ActiveFlagGuard {
+                    flag: &self.worker_claims[idx],
+                });
+                claimed[idx] = Some((*entry, kind));
+            }
+        }
+
+        after_claim_hook();
+
+        for (idx, item) in claimed.iter().enumerate() {
+            let Some((entry, kind)) = *item else {
                 continue;
             };
-            match entry.state {
-                RecoveryLedgerState::Reserved => {}
-                RecoveryLedgerState::ReclaimedPendingPinRelease => {
-                    if let Ok(slot) = self.channel_slot(entry.channel_slot)
-                        && let Ok(mut ch) = slot.lock.try_lock()
-                    {
-                        if ch.generation == entry.channel_gen {
-                            ch.active_recovery_count = ch.active_recovery_count.saturating_sub(1);
-                        }
-                        resolved[idx] = true;
-                    }
-                }
-                RecoveryLedgerState::InstalledPendingCleanup => {
-                    let recv_dom = ManagedDomainId::from_domain_id_for_ipc(entry.recv_domain_id);
-                    let mut tx_done = !coord.is_tx_unresolved(entry.tx_id);
-                    if !tx_done && let Ok(recv_auth) = domains.authority(recv_dom) {
-                        tx_done = match reclaim_abandoned_installed(
-                            coord,
-                            recv_auth,
-                            revocation,
+            let run_cleanup = match kind {
+                ClaimKind::Cleanup => true,
+                ClaimKind::PinRelease => {
+                    if let Ok(slot) = self.channel_slot(entry.channel_slot) {
+                        let _ = self.atomic_release_pin_and_clear_ledger(
+                            slot,
+                            entry.channel_gen,
+                            idx,
                             entry.tx_id,
-                        ) {
-                            Ok(()) => true,
-                            Err(CapError::TransferNotCommitted) => {
-                                recover_quarantined_transfer(
-                                    coord,
-                                    recv_auth,
-                                    revocation,
-                                    entry.tx_id,
-                                )
-                                .is_ok()
-                                    || !coord.is_tx_unresolved(entry.tx_id)
-                            }
-                            Err(_) => !coord.is_tx_unresolved(entry.tx_id),
-                        };
+                            true,
+                        );
                     }
-                    if tx_done {
-                        if let Ok(slot) = self.channel_slot(entry.channel_slot)
-                            && let Ok(mut ch) = slot.lock.try_lock()
-                        {
-                            if ch.generation == entry.channel_gen {
-                                ch.active_recovery_count =
-                                    ch.active_recovery_count.saturating_sub(1);
-                                ch.remove_pending_reclaim(entry.tx_id);
-                            }
-                            resolved[idx] = true;
+                    false
+                }
+                ClaimKind::InspectReserved => match coord.tx_state_for_recovery(entry.tx_id) {
+                    Ok(crate::cap::TransferTxState::Committed) => {
+                        if let Ok(slot) = self.channel_slot(entry.channel_slot) {
+                            let _ = self.atomic_release_pin_and_clear_ledger(
+                                slot,
+                                entry.channel_gen,
+                                idx,
+                                entry.tx_id,
+                                true,
+                            );
                         }
-                    } else if let Ok(slot) = self.channel_slot(entry.channel_slot)
+                        false
+                    }
+                    Ok(
+                        crate::cap::TransferTxState::InstalledPendingAcknowledgment
+                        | crate::cap::TransferTxState::Quarantined,
+                    ) => true,
+                    Err(CapError::SyncViolation(_)) => {
+                        self.try_set_ledger_state(
+                            idx,
+                            entry.tx_id,
+                            RecoveryLedgerState::ActiveReserved,
+                        );
+                        false
+                    }
+                    Ok(_) | Err(_) => {
+                        if let Ok(slot) = self.channel_slot(entry.channel_slot) {
+                            let _ = self.atomic_release_pin_and_clear_ledger(
+                                slot,
+                                entry.channel_gen,
+                                idx,
+                                entry.tx_id,
+                                true,
+                            );
+                        }
+                        false
+                    }
+                },
+            };
+
+            if run_cleanup {
+                let recv_dom = ManagedDomainId::from_domain_id_for_ipc(entry.recv_domain_id);
+                let mut tx_done = !coord.is_tx_unresolved(entry.tx_id);
+                if !tx_done && let Ok(recv_auth) = domains.authority(recv_dom) {
+                    tx_done = Self::resolve_installed_tx(coord, recv_auth, revocation, entry.tx_id);
+                }
+                if tx_done {
+                    if let Ok(slot) = self.channel_slot(entry.channel_slot) {
+                        let _ = self.atomic_release_pin_and_clear_ledger(
+                            slot,
+                            entry.channel_gen,
+                            idx,
+                            entry.tx_id,
+                            true,
+                        );
+                    }
+                } else {
+                    if let Ok(slot) = self.channel_slot(entry.channel_slot)
                         && let Ok(mut ch) = slot.lock.try_lock()
                         && ch.generation == entry.channel_gen
                         && matches!(
@@ -1396,16 +1645,17 @@ impl IpcManager {
                     {
                         ch.state = ChannelLifecycleState::Quarantined;
                     }
+                    self.try_set_ledger_state(
+                        idx,
+                        entry.tx_id,
+                        RecoveryLedgerState::CleanupPending,
+                    );
                 }
             }
         }
 
-        let mut ledger = self.recovery_ledger.try_lock()?;
-        for (idx, done) in resolved.iter().enumerate() {
-            if *done {
-                ledger[idx] = None;
-            }
-        }
+        drop(claim_guards);
+        let ledger = self.recovery_ledger.try_lock()?;
         Ok(ledger.iter().flatten().count())
     }
 
@@ -1415,7 +1665,7 @@ impl IpcManager {
             for slot in &mut *ledger {
                 if slot.is_none() {
                     *slot = Some(RecoveryLedgerEntry {
-                        state: RecoveryLedgerState::InstalledPendingCleanup,
+                        state: RecoveryLedgerState::CleanupPending,
                         channel_slot: 0,
                         channel_gen: u32::MAX,
                         dir: 0,
@@ -1443,10 +1693,44 @@ impl IpcManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn inject_ledger_contention_after_install_once_for_test(&self) {
+        self.force_ledger_contention_after_install_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_ledger_contention_on_publish_once_for_test(&self) {
+        self.force_ledger_contention_on_publish_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_channel_contention_on_pin_release_once_for_test(&self) {
+        self.force_channel_contention_on_pin_release_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_ledger_contention_on_pin_release_once_for_test(&self) {
+        self.force_ledger_contention_on_pin_release_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn ledger_count_for_test(&self) -> usize {
         self.recovery_ledger
             .try_lock()
             .map(|l| l.iter().flatten().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_recovery_pin_count_for_test(&self, id: ChannelId) -> usize {
+        self.channel_slot(id.slot_idx)
+            .ok()
+            .and_then(|s| s.lock.try_lock().ok())
+            .filter(|ch| ch.generation == id.generation)
+            .map(|ch| ch.active_recovery_count as usize)
             .unwrap_or(0)
     }
 
