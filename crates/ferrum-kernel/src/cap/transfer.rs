@@ -148,6 +148,8 @@ pub struct TransferCoordinatorInner {
     fail_cleanup_src_once: bool,
     #[cfg(test)]
     fail_cleanup_dst_once: bool,
+    #[cfg(test)]
+    fail_ack_once: bool,
 }
 
 impl TransferCoordinatorInner {
@@ -164,6 +166,8 @@ impl TransferCoordinatorInner {
             fail_cleanup_src_once: false,
             #[cfg(test)]
             fail_cleanup_dst_once: false,
+            #[cfg(test)]
+            fail_ack_once: false,
         }
     }
 
@@ -244,6 +248,21 @@ impl TransferCoordinator {
             c.fail_cleanup_dst_once = fail_dst;
             c.fail_cleanup_src_once = fail_src;
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_ack_failure_once(&self) {
+        let _ = self.with_inner(|c| c.fail_ack_once = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn installed_handle_for_test(&self, tx_id: TransferTxId) -> Option<HandleToken> {
+        self.with_inner(|c| {
+            let idx = c.validate_tx(tx_id).ok()?;
+            c.records[idx].installed_handle
+        })
+        .ok()
+        .flatten()
     }
 
     #[cfg(test)]
@@ -725,6 +744,11 @@ pub fn acknowledge_transfer(
     tx_id: TransferTxId,
 ) -> Result<AckOutcome, CapError> {
     coord.with_inner(|c| {
+        #[cfg(test)]
+        if c.fail_ack_once {
+            c.fail_ack_once = false;
+            return Err(CapError::InProgress);
+        }
         let idx = tx_id.slot_idx as usize;
         if idx >= MAX_TRANSFER_RESERVATIONS {
             return Err(CapError::InvalidHandle);

@@ -325,13 +325,8 @@ impl DirectionQueue {
     }
 
     pub fn has_visible_message(&self) -> bool {
-        for i in 0..self.fifo_len {
-            let slot_idx = self.fifo_order[i] as usize;
-            if self.messages[slot_idx].state == MessageSlotState::Visible {
-                return true;
-            }
-        }
-        false
+        self.fifo_len > 0
+            && self.messages[self.fifo_order[0] as usize].state == MessageSlotState::Visible
     }
 
     pub fn has_writable_capacity(&self) -> bool {
@@ -491,19 +486,17 @@ impl DirectionQueue {
         }
     }
 
-    /// Pops the oldest `Visible` message in FIFO accepted order.
+    /// Pops the oldest message iff the FIFO head (`fifo_order[0]`) is `Visible`.
+    /// Never skips a `CommittedInstalling`, `ReservedPreCommit`, or `Quarantined` head.
     pub fn pop_oldest_visible(&mut self) -> Option<(u16, MessageSlot)> {
-        let mut found_pos = None;
-        for i in 0..self.fifo_len {
-            let slot_idx = self.fifo_order[i] as usize;
-            if self.messages[slot_idx].state == MessageSlotState::Visible {
-                found_pos = Some(i);
-                break;
-            }
+        if self.fifo_len == 0 {
+            return None;
         }
-        let pos = found_pos?;
-        let slot_idx = self.fifo_order[pos] as usize;
-        for i in pos..(self.fifo_len - 1) {
+        let slot_idx = self.fifo_order[0] as usize;
+        if self.messages[slot_idx].state != MessageSlotState::Visible {
+            return None;
+        }
+        for i in 0..(self.fifo_len - 1) {
             self.fifo_order[i] = self.fifo_order[i + 1];
         }
         self.fifo_len -= 1;
@@ -559,11 +552,34 @@ impl EndpointMeta {
     }
 }
 
+/// Durable record of a delivered transfer awaiting WP-07 `acknowledge_transfer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingAckRecord {
+    pub tx_id: TransferTxId,
+    pub dir: u8,
+    pub comp_slot: u16,
+    pub comp_gen: u32,
+}
+
+/// Durable record of an unresolved transfer awaiting WP-07 reclamation/recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingReclaimRecord {
+    pub tx_id: TransferTxId,
+    pub receiver_domain: DomainId,
+    pub dir: u8,
+    pub comp_slot: u16,
+    pub comp_gen: u32,
+}
+
+pub const MAX_PENDING_TRANSFER_RECORDS: usize = MAX_MESSAGES_PER_DIRECTION * 2;
+
 pub struct ChannelInner {
     pub state: ChannelLifecycleState,
     pub generation: u32,
     pub endpoints: [EndpointMeta; 2],
     pub dirs: [DirectionQueue; 2],
+    pub pending_acks: [Option<PendingAckRecord>; MAX_PENDING_TRANSFER_RECORDS],
+    pub pending_reclaims: [Option<PendingReclaimRecord>; MAX_PENDING_TRANSFER_RECORDS],
 }
 
 impl ChannelInner {
@@ -573,7 +589,80 @@ impl ChannelInner {
             generation: 1,
             endpoints: [EndpointMeta::empty(), EndpointMeta::empty()],
             dirs: [DirectionQueue::new(), DirectionQueue::new()],
+            pending_acks: [None; MAX_PENDING_TRANSFER_RECORDS],
+            pending_reclaims: [None; MAX_PENDING_TRANSFER_RECORDS],
         }
+    }
+
+    pub fn push_pending_ack(&mut self, rec: PendingAckRecord) -> Result<(), IpcError> {
+        if let Some(slot) = self.pending_acks.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(rec);
+            Ok(())
+        } else {
+            Err(IpcError::CapacityExceeded)
+        }
+    }
+
+    pub fn remove_pending_ack(&mut self, tx_id: TransferTxId) {
+        for slot in &mut self.pending_acks {
+            if let Some(r) = slot
+                && r.tx_id == tx_id
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    pub fn has_pending_acks(&self) -> bool {
+        self.pending_acks.iter().any(|s| s.is_some())
+    }
+
+    pub fn push_pending_reclaim(&mut self, rec: PendingReclaimRecord) -> Result<(), IpcError> {
+        if self
+            .pending_reclaims
+            .iter()
+            .flatten()
+            .any(|r| r.tx_id == rec.tx_id)
+        {
+            return Ok(());
+        }
+        if let Some(slot) = self.pending_reclaims.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(rec);
+            Ok(())
+        } else {
+            Err(IpcError::CapacityExceeded)
+        }
+    }
+
+    pub fn remove_pending_reclaim(&mut self, tx_id: TransferTxId) {
+        for slot in &mut self.pending_reclaims {
+            if let Some(r) = slot
+                && r.tx_id == tx_id
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    pub fn has_pending_reclaims(&self) -> bool {
+        self.pending_reclaims.iter().any(|s| s.is_some())
+    }
+
+    pub fn has_unresolved_completion_transfer(
+        &self,
+        dir: u8,
+        comp_slot: u16,
+        comp_gen: u32,
+    ) -> bool {
+        self.pending_acks
+            .iter()
+            .flatten()
+            .any(|r| r.dir == dir && r.comp_slot == comp_slot && r.comp_gen == comp_gen)
+            || self
+                .pending_reclaims
+                .iter()
+                .flatten()
+                .any(|r| r.dir == dir && r.comp_slot == comp_slot && r.comp_gen == comp_gen)
     }
 
     pub fn validate_endpoint(&self, ep: EndpointId) -> Result<usize, IpcError> {

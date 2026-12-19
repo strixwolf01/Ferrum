@@ -942,3 +942,567 @@ fn wp09_domain_and_process_teardown_with_active_channels_and_lock_ranks() {
         Err(SyncError::ForbiddenInHardIrq)
     ));
 }
+
+#[test]
+fn wp09_fifo_head_blocks_bypass_of_committed_installing_and_recovers_in_order() {
+    let (rev, domains, coord, threads, sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let (_s, st) = boxed_stack();
+    let tb = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    threads
+        .initialize_thread(
+            tb,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads.mark_ready(tb).unwrap();
+    sched.enqueue_ready(&threads, tb).unwrap();
+    assert_eq!(
+        sched
+            .step_dispatch_for_test(&threads, false, ThreadState::Ready)
+            .unwrap(),
+        Some(tb)
+    );
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0x5555, 1);
+    let obj_rights =
+        ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    // 1. CommittedInstalling head (seq 1) followed by Visible message (seq 2).
+    coord.inject_post_commit_install_failure_once();
+    let c1 = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            tb,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 11, b"first").unwrap(),
+            None,
+        )
+        .unwrap();
+    let c2 = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            tb,
+            IpcMessage::from_slice(1, 0, 22, b"second").unwrap(),
+            None,
+        )
+        .unwrap();
+
+    // Later Visible message MUST NOT bypass CommittedInstalling head!
+    assert_eq!(ipc.receive(&domains, &rev, &coord, &auth_b).unwrap(), None);
+    // Readable readiness agrees with FIFO head semantics -> Blocked (not ConditionReady).
+    let w_res = ipc
+        .register_waiter(
+            &threads,
+            &sched,
+            pair.ep_b,
+            IpcWaitCondition::Readable,
+            1,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(w_res, IpcWaitResult::Blocked { .. }));
+
+    // 2. Recover installation -> seq 1 becomes Visible at head and delivers BEFORE seq 2.
+    ipc.recover_transfer_install(&domains, &coord, c1).unwrap();
+    let d1 = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.payload_bytes(), b"first");
+    assert_eq!(d1.accepted_seq, 1);
+    assert!(d1.transferred_cap.is_some());
+
+    let d2 = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2.payload_bytes(), b"second");
+    assert_eq!(d2.accepted_seq, 2);
+    assert!(d2.transferred_cap.is_none());
+
+    // 3. Pre-commit reservation failure (e.g., bare unprivileged handle) aborts cleanly
+    //    without blocking subsequent FIFO progress.
+    let bare_h = domains
+        .authority(dom_a)
+        .unwrap()
+        .insert_unprivileged_handle(obj_res)
+        .unwrap();
+    let bare_l = domains.lookup_lease(dom_a, bare_h).unwrap();
+    assert_eq!(
+        ipc.send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            tb,
+            dom_b,
+            bare_h,
+            src_c,
+            &bare_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 33, b"abort").unwrap(),
+            None,
+        ),
+        Err(IpcError::InvalidRights)
+    );
+    let c3 = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            tb,
+            IpcMessage::from_slice(1, 0, 44, b"after-abort").unwrap(),
+            None,
+        )
+        .unwrap();
+    let d3 = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d3.payload_bytes(), b"after-abort");
+
+    assert_eq!(
+        ipc.consume_completion(c1).unwrap(),
+        CompletionOutcome::Completed
+    );
+    assert_eq!(
+        ipc.consume_completion(c2).unwrap(),
+        CompletionOutcome::Completed
+    );
+    assert_eq!(
+        ipc.consume_completion(c3).unwrap(),
+        CompletionOutcome::Completed
+    );
+    domains.release_lease(&rev, dom_a, bare_l).unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l);
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+}
+
+#[test]
+fn wp09_ack_failure_retains_tx_and_retries_idempotently() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0x7777, 1);
+    let obj_rights =
+        ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    let c_tx = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(2, IPC_FLAG_HAS_CAP, 7, b"ack-fail").unwrap(),
+            None,
+        )
+        .unwrap();
+
+    // Inject acknowledge_transfer failure during receive!
+    coord.inject_ack_failure_once();
+    let deliv = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    let xfer = deliv.transferred_cap.unwrap();
+    // Receiver's installed authority is valid and usable!
+    let dst_l = domains.lookup_lease(dom_b, xfer.handle).unwrap();
+    let mut audit = ResourceAuditEffect;
+    assert_eq!(
+        domains
+            .commit_effect(
+                &rev,
+                dom_b,
+                xfer.handle,
+                xfer.cap,
+                &dst_l,
+                obj_res,
+                ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                &CapScope::Full,
+                &mut audit,
+            )
+            .unwrap(),
+        0x7777
+    );
+    domains.release_lease(&rev, dom_b, dst_l).unwrap();
+
+    // Pending ack is retained: completion token cannot be consumed/reused, and quarantine inspection sees it!
+    assert_eq!(
+        ipc.consume_completion(c_tx),
+        Err(IpcError::QuiescencePending)
+    );
+    let q_info = ipc.inspect_quarantine(pair.channel).unwrap();
+    assert_eq!(q_info.quarantined_transfers, 1);
+    let retained_tx = q_info.tx_ids[0].unwrap();
+
+    // Retry acknowledgment succeeds and retires TransferCoordinator record; second retry is idempotent.
+    assert_eq!(ipc.retry_pending_acks(&coord, pair.channel).unwrap(), 0);
+    assert_eq!(ipc.retry_pending_acks(&coord, pair.channel).unwrap(), 0);
+    // Stale/already-acknowledged tx cannot acknowledge a newer generation slot.
+    let mut forged_tx = retained_tx;
+    forged_tx.generation += 1;
+    assert_eq!(
+        crate::cap::acknowledge_transfer(&coord, forged_tx),
+        Err(CapError::InvalidHandle)
+    );
+
+    // Now completion token can be consumed and Channel closed/retired.
+    assert_eq!(
+        ipc.consume_completion(c_tx).unwrap(),
+        CompletionOutcome::Completed
+    );
+    let _ = domains.release_lease(&rev, dom_a, src_l);
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+}
+
+#[test]
+fn wp09_active_receiver_lease_prevents_unsafe_reclaim_on_cancel_expire_and_close() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0x8888, 1);
+    let obj_rights = ResourceRights::new(
+        ResourceKind::MemoryObject,
+        RIGHT_READ | RIGHT_TRANSFER | RIGHT_DERIVE,
+    )
+    .unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    // 1. Cancel with active receiver lease: retains tx_id, blocks completion reuse, forces Quarantine on close.
+    let c_can = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(3, IPC_FLAG_HAS_CAP, 1, b"can").unwrap(),
+            None,
+        )
+        .unwrap();
+    let q_can = ipc.inspect_quarantine(pair.channel);
+    assert_eq!(q_can.unwrap().quarantined_transfers, 0);
+    // Find installed receiver handle via TransferCoordinator slot (slot 0, gen 1).
+    let tx_can = crate::cap::TransferTxId {
+        slot_idx: 0,
+        generation: 1,
+    };
+    let inst_h_can = coord.installed_handle_for_test(tx_can).unwrap();
+    let active_lease_can = domains.lookup_lease(dom_b, inst_h_can).unwrap();
+
+    assert_eq!(
+        ipc.cancel_submission(Some(&domains), Some(&coord), Some(&rev), c_can)
+            .unwrap(),
+        CompletionOutcome::Cancelled
+    );
+    // Unresolved reclaim retained -> completion token cannot be consumed/reused!
+    assert_eq!(
+        ipc.consume_completion(c_can),
+        Err(IpcError::QuiescencePending)
+    );
+
+    // 2. Deadline expiry with active receiver lease also retains unresolved tx_id.
+    let c_exp = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(3, IPC_FLAG_HAS_CAP | IPC_FLAG_HAS_DEADLINE, 2, b"exp").unwrap(),
+            Some(500),
+        )
+        .unwrap();
+    let tx_exp = crate::cap::TransferTxId {
+        slot_idx: 1,
+        generation: 1,
+    };
+    let inst_h_exp = coord.installed_handle_for_test(tx_exp).unwrap();
+    let active_lease_exp = domains.lookup_lease(dom_b, inst_h_exp).unwrap();
+
+    assert_eq!(
+        ipc.expire_deadlines(Some(&domains), Some(&coord), Some(&rev), pair.channel, 500)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ipc.consume_completion(c_exp),
+        Err(IpcError::QuiescencePending)
+    );
+
+    // 3. Closing endpoint while leases are active MUST transition to Quarantined (never Closed) and block retirement!
+    assert_eq!(
+        ipc.close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair.ep_b)
+            .unwrap(),
+        ChannelLifecycleState::Quarantined
+    );
+    assert_eq!(
+        ipc.retire_closed_channel(pair.channel),
+        Err(IpcError::ChannelQuarantined)
+    );
+    // Repeated recovery while leases remain active stays Quarantined safely.
+    assert_eq!(
+        ipc.recover_quarantined_channel(&coord, &domains, &rev, pair.channel)
+            .unwrap(),
+        ChannelLifecycleState::Quarantined
+    );
+
+    // Release both receiver leases -> recovery completes, transitions to Closed, and allows completion consume + retire!
+    domains
+        .release_lease(&rev, dom_b, active_lease_can)
+        .unwrap();
+    domains
+        .release_lease(&rev, dom_b, active_lease_exp)
+        .unwrap();
+    assert_eq!(
+        ipc.recover_quarantined_channel(&coord, &domains, &rev, pair.channel)
+            .unwrap(),
+        ChannelLifecycleState::Closed
+    );
+    assert_eq!(
+        ipc.consume_completion(c_can).unwrap(),
+        CompletionOutcome::Cancelled
+    );
+    assert_eq!(
+        ipc.consume_completion(c_exp).unwrap(),
+        CompletionOutcome::TimedOut
+    );
+    ipc.retire_closed_channel(pair.channel).unwrap();
+
+    domains.release_lease(&rev, dom_a, src_l).unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+}
+
+#[test]
+fn wp09_process_teardown_stays_exiting_while_ipc_reclaim_blocked_and_retries_cleanly() {
+    let (rev, domains, coord, threads, sched, ipc) = setup_ipc_env();
+    let procs = Box::new(ProcessManager::new());
+
+    let pid = procs.begin_create(600).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+
+    let (_s, st) = boxed_stack();
+    let t = threads
+        .allocate_thread(
+            &domains,
+            dom_a,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, t).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0x9999, 1);
+    let obj_rights =
+        ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    let c_tx = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            t,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(4, IPC_FLAG_HAS_CAP, 88, b"proc-quar").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l);
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+
+    let inst_h = coord
+        .installed_handle_for_test(crate::cap::TransferTxId {
+            slot_idx: 0,
+            generation: 1,
+        })
+        .unwrap();
+    let active_lease = domains.lookup_lease(dom_b, inst_h).unwrap();
+
+    // Exit while receiver holds active_lease -> Process stays Exiting with has_quarantined_resources = true!
+    let st1 = procs
+        .exit_process_with_ipc(&domains, &threads, &sched, &rev, &[], &ipc, &coord, pid, 13)
+        .unwrap();
+    assert_eq!(st1.state, ProcessState::Exiting);
+    assert!(st1.has_quarantined_resources);
+    assert!(!st1.domains_reclaimed);
+    assert_eq!(
+        ipc.consume_completion(c_tx),
+        Err(IpcError::QuiescencePending)
+    );
+
+    // Release active_lease, retry exit (Channel transitions Quarantined -> Closed, still pending_quiescence until c_tx consumed).
+    domains.release_lease(&rev, dom_b, active_lease).unwrap();
+    let st2 = procs
+        .exit_process_with_ipc(&domains, &threads, &sched, &rev, &[], &ipc, &coord, pid, 20)
+        .unwrap();
+    assert_eq!(st2.state, ProcessState::Exiting);
+    assert!(!st2.has_quarantined_resources);
+    assert!(!st2.domains_reclaimed);
+
+    // Consume c_tx -> final retry completes Exited with original exit_code 13!
+    assert_eq!(
+        ipc.consume_completion(c_tx).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    let st3 = procs
+        .exit_process_with_ipc(&domains, &threads, &sched, &rev, &[], &ipc, &coord, pid, 99)
+        .unwrap();
+    assert_eq!(st3.state, ProcessState::Exited);
+    assert_eq!(st3.exit_code, Some(13));
+    assert!(st3.domains_reclaimed);
+}

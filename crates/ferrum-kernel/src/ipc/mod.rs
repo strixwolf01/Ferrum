@@ -21,8 +21,8 @@ use crate::cap::{
     RIGHT_DERIVE, RIGHT_READ, RIGHT_USE, RIGHT_WRITE, ResourceEffectCommit, ResourceIdentity,
     ResourceKind, ResourceRights, RevocationAuthority, TransferCoordinator, TransferMode,
     TransferTxId, abort_transfer, acknowledge_transfer, complete_committed_transfer,
-    inspect_quarantined_transfer, reclaim_abandoned_installed, recover_quarantined_transfer,
-    reserve_transfer_destination, reserve_transfer_source, sealed,
+    reclaim_abandoned_installed, recover_quarantined_transfer, reserve_transfer_destination,
+    reserve_transfer_source, sealed,
 };
 use crate::domain::{DomainError, DomainManager, ManagedDomainId};
 use crate::init_state::INIT_STATE;
@@ -36,7 +36,9 @@ pub use channel::{
     MAX_MESSAGES_PER_DIRECTION, MAX_OUTSTANDING_PER_SENDER, MAX_SENDERS_PER_DIRECTION,
     MessageSlotState, QueueReservationToken,
 };
-use channel::{ChannelSlot, EndpointMeta};
+use channel::{
+    ChannelSlot, EndpointMeta, MAX_PENDING_TRANSFER_RECORDS, PendingAckRecord, PendingReclaimRecord,
+};
 pub use frame::{
     DeliveredMessage, FrameError, IPC_FLAG_HAS_CAP, IPC_FLAG_HAS_DEADLINE, IPC_PROTOCOL_ID,
     IPC_PROTOCOL_VERSION, IPC_SUPPORTED_FLAGS, IpcMessage, IpcMessageHeader, MAX_INLINE_PAYLOAD,
@@ -160,28 +162,6 @@ pub struct ChannelQuarantineInfo {
     pub tx_ids: [Option<TransferTxId>; MAX_MESSAGES_PER_DIRECTION * 2],
 }
 
-/// Collected committed transfer records requiring WP-07 resolution outside `IPC_CHANNEL`.
-struct PendingTxCleanup {
-    tx_ids: [Option<TransferTxId>; MAX_MESSAGES_PER_DIRECTION * 2],
-    len: usize,
-}
-
-impl PendingTxCleanup {
-    const fn new() -> Self {
-        Self {
-            tx_ids: [None; MAX_MESSAGES_PER_DIRECTION * 2],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, tx_id: TransferTxId) {
-        if self.len < self.tx_ids.len() {
-            self.tx_ids[self.len] = Some(tx_id);
-            self.len += 1;
-        }
-    }
-}
-
 struct SendEffect<'a> {
     slot: &'a ChannelSlot,
     ep: EndpointId,
@@ -233,7 +213,13 @@ impl ResourceEffectCommit for SendEffect<'_> {
     }
 }
 
-type ReceiveEffectOutput = Result<Option<(DeliveredMessage, Option<TransferTxId>)>, IpcError>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoppedMessage {
+    delivered: DeliveredMessage,
+    tx_id: Option<TransferTxId>,
+}
+
+type ReceiveEffectOutput = Result<Option<PoppedMessage>, IpcError>;
 
 struct ReceiveEffect<'a> {
     slot: &'a ChannelSlot,
@@ -255,9 +241,26 @@ impl ResourceEffectCommit for ReceiveEffect<'_> {
             .and_then(|mut ch| {
                 let side = ch.validate_endpoint(self.ep)?;
                 let dir = EndpointSide::from_idx(side).recv_dir();
+                // Preflight pending_acks capacity before popping a transfer-bearing head.
+                if ch.dirs[dir].has_visible_message() {
+                    let head_idx = ch.dirs[dir].fifo_order[0] as usize;
+                    if ch.dirs[dir].messages[head_idx].tx_id.is_some()
+                        && !ch.pending_acks.iter().any(|s| s.is_none())
+                    {
+                        return Err(IpcError::CapacityExceeded);
+                    }
+                }
                 let Some((_slot_idx, popped)) = ch.dirs[dir].pop_oldest_visible() else {
                     return Ok(None);
                 };
+                if let Some(tx_id) = popped.tx_id {
+                    ch.push_pending_ack(PendingAckRecord {
+                        tx_id,
+                        dir: dir as u8,
+                        comp_slot: popped.comp_slot,
+                        comp_gen: popped.comp_gen,
+                    })?;
+                }
                 let delivered = DeliveredMessage {
                     header: popped.msg.header,
                     payload: popped.msg.payload,
@@ -265,7 +268,10 @@ impl ResourceEffectCommit for ReceiveEffect<'_> {
                     accepted_seq: popped.accepted_seq,
                     transferred_cap: popped.installed_cap,
                 };
-                Ok(Some((delivered, popped.tx_id)))
+                Ok(Some(PoppedMessage {
+                    delivered,
+                    tx_id: popped.tx_id,
+                }))
             });
         self.result = Some(res);
         res
@@ -653,16 +659,55 @@ impl IpcManager {
             )
             .map_err(IpcError::from)??;
 
-        let Some((delivered, tx_id)) = popped else {
+        let Some(PoppedMessage { delivered, tx_id }) = popped else {
             return Ok(None);
         };
-        if let Some(tx) = tx_id {
-            let _ = acknowledge_transfer(coord, tx);
+        if let Some(tx) = tx_id
+            && acknowledge_transfer(coord, tx).is_ok()
+            && let Ok(mut ch) = slot.lock.try_lock()
+            && ch.generation == ep_auth.endpoint.channel_gen
+        {
+            ch.remove_pending_ack(tx);
         }
         let dir = ep_auth.endpoint.side.recv_dir();
         let _ = slot.waiters.writable[dir].wake_all();
         let _ = slot.waiters.completion[dir].wake_all();
         Ok(Some(delivered))
+    }
+
+    /// Idempotently retries any unacknowledged `TransferTxId` records retained
+    /// on `id` after an earlier `acknowledge_transfer` failure, returning the
+    /// number of still-pending acknowledgments.
+    pub fn retry_pending_acks(
+        &self,
+        coord: &TransferCoordinator,
+        id: ChannelId,
+    ) -> Result<usize, IpcError> {
+        self.require_init()?;
+        let slot = self.channel_slot(id.slot_idx)?;
+        let snapshot = {
+            let ch = slot.lock.try_lock()?;
+            if ch.generation != id.generation {
+                return Err(IpcError::StaleChannel);
+            }
+            ch.pending_acks
+        };
+        let mut resolved = [None; MAX_PENDING_TRANSFER_RECORDS];
+        for (i, rec) in snapshot.iter().enumerate() {
+            if let Some(r) = rec
+                && acknowledge_transfer(coord, r.tx_id).is_ok()
+            {
+                resolved[i] = Some(r.tx_id);
+            }
+        }
+        let mut ch = slot.lock.try_lock()?;
+        if ch.generation != id.generation {
+            return Err(IpcError::StaleChannel);
+        }
+        for tx in resolved.into_iter().flatten() {
+            ch.remove_pending_ack(tx);
+        }
+        Ok(ch.pending_acks.iter().flatten().count())
     }
 
     /// Asynchronous send carrying at most one Capability (`Move` or `Derive`),
@@ -948,6 +993,7 @@ impl IpcManager {
     }
 
     fn abort_reserved_queue_slot(&self, q_res: QueueReservationToken) {
+        let mut wake_dir: Option<usize> = None;
         if let Ok(slot) = self.channel_slot(q_res.channel_slot)
             && let Ok(mut ch) = slot.lock.try_lock()
             && ch.generation == q_res.channel_gen
@@ -971,7 +1017,15 @@ impl IpcManager {
                 {
                     ch.dirs[dir].completions[c_idx].retire_or_advance();
                 }
+                if ch.dirs[dir].has_visible_message() {
+                    wake_dir = Some(dir);
+                }
             }
+        }
+        if let Some(dir) = wake_dir
+            && let Ok(slot) = self.channel_slot(q_res.channel_slot)
+        {
+            let _ = slot.waiters.readable[dir].wake_all();
         }
     }
 
@@ -1024,6 +1078,9 @@ impl IpcManager {
         if dir >= 2 {
             return Err(IpcError::StaleCompletion);
         }
+        if ch.has_unresolved_completion_transfer(dir as u8, token.comp_slot, token.comp_gen) {
+            return Err(IpcError::QuiescencePending);
+        }
         let c = ch.dirs[dir]
             .completions
             .get_mut(token.comp_slot as usize)
@@ -1046,6 +1103,71 @@ impl IpcManager {
         }
     }
 
+    /// Resolves `pending_acks` and `pending_reclaims` on `slot` outside `IPC_CHANNEL`.
+    /// Returns `Ok(true)` iff all pending transfer records were resolved and removed.
+    fn resolve_pending_transfers(
+        slot: &ChannelSlot,
+        channel_gen: u32,
+        domains: Option<&DomainManager>,
+        coord: Option<&TransferCoordinator>,
+        revocation: Option<&RevocationAuthority>,
+    ) -> Result<bool, IpcError> {
+        let (acks, reclaims) = {
+            let ch = slot.lock.try_lock()?;
+            if ch.generation != channel_gen {
+                return Err(IpcError::StaleChannel);
+            }
+            (ch.pending_acks, ch.pending_reclaims)
+        };
+
+        let mut ack_done = [None; MAX_PENDING_TRANSFER_RECORDS];
+        if let Some(c) = coord {
+            for (i, rec) in acks.iter().enumerate() {
+                if let Some(r) = rec
+                    && acknowledge_transfer(c, r.tx_id).is_ok()
+                {
+                    ack_done[i] = Some(r.tx_id);
+                }
+            }
+        }
+
+        let mut reclaim_done = [None; MAX_PENDING_TRANSFER_RECORDS];
+        if let (Some(doms), Some(c), Some(rev)) = (domains, coord, revocation) {
+            for (i, rec) in reclaims.iter().enumerate() {
+                let Some(r) = rec else {
+                    continue;
+                };
+                let recv_dom = ManagedDomainId::from_domain_id_for_ipc(r.receiver_domain);
+                let Ok(recv_auth) = doms.authority(recv_dom) else {
+                    continue;
+                };
+                match reclaim_abandoned_installed(c, recv_auth, rev, r.tx_id) {
+                    Ok(()) => {
+                        reclaim_done[i] = Some(r.tx_id);
+                    }
+                    Err(CapError::TransferNotCommitted) => {
+                        if recover_quarantined_transfer(c, recv_auth, rev, r.tx_id).is_ok() {
+                            reclaim_done[i] = Some(r.tx_id);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let mut ch = slot.lock.try_lock()?;
+        if ch.generation != channel_gen {
+            return Err(IpcError::StaleChannel);
+        }
+        for tx in ack_done.into_iter().flatten() {
+            ch.remove_pending_ack(tx);
+        }
+        for tx in reclaim_done.into_iter().flatten() {
+            ch.remove_pending_reclaim(tx);
+        }
+        Ok(!ch.has_pending_acks() && !ch.has_pending_reclaims())
+    }
+
     /// Cancels an in-flight submission. Returns the unambiguous terminal outcome
     /// (if already `Completed`/`TimedOut`/`PeerLost`, returns that existing winner).
     pub fn cancel_submission(
@@ -1057,7 +1179,7 @@ impl IpcManager {
     ) -> Result<CompletionOutcome, IpcError> {
         self.require_init()?;
         let slot = self.channel_slot(token.channel_slot)?;
-        let mut tx_to_reclaim: Option<(TransferTxId, DomainId)> = None;
+        let mut had_tx = false;
         let outcome = {
             let mut ch = slot.lock.try_lock()?;
             if ch.generation != token.channel_gen {
@@ -1087,7 +1209,14 @@ impl IpcManager {
                         if let Some(tx) = m.tx_id {
                             let peer_dom =
                                 ch.endpoints[EndpointSide::from_idx(dir).peer() as usize].domain_id;
-                            tx_to_reclaim = Some((tx, peer_dom));
+                            ch.push_pending_reclaim(PendingReclaimRecord {
+                                tx_id: tx,
+                                receiver_domain: peer_dom,
+                                dir: dir as u8,
+                                comp_slot: m.comp_slot,
+                                comp_gen: m.comp_gen,
+                            })?;
+                            had_tx = true;
                         }
                         ch.dirs[dir].remove_from_fifo(m_idx as u16);
                         ch.dirs[dir].active_count = ch.dirs[dir].active_count.saturating_sub(1);
@@ -1107,12 +1236,14 @@ impl IpcManager {
             }
         };
 
-        if let (Some((tx, peer_dom_id)), Some(doms), Some(c), Some(rev)) =
-            (tx_to_reclaim, domains, coord, revocation)
-            && let Ok(recv_auth) =
-                doms.authority(ManagedDomainId::from_domain_id_for_ipc(peer_dom_id))
-        {
-            let _ = reclaim_abandoned_installed(c, recv_auth, rev, tx);
+        if had_tx {
+            let _ = Self::resolve_pending_transfers(
+                slot,
+                token.channel_gen,
+                domains,
+                coord,
+                revocation,
+            );
         }
         let dir = token.dir as usize;
         let _ = slot.waiters.writable[dir].wake_all();
@@ -1131,8 +1262,7 @@ impl IpcManager {
     ) -> Result<usize, IpcError> {
         self.require_init()?;
         let slot = self.channel_slot(channel_id.slot_idx)?;
-        let mut cleanup = PendingTxCleanup::new();
-        let mut recv_doms = [DomainId(0); 2];
+        let mut had_tx = false;
         let mut expired = 0usize;
         let mut expired_dirs = [false; 2];
 
@@ -1141,8 +1271,7 @@ impl IpcManager {
             if ch.generation != channel_id.generation {
                 return Err(IpcError::StaleChannel);
             }
-            recv_doms[0] = ch.endpoints[1].domain_id;
-            recv_doms[1] = ch.endpoints[0].domain_id;
+            let recv_doms = [ch.endpoints[1].domain_id, ch.endpoints[0].domain_id];
             for dir in 0..2 {
                 let mut idx = 0;
                 while idx < ch.dirs[dir].fifo_len {
@@ -1152,7 +1281,14 @@ impl IpcManager {
                         && now_ns >= dl
                     {
                         if let Some(tx) = m.tx_id {
-                            cleanup.push(tx);
+                            ch.push_pending_reclaim(PendingReclaimRecord {
+                                tx_id: tx,
+                                receiver_domain: recv_doms[dir],
+                                dir: dir as u8,
+                                comp_slot: m.comp_slot,
+                                comp_gen: m.comp_gen,
+                            })?;
+                            had_tx = true;
                         }
                         ch.dirs[dir].remove_from_fifo(m_idx as u16);
                         ch.dirs[dir].active_count = ch.dirs[dir].active_count.saturating_sub(1);
@@ -1172,16 +1308,14 @@ impl IpcManager {
             }
         }
 
-        if let (Some(doms), Some(c), Some(rev)) = (domains, coord, revocation) {
-            for tx in cleanup.tx_ids[..cleanup.len].iter().flatten() {
-                for dom_id in recv_doms {
-                    if let Ok(auth) =
-                        doms.authority(ManagedDomainId::from_domain_id_for_ipc(dom_id))
-                    {
-                        let _ = reclaim_abandoned_installed(c, auth, rev, *tx);
-                    }
-                }
-            }
+        if had_tx {
+            let _ = Self::resolve_pending_transfers(
+                slot,
+                channel_id.generation,
+                domains,
+                coord,
+                revocation,
+            );
         }
 
         for (dir, did_expire) in expired_dirs.iter().enumerate() {
@@ -1273,10 +1407,8 @@ impl IpcManager {
     ) -> Result<ChannelLifecycleState, IpcError> {
         self.require_init()?;
         let slot = self.channel_slot(ep.channel_slot)?;
-        let mut cleanup = PendingTxCleanup::new();
-        let mut recv_doms = [DomainId(0); 2];
 
-        let early_state = {
+        {
             let mut ch = slot.lock.try_lock()?;
             if ch.generation != ep.channel_gen {
                 return Err(IpcError::StaleChannel);
@@ -1295,82 +1427,57 @@ impl IpcManager {
             ) {
                 return Err(IpcError::StaleChannel);
             }
-            recv_doms[0] = ch.endpoints[1].domain_id;
-            recv_doms[1] = ch.endpoints[0].domain_id;
+            let recv_doms = [ch.endpoints[1].domain_id, ch.endpoints[0].domain_id];
             ch.endpoints[side].state = EndpointLifecycleState::Closed;
             ch.state = ChannelLifecycleState::Closing;
 
-            for d in &mut ch.dirs {
+            for dir_idx in 0..2 {
                 for m_idx in 0..MAX_MESSAGES_PER_DIRECTION {
-                    let m = d.messages[m_idx];
+                    let m = ch.dirs[dir_idx].messages[m_idx];
                     if m.state != MessageSlotState::Empty {
                         if let Some(tx) = m.tx_id {
-                            cleanup.push(tx);
+                            ch.push_pending_reclaim(PendingReclaimRecord {
+                                tx_id: tx,
+                                receiver_domain: recv_doms[dir_idx],
+                                dir: dir_idx as u8,
+                                comp_slot: m.comp_slot,
+                                comp_gen: m.comp_gen,
+                            })?;
                         }
                         if m.state != MessageSlotState::Quarantined {
-                            d.set_completion_terminal(
+                            ch.dirs[dir_idx].set_completion_terminal(
                                 m.comp_slot as usize,
                                 m.comp_gen,
                                 CompletionOutcome::PeerLost,
                             );
                         }
-                        d.release_sender_quota(m.sender_thread);
-                        d.messages[m_idx].clear_and_advance();
+                        ch.dirs[dir_idx].release_sender_quota(m.sender_thread);
+                        ch.dirs[dir_idx].messages[m_idx].clear_and_advance();
                     }
                 }
-                d.fifo_len = 0;
-                d.fifo_order = [0; MAX_MESSAGES_PER_DIRECTION];
-                d.active_count = 0;
-                for c in &mut d.completions {
+                ch.dirs[dir_idx].fifo_len = 0;
+                ch.dirs[dir_idx].fifo_order = [0; MAX_MESSAGES_PER_DIRECTION];
+                ch.dirs[dir_idx].active_count = 0;
+                for c in &mut ch.dirs[dir_idx].completions {
                     if c.state == CompletionSlotState::InFlight {
                         c.state = CompletionSlotState::Terminal(CompletionOutcome::PeerLost);
                         c.msg_slot = None;
                     }
                 }
             }
-            ch.state
-        };
+        }
 
-        let _ = early_state;
         slot.waiters.wake_all_directions(None);
 
-        let mut quarantined = false;
-        if let (Some(doms), Some(c), Some(rev)) = (domains, coord, revocation) {
-            for tx in cleanup.tx_ids[..cleanup.len].iter().flatten() {
-                // Attempt receiver-side reclamation first, then quarantined/pre-commit recovery.
-                let mut resolved = false;
-                for dom_id in recv_doms {
-                    if let Ok(auth) =
-                        doms.authority(ManagedDomainId::from_domain_id_for_ipc(dom_id))
-                        && reclaim_abandoned_installed(c, auth, rev, *tx).is_ok()
-                    {
-                        resolved = true;
-                        break;
-                    }
-                }
-                if !resolved && let Ok(q_info) = inspect_quarantined_transfer(c, *tx) {
-                    let r_auth = doms
-                        .authority(ManagedDomainId::from_domain_id_for_ipc(
-                            q_info.receiver_domain,
-                        ))
-                        .ok();
-                    if let Some(r) = r_auth
-                        && recover_quarantined_transfer(c, r, rev, *tx).is_err()
-                    {
-                        quarantined = true;
-                    }
-                }
-            }
-        } else if cleanup.len > 0 {
-            quarantined = true;
-        }
+        let all_resolved =
+            Self::resolve_pending_transfers(slot, ep.channel_gen, domains, coord, revocation)?;
 
         let mut ch = slot.lock.try_lock()?;
         if ch.generation == ep.channel_gen {
-            ch.state = if quarantined {
-                ChannelLifecycleState::Quarantined
-            } else {
+            ch.state = if all_resolved {
                 ChannelLifecycleState::Closed
+            } else {
+                ChannelLifecycleState::Quarantined
             };
             Ok(ch.state)
         } else {
@@ -1469,6 +1576,9 @@ impl IpcManager {
             | ChannelLifecycleState::Constructing
             | ChannelLifecycleState::Retired => return Err(IpcError::StaleChannel),
         }
+        if ch.has_pending_acks() || ch.has_pending_reclaims() {
+            return Err(IpcError::QuiescencePending);
+        }
         for d in &ch.dirs {
             if d.has_quarantined_or_active_messages() || d.has_terminal_completion() {
                 return Err(IpcError::QuiescencePending);
@@ -1513,11 +1623,27 @@ impl IpcManager {
                 }
             }
         }
+        for rec in ch.pending_reclaims.iter().flatten() {
+            if info.quarantined_transfers < info.tx_ids.len()
+                && !info.tx_ids[..info.quarantined_transfers].contains(&Some(rec.tx_id))
+            {
+                info.tx_ids[info.quarantined_transfers] = Some(rec.tx_id);
+                info.quarantined_transfers += 1;
+            }
+        }
+        for rec in ch.pending_acks.iter().flatten() {
+            if info.quarantined_transfers < info.tx_ids.len()
+                && !info.tx_ids[..info.quarantined_transfers].contains(&Some(rec.tx_id))
+            {
+                info.tx_ids[info.quarantined_transfers] = Some(rec.tx_id);
+                info.quarantined_transfers += 1;
+            }
+        }
         Ok(info)
     }
 
-    /// Recovers quarantined transfer records on a `Quarantined` Channel and
-    /// transitions it to `Closed` once all records resolve cleanly.
+    /// Recovers quarantined transfer records (including pending reclaims and pending acks)
+    /// on a `Quarantined` Channel and transitions it to `Closed` only once all records resolve.
     pub fn recover_quarantined_channel(
         &self,
         coord: &TransferCoordinator,
@@ -1526,33 +1652,56 @@ impl IpcManager {
         id: ChannelId,
     ) -> Result<ChannelLifecycleState, IpcError> {
         self.require_init()?;
-        let info = self.inspect_quarantine(id)?;
-        if info.state != ChannelLifecycleState::Quarantined {
-            return Ok(info.state);
-        }
-        for tx in info.tx_ids[..info.quarantined_transfers].iter().flatten() {
-            let q = inspect_quarantined_transfer(coord, *tx)?;
-            let r_auth =
-                domains.authority(ManagedDomainId::from_domain_id_for_ipc(q.receiver_domain))?;
-            recover_quarantined_transfer(coord, r_auth, revocation, *tx)?;
-        }
         let slot = self.channel_slot(id.slot_idx)?;
+        {
+            let mut ch = slot.lock.try_lock()?;
+            if ch.generation != id.generation {
+                return Err(IpcError::StaleChannel);
+            }
+            if ch.state != ChannelLifecycleState::Quarantined {
+                return Ok(ch.state);
+            }
+            let recv_doms = [ch.endpoints[1].domain_id, ch.endpoints[0].domain_id];
+            for dir_idx in 0..2 {
+                for m_idx in 0..MAX_MESSAGES_PER_DIRECTION {
+                    let m = ch.dirs[dir_idx].messages[m_idx];
+                    if m.state == MessageSlotState::Quarantined {
+                        if let Some(tx) = m.tx_id {
+                            ch.push_pending_reclaim(PendingReclaimRecord {
+                                tx_id: tx,
+                                receiver_domain: recv_doms[dir_idx],
+                                dir: dir_idx as u8,
+                                comp_slot: m.comp_slot,
+                                comp_gen: m.comp_gen,
+                            })?;
+                        }
+                        ch.dirs[dir_idx].release_sender_quota(m.sender_thread);
+                        ch.dirs[dir_idx].messages[m_idx].clear_and_advance();
+                    }
+                }
+                ch.dirs[dir_idx].fifo_len = 0;
+                ch.dirs[dir_idx].fifo_order = [0; MAX_MESSAGES_PER_DIRECTION];
+                ch.dirs[dir_idx].active_count = 0;
+            }
+        }
+
+        let all_resolved = Self::resolve_pending_transfers(
+            slot,
+            id.generation,
+            Some(domains),
+            Some(coord),
+            Some(revocation),
+        )?;
+
         let mut ch = slot.lock.try_lock()?;
         if ch.generation != id.generation {
             return Err(IpcError::StaleChannel);
         }
-        for d in &mut ch.dirs {
-            for m_idx in 0..MAX_MESSAGES_PER_DIRECTION {
-                let m = d.messages[m_idx];
-                if m.state == MessageSlotState::Quarantined {
-                    d.release_sender_quota(m.sender_thread);
-                    d.messages[m_idx].clear_and_advance();
-                }
-            }
-            d.fifo_len = 0;
-            d.active_count = 0;
-        }
-        ch.state = ChannelLifecycleState::Closed;
+        ch.state = if all_resolved {
+            ChannelLifecycleState::Closed
+        } else {
+            ChannelLifecycleState::Quarantined
+        };
         Ok(ch.state)
     }
 }
