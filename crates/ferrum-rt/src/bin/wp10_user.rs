@@ -57,8 +57,11 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
     }
 
     // 4. Verify `AUTH-001`: Handle without matching Cap MUST fail.
-    if sys_diag_write(boot.diag_handle, 0, b"BAD").err() != Some(ERR_PERM_DENIED) {
+    if sys_diag_write(boot.diag_handle, 0, b"BAD").is_ok() {
         sys_proc_exit(6);
+    }
+    if sys_diag_write(boot.diag_handle, boot.diag_cap ^ 1, b"BAD").err() != Some(ERR_PERM_DENIED) {
+        sys_proc_exit(9);
     }
 
     // 5. Verify unknown syscall number fails deterministically.

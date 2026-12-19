@@ -226,7 +226,11 @@ pub extern "C" fn ferrum_syscall_dispatch(frame: &mut ferrum_kernel::syscall::Sy
                 if a0 == 0 {
                     emit_info(b"Wp10UserVerified");
                 } else {
-                    emit_fatal_and_halt(EVENT_STAGE, b"wp10 user exited nonzero");
+                    let mut msg = [0u8; 48];
+                    let p = b"wp10 user exited code=";
+                    msg[..p.len()].copy_from_slice(p);
+                    let n = format_u64_dec(a0, &mut msg[p.len()..]);
+                    emit_fatal_and_halt(EVENT_STAGE, &msg[..p.len() + n]);
                 }
                 terminal_halt();
             }
