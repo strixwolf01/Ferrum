@@ -35,6 +35,7 @@ pub const fn supported_rights_mask(kind: ResourceKind) -> u32 {
             RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE
         }
         ResourceKind::Waitable => RIGHT_USE | RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE,
+        ResourceKind::DiagnosticSink => RIGHT_USE | RIGHT_WRITE | RIGHT_DERIVE,
         ResourceKind::None => 0,
     }
 }
@@ -679,6 +680,10 @@ impl CapabilitySpace {
 
     pub(crate) fn set_domain_id(&mut self, domain_id: DomainId) {
         self.domain_id = domain_id;
+    }
+
+    pub(crate) fn slot_ref(&self, idx: usize) -> &CapSlot {
+        &self.slots[idx]
     }
 
     pub(crate) fn insert(

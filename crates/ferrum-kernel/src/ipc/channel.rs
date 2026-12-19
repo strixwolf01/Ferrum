@@ -90,6 +90,28 @@ impl EndpointId {
         ResourceIdentity::new(ResourceKind::Endpoint, encoded_id, self.endpoint_gen)
     }
 
+    pub const fn from_resource_identity(
+        res: ResourceIdentity,
+        domain_id: DomainId,
+    ) -> Option<Self> {
+        if !matches!(res.kind, ResourceKind::Endpoint) {
+            return None;
+        }
+        let side = match res.id & 1 {
+            0 => EndpointSide::A,
+            _ => EndpointSide::B,
+        };
+        let channel_slot = ((res.id >> 1) & 0xFFFF) as u16;
+        let channel_gen = (res.id >> 17) as u32;
+        Some(Self {
+            channel_slot,
+            channel_gen,
+            side,
+            endpoint_gen: res.generation,
+            domain_id,
+        })
+    }
+
     pub const fn channel_id(self) -> ChannelId {
         ChannelId {
             slot_idx: self.channel_slot,

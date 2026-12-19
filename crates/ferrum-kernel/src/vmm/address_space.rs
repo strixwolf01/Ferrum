@@ -22,6 +22,9 @@ pub const MAX_MAPPINGS_PER_SPACE: usize = 64;
 pub const MAX_PT_FRAMES_PER_SPACE: usize = 64;
 pub const MAX_KERNEL_PT_FRAMES: usize = 256;
 pub const MAX_PAGES_PER_TX: usize = 64;
+pub const MAX_USER_COPY_LEN: usize = 512;
+pub const MAX_USER_COPY_PAGES: usize = 2;
+pub const MAX_USER_COPY_PINS: u16 = 16;
 
 static NEXT_VMM_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -55,6 +58,7 @@ pub struct MappingRecord {
     pub backing_slot_idx: u16,
     pub backing_generation: u32,
     pub pin_held: bool,
+    pub copy_pins: u16,
 }
 
 impl MappingRecord {
@@ -71,7 +75,44 @@ impl MappingRecord {
             backing_slot_idx: 0,
             backing_generation: 0,
             pin_held: false,
+            copy_pins: 0,
         }
+    }
+}
+
+/// Move-only user-copy mapping pin (`WP-10-DESIGN.md` §6.1).
+/// Blocks `unmap_user_range`, `protect_user_range`, `unmap_and_reclaim_backing`,
+/// and `AddressSpace::destroy` while held.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UserCopyPin {
+    vmm_id: u32,
+    slot_idx: u16,
+    generation: u32,
+    mapping_indices: [u16; MAX_USER_COPY_PAGES],
+    count: u8,
+    start: u64,
+    len: usize,
+}
+
+impl UserCopyPin {
+    pub const fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub const fn end(&self) -> u64 {
+        self.start + self.len as u64
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn count(&self) -> usize {
+        self.count as usize
     }
 }
 
@@ -151,6 +192,7 @@ struct AddressSpaceSlot {
     state: AddressSpaceState,
     generation: u32,
     thread_refs: u16,
+    total_copy_pins: u16,
     root_frame: Option<FrameExtentHandle>,
     pt_frames: [Option<FrameExtentHandle>; MAX_PT_FRAMES_PER_SPACE],
     pt_len: usize,
@@ -164,6 +206,7 @@ impl AddressSpaceSlot {
             state: AddressSpaceState::Empty,
             generation: 1,
             thread_refs: 0,
+            total_copy_pins: 0,
             root_frame: None,
             pt_frames: [const { None }; MAX_PT_FRAMES_PER_SPACE],
             pt_len: 0,
@@ -642,6 +685,7 @@ impl VmmManager {
                     backing_slot_idx: backing.slot_idx(),
                     backing_generation: backing.generation(),
                     pin_held: true,
+                    copy_pins: 0,
                 };
                 self.spaces[idx].mapping_len += 1;
                 return Err(e);
@@ -658,6 +702,7 @@ impl VmmManager {
             backing_slot_idx: backing.slot_idx(),
             backing_generation: backing.generation(),
             pin_held: true,
+            copy_pins: 0,
         };
         self.spaces[idx].mapping_len += 1;
 
@@ -704,6 +749,10 @@ impl VmmManager {
             .take(self.spaces[idx].mapping_len)
             .position(|m| m.active && m.vrange == vrange)
             .ok_or(VmmError::NotMapped)?;
+
+        if self.spaces[idx].mappings[rec_idx].copy_pins > 0 {
+            return Err(VmmError::AddressSpaceActive);
+        }
 
         let root_phys = handle.root_phys.start();
         let mut old_ptes = [PageTableEntry::EMPTY; MAX_PAGES_PER_TX];
@@ -773,6 +822,10 @@ impl VmmManager {
             .take(self.spaces[idx].mapping_len)
             .position(|m| m.active && m.vrange == vrange)
             .ok_or(VmmError::NotMapped)?;
+
+        if self.spaces[idx].mappings[rec_idx].copy_pins > 0 {
+            return Err(VmmError::AddressSpaceActive);
+        }
 
         let root_phys = handle.root_phys.start();
         let mut old_ptes = [PageTableEntry::EMPTY; MAX_PAGES_PER_TX];
@@ -907,6 +960,7 @@ impl VmmManager {
         if self.spaces[idx].state != AddressSpaceState::Published {
             return Err(VmmError::NotPublished);
         }
+
         let root_phys = handle.root_phys.start();
         tlb.write_cr3(root_phys);
         self.active_slot = Some(idx);
@@ -989,6 +1043,182 @@ impl VmmManager {
         }
     }
 
+    /// Validates and pins the user-space mappings covering `[start, start + len)`
+    /// for fault-contained user-copy (`WP-10-DESIGN.md` §6.1).
+    pub fn pin_user_copy_range(
+        &mut self,
+        handle: &AddressSpaceHandle,
+        start: u64,
+        len: usize,
+        write_required: bool,
+    ) -> Result<UserCopyPin, VmmError> {
+        let idx = self.validate_handle(handle)?;
+        self.pin_user_copy_range_inner(idx, start, len, write_required)
+    }
+
+    /// Variant for syscall execution holding only a Thread's [`AddressSpacePin`].
+    pub fn pin_user_copy_range_by_pin(
+        &mut self,
+        pin: &AddressSpacePin,
+        start: u64,
+        len: usize,
+        write_required: bool,
+    ) -> Result<UserCopyPin, VmmError> {
+        if pin.vmm_id != self.vmm_id {
+            return Err(VmmError::ForeignHandle);
+        }
+        let idx = pin.slot_idx as usize;
+        if idx >= MAX_ADDRESS_SPACES || self.spaces[idx].generation != pin.generation {
+            return Err(VmmError::StaleHandle);
+        }
+        self.pin_user_copy_range_inner(idx, start, len, write_required)
+    }
+
+    fn pin_user_copy_range_inner(
+        &mut self,
+        idx: usize,
+        start: u64,
+        len: usize,
+        write_required: bool,
+    ) -> Result<UserCopyPin, VmmError> {
+        if start == 0 || len == 0 || len > MAX_USER_COPY_LEN {
+            return Err(VmmError::UserCopyInvalidRange);
+        }
+        let end = start
+            .checked_add(len as u64)
+            .ok_or(VmmError::ArithmeticOverflow)?;
+        if start >= super::paging::USER_HALF_END || end > super::paging::USER_HALF_END {
+            return Err(VmmError::UserCopyInvalidRange);
+        }
+        match self.spaces[idx].state {
+            AddressSpaceState::Published => {}
+            AddressSpaceState::Closing | AddressSpaceState::Quarantined => {
+                return Err(VmmError::AddressSpaceClosing);
+            }
+            _ => return Err(VmmError::NotPublished),
+        }
+
+        let first_page = start & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let mut page_count = 0usize;
+        let mut pages = [0u64; MAX_USER_COPY_PAGES];
+        let mut cur = first_page;
+        loop {
+            if page_count >= MAX_USER_COPY_PAGES {
+                return Err(VmmError::UserCopyInvalidRange);
+            }
+            pages[page_count] = cur;
+            page_count += 1;
+            if cur == last_page {
+                break;
+            }
+            cur = cur
+                .checked_add(PAGE_SIZE)
+                .ok_or(VmmError::ArithmeticOverflow)?;
+        }
+
+        let mut indices = [0u16; MAX_USER_COPY_PAGES];
+        let mut pinned_count = 0usize;
+        for (total_next, &pg) in
+            (self.spaces[idx].total_copy_pins..).zip(pages.iter().take(page_count))
+        {
+            let mut found = None;
+            for (m_i, m) in self.spaces[idx]
+                .mappings
+                .iter()
+                .enumerate()
+                .take(self.spaces[idx].mapping_len)
+            {
+                if m.active && pg >= m.vrange.start() && pg < m.vrange.end() {
+                    found = Some(m_i);
+                    break;
+                }
+            }
+            let Some(m_idx) = found else {
+                // Atomic partial-pin rollback.
+                for &ri in indices.iter().take(pinned_count) {
+                    self.spaces[idx].mappings[ri as usize].copy_pins -= 1;
+                    self.spaces[idx].total_copy_pins -= 1;
+                }
+                return Err(VmmError::UserCopyUnmapped);
+            };
+            let perms = self.spaces[idx].mappings[m_idx].perms;
+            if !perms.user || (write_required && !perms.writable) {
+                for &ri in indices.iter().take(pinned_count) {
+                    self.spaces[idx].mappings[ri as usize].copy_pins -= 1;
+                    self.spaces[idx].total_copy_pins -= 1;
+                }
+                return Err(VmmError::UserCopyPermissionDenied);
+            }
+            if total_next >= MAX_USER_COPY_PINS {
+                for &ri in indices.iter().take(pinned_count) {
+                    self.spaces[idx].mappings[ri as usize].copy_pins -= 1;
+                    self.spaces[idx].total_copy_pins -= 1;
+                }
+                return Err(VmmError::UserCopyPinExhausted);
+            }
+            let Some(next_m) = self.spaces[idx].mappings[m_idx].copy_pins.checked_add(1) else {
+                for &ri in indices.iter().take(pinned_count) {
+                    self.spaces[idx].mappings[ri as usize].copy_pins -= 1;
+                    self.spaces[idx].total_copy_pins -= 1;
+                }
+                return Err(VmmError::UserCopyPinExhausted);
+            };
+            self.spaces[idx].mappings[m_idx].copy_pins = next_m;
+            self.spaces[idx].total_copy_pins += 1;
+            indices[pinned_count] = m_idx as u16;
+            pinned_count += 1;
+        }
+
+        Ok(UserCopyPin {
+            vmm_id: self.vmm_id,
+            slot_idx: idx as u16,
+            generation: self.spaces[idx].generation,
+            mapping_indices: indices,
+            count: pinned_count as u8,
+            start,
+            len,
+        })
+    }
+
+    /// Releases a [`UserCopyPin`]. Any identity or accounting failure quarantines
+    /// the affected Address Space instead of reclaiming pinned frames (`MEM-007`).
+    pub fn unpin_user_copy_range(&mut self, pin: UserCopyPin) -> Result<(), VmmError> {
+        if pin.vmm_id != self.vmm_id {
+            return Err(VmmError::ForeignHandle);
+        }
+        let idx = pin.slot_idx as usize;
+        if idx >= MAX_ADDRESS_SPACES || self.spaces[idx].generation != pin.generation {
+            return Err(VmmError::StaleHandle);
+        }
+        let mut ok = true;
+        for &m_i in pin.mapping_indices.iter().take(pin.count as usize) {
+            let mi = m_i as usize;
+            if mi >= self.spaces[idx].mapping_len {
+                ok = false;
+                break;
+            }
+            match (
+                self.spaces[idx].mappings[mi].copy_pins.checked_sub(1),
+                self.spaces[idx].total_copy_pins.checked_sub(1),
+            ) {
+                (Some(nm), Some(nt)) => {
+                    self.spaces[idx].mappings[mi].copy_pins = nm;
+                    self.spaces[idx].total_copy_pins = nt;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            self.spaces[idx].state = AddressSpaceState::Quarantined;
+            return Err(VmmError::InvalidLifecycleState);
+        }
+        Ok(())
+    }
+
     /// Destroys an inactive Address Space, resolving mapping pins and verifying
     /// every PMM page-table reclamation result. Preserves unresolved handles in
     /// `Quarantined` rather than reusing the slot.
@@ -999,7 +1229,10 @@ impl VmmManager {
         handle: AddressSpaceHandle,
     ) -> Result<(), VmmError> {
         let idx = self.validate_handle(&handle)?;
-        if self.active_slot == Some(idx) || self.spaces[idx].thread_refs > 0 {
+        if self.active_slot == Some(idx)
+            || self.spaces[idx].thread_refs > 0
+            || self.spaces[idx].total_copy_pins > 0
+        {
             return Err(VmmError::AddressSpaceActive);
         }
         if !matches!(

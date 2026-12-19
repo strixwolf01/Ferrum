@@ -336,6 +336,104 @@ impl ThreadManager {
         }
     }
 
+    /// Initializes a User-mode Thread (`Allocated -> Initialized`) with a synthetic
+    /// 144-byte `SyscallFrame` placed at the top of its Kernel stack.
+    ///
+    /// On first dispatch, `trampoline` calls `_user_thread_enter(frame_ptr)` which
+    /// enters Ring 3 via `IRETQ`. The frame itself is discarded upon `IRETQ` while
+    /// `TSS.rsp0` stays at `stack.top`.
+    pub fn initialize_user_thread(
+        &self,
+        id: ThreadId,
+        stack: KernelStackDescriptor,
+        trampoline: unsafe extern "C" fn() -> !,
+        user_enter: usize,
+        frame: crate::syscall::entry::SyscallFrame,
+        address_space: ThreadAddressSpace,
+    ) -> Result<(), ThreadInitError> {
+        let frame_size = core::mem::size_of::<crate::syscall::entry::SyscallFrame>();
+        let frame_addr = stack.top.saturating_sub(frame_size);
+        if !matches!(address_space, ThreadAddressSpace::User(_))
+            || frame_addr < stack.bottom
+            || (frame_addr & 0xF) != 0
+            || (stack.bottom & 0xF) != 0
+            || (stack.top & 0xF) != 0
+        {
+            return Err(ThreadInitError {
+                error: ThreadError::InvalidStackOrContext,
+                stack,
+                address_space,
+            });
+        }
+        // SAFETY: Caller guarantees `[stack.bottom, stack.top)` is valid writable Kernel stack memory.
+        unsafe {
+            core::ptr::write(
+                frame_addr as *mut crate::syscall::entry::SyscallFrame,
+                frame,
+            );
+        }
+        // Place the initial context-switch frame BELOW the synthetic SyscallFrame so
+        // `ferrum_context_switch` never overlaps `[frame_addr, stack.top)`.
+        let Some(ctx) = init_kernel_thread_stack(
+            stack.bottom,
+            frame_addr,
+            trampoline,
+            user_enter,
+            frame_addr,
+            id.slot_idx as usize,
+            id.generation as usize,
+        ) else {
+            return Err(ThreadInitError {
+                error: ThreadError::InvalidStackOrContext,
+                stack,
+                address_space,
+            });
+        };
+
+        let mut stack_opt = Some(stack);
+        let mut as_opt = Some(address_space);
+        let lock_res = self.with_slots(|slots| {
+            let idx = Self::validate_slot(slots, id)?;
+            if slots[idx].state != ThreadState::Allocated {
+                return Err(ThreadError::InvalidStateTransition {
+                    from: slots[idx].state,
+                    to: ThreadState::Initialized,
+                });
+            }
+            if slots[idx].process.is_none() {
+                return Err(ThreadError::IncompatibleDomainKind);
+            }
+            slots[idx].stack = stack_opt.take();
+            slots[idx].ctx = ctx;
+            slots[idx].address_space = as_opt.take().unwrap_or(ThreadAddressSpace::KernelOnly);
+            slots[idx].state = ThreadState::Initialized;
+            Ok(())
+        });
+
+        match lock_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) | Err(error) => Err(ThreadInitError {
+                error,
+                stack: stack_opt.expect("stack preserved on error"),
+                address_space: as_opt.expect("address_space preserved on error"),
+            }),
+        }
+    }
+
+    /// Returns the Kernel stack top and optional User `CR3` root physical address
+    /// for a valid Thread slot (used by Scheduler switch preparation).
+    pub fn switch_target_info(&self, id: ThreadId) -> Result<(u64, Option<u64>), ThreadError> {
+        self.with_slots(|slots| {
+            let idx = Self::validate_slot(slots, id)?;
+            let kstack_top = slots[idx].stack.as_ref().map(|s| s.top as u64).unwrap_or(0);
+            let cr3 = match &slots[idx].address_space {
+                ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
+                ThreadAddressSpace::KernelOnly => None,
+            };
+            Ok((kstack_top, cr3))
+        })?
+    }
+
     /// Marks `Initialized -> Ready` after Process/startup commit validation.
     pub fn mark_ready(&self, id: ThreadId) -> Result<(), ThreadError> {
         self.with_slots(|slots| {

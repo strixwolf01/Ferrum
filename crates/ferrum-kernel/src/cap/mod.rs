@@ -75,6 +75,7 @@ pub enum ResourceKind {
     Process = 4,
     Thread = 5,
     Waitable = 6,
+    DiagnosticSink = 7,
 }
 
 /// Opaque subsystem-owned resource identity (`AUTH-002`).

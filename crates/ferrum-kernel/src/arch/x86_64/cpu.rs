@@ -20,6 +20,8 @@ pub enum CpuError {
     WriteProtectFailed,
     InterruptsEnabled,
     UnsupportedPcidState,
+    UnsupportedSmapState,
+    SyscallMsrFailed,
 }
 
 /// Snapshot of CPUID leaves and control registers validated at boot.
@@ -56,10 +58,26 @@ const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const CR4_LA57: u64 = 1 << 12;
 const CR4_PCIDE: u64 = 1 << 17;
+const CR4_SMAP: u64 = 1 << 21;
+const EFER_SCE: u64 = 1 << 0;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
 const EFER_NXE: u64 = 1 << 11;
 const RFLAGS_IF: u64 = 1 << 9;
+
+pub const MSR_IA32_EFER: u32 = 0xC000_0080;
+pub const MSR_IA32_STAR: u32 = 0xC000_0081;
+pub const MSR_IA32_LSTAR: u32 = 0xC000_0082;
+pub const MSR_IA32_FMASK: u32 = 0xC000_0084;
+/// Clears TF(8), IF(9), DF(10), IOPL(12..13), NT(14), RF(16), AC(18) on SYSCALL.
+pub const SYSCALL_FMASK: u64 = 0x0004_7700;
+
+/// Computes `IA32_STAR` for `KERNEL_CODE_SELECTOR = 0x28` and `USER_STAR_BASE = 0x48`.
+/// On `SYSRETQ`, hardware loads `SS = (0x48 + 8) | 3 = 0x53` and `CS = (0x48 + 16) | 3 = 0x5B`.
+pub const fn compute_star_msr() -> u64 {
+    ((super::gdt_tss::USER_STAR_BASE as u64) << 48)
+        | ((super::gdt_tss::KERNEL_CODE_SELECTOR as u64) << 32)
+}
 
 /// Pure validation of a [`CpuSnapshot`] against WP-02 mandatory invariants.
 pub const fn validate_cpu_snapshot(snap: &CpuSnapshot) -> Result<CpuCapabilities, CpuError> {
@@ -88,6 +106,9 @@ pub const fn validate_cpu_snapshot(snap: &CpuSnapshot) -> Result<CpuCapabilities
     }
     if (snap.cr4 & CR4_PCIDE) != 0 {
         return Err(CpuError::UnsupportedPcidState);
+    }
+    if (snap.cr4 & CR4_SMAP) != 0 {
+        return Err(CpuError::UnsupportedSmapState);
     }
     if (snap.rflags & RFLAGS_IF) != 0 {
         return Err(CpuError::InterruptsEnabled);
@@ -202,6 +223,69 @@ pub fn ensure_nx_enabled() -> Result<CpuCapabilities, CpuError> {
         nx_enabled: true,
         wp_enabled: true,
     })
+}
+
+/// Configures `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, and `IA32_FMASK` with
+/// readback verification, asserting `CR4.SMAP == 0` (`WP-10-DESIGN.md` §4.1).
+#[cfg(target_arch = "x86_64")]
+pub fn enable_syscall_msrs(lstar: u64) -> Result<(), CpuError> {
+    if (lstar >> 63) == 0 {
+        return Err(CpuError::SyscallMsrFailed);
+    }
+    let cr4: u64;
+    // SAFETY: Ring-0 control register read.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    if (cr4 & CR4_SMAP) != 0 {
+        return Err(CpuError::UnsupportedSmapState);
+    }
+
+    let rd = |msr: u32| -> u64 {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: Ring-0 MSR read.
+        unsafe {
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") msr,
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    };
+    let wr = |msr: u32, val: u64| {
+        let lo = val as u32;
+        let hi = (val >> 32) as u32;
+        // SAFETY: Ring-0 MSR write for validated SYSCALL MSRs.
+        unsafe {
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") msr,
+                in("eax") lo,
+                in("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    };
+
+    let star = compute_star_msr();
+    let efer = rd(MSR_IA32_EFER) | EFER_SCE;
+    wr(MSR_IA32_EFER, efer);
+    wr(MSR_IA32_STAR, star);
+    wr(MSR_IA32_LSTAR, lstar);
+    wr(MSR_IA32_FMASK, SYSCALL_FMASK);
+
+    if (rd(MSR_IA32_EFER) & EFER_SCE) == 0
+        || rd(MSR_IA32_STAR) != star
+        || rd(MSR_IA32_LSTAR) != lstar
+        || rd(MSR_IA32_FMASK) != SYSCALL_FMASK
+    {
+        return Err(CpuError::SyscallMsrFailed);
+    }
+    Ok(())
 }
 
 /// Probes the running x86_64 CPU and validates mandatory WP-02 invariants.

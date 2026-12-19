@@ -413,6 +413,13 @@ def main() -> None:
             "__entry_stack_bottom",
             "__entry_stack_top",
         ),
+        (
+            "test-wp10-user",
+            "[INFO] Wp10UserVerified",
+            "wp10-user.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:
         esp_f, syms_f = build_image(feat)

@@ -112,9 +112,43 @@ _exception_common:
     push r13
     push r14
     push r15
+    /* Bit-63 IA32_GS_BASE check after saving RAX/RCX/RDX (WP-10-DESIGN §5). */
+    xor r12d, r12d
+    mov ecx, 0xC0000101
+    rdmsr
+    test edx, edx
+    js 1f
+    swapgs
+    mov r12d, 1
+1:
     mov rdi, rsp
+    mov rbp, rsp
     and rsp, -16
-    call ferrum_exception_fatal
+    call ferrum_exception_dispatch
+    test rax, rax
+    jz .Lexc_halt
+    mov rsp, rbp
+    test r12d, r12d
+    jz 2f
+    swapgs
+2:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
 .Lexc_halt:
     cli
     hlt
@@ -139,6 +173,13 @@ _nmi_entry:
     push r13
     push r14
     push r15
+    /* Handle swapgs window safely without assuming Kernel GS is active. */
+    mov ecx, 0xC0000101
+    rdmsr
+    test edx, edx
+    js 1f
+    swapgs
+1:
     mov rdi, rsp
     and rsp, -16
     call ferrum_nmi_emergency
@@ -165,6 +206,15 @@ _irq_common:
     push r13
     push r14
     push r15
+    /* Bit-63 IA32_GS_BASE check; record did_swapgs in callee-saved r12. */
+    xor r12d, r12d
+    mov ecx, 0xC0000101
+    rdmsr
+    test edx, edx
+    js 1f
+    swapgs
+    mov r12d, 1
+1:
     mov rdi, rsp
     mov rbp, rsp
     and rsp, -16
@@ -172,6 +222,10 @@ _irq_common:
     mov rdi, rbp
     call ferrum_irq_maybe_preempt
     mov rsp, rbp
+    test r12d, r12d
+    jz 2f
+    swapgs
+2:
     pop r15
     pop r14
     pop r13

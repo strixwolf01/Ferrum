@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Constrained static ELF64 loader (`WP-10-DESIGN.md` §10).
+
+pub mod elf64;
+
+pub use elf64::{
+    ElfError, LoadSegment, MAX_USER_ELF_PHDRS, MAX_USER_ELF_SIZE, MAX_USER_LOAD_SEGMENTS,
+    PAGE_SIZE, PF_R, PF_W, PF_X, USER_MAX_VADDR, USER_MIN_VADDR, ValidatedElf64,
+    validate_static_elf64,
+};

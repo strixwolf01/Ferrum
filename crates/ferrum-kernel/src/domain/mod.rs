@@ -30,6 +30,21 @@ impl ManagedDomainId {
         DomainId(((self.generation & MAX_DOMAIN_GENERATION) << 4) | (self.slot_idx as u32 & 0xF))
     }
 
+    pub const fn slot_idx(self) -> u16 {
+        self.slot_idx
+    }
+
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    pub const fn from_raw(slot_idx: u16, generation: u32) -> Self {
+        Self {
+            slot_idx,
+            generation,
+        }
+    }
+
     pub(crate) const fn from_domain_id_for_ipc(id: DomainId) -> Self {
         Self {
             slot_idx: (id.0 & 0xF) as u16,

@@ -60,6 +60,17 @@ pub struct SchedulerStats {
     pub lost_wakeup_avoids: u64,
 }
 
+/// Target state returned by [`Scheduler::prepare_switch_plan`] for updating
+/// `TSS.rsp0`, `CpuLocal`, and `CR3` with `IF=0` before `ferrum_context_switch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchPlan {
+    pub prev_rsp_ptr: *mut u64,
+    pub next_rsp: u64,
+    pub next_thread: Option<ThreadId>,
+    pub next_kernel_rsp: u64,
+    pub next_cr3: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct RunQueue {
     ring: [ThreadId; MAX_RUN_QUEUE],
@@ -390,6 +401,20 @@ impl Scheduler {
         from_irq: bool,
         outgoing_state: ThreadState,
     ) -> Result<Option<(*mut u64, u64)>, SchedError> {
+        Ok(self
+            .prepare_switch_plan(threads, from_irq, outgoing_state)?
+            .map(|p| (p.prev_rsp_ptr, p.next_rsp)))
+    }
+
+    /// Extended switch preparation returning the incoming Thread's Kernel stack top,
+    /// identity, and optional User `CR3` so the caller updates `TSS.rsp0`, `CpuLocal`,
+    /// and `CR3` with `IF=0` before `ferrum_context_switch` (`WP-10-DESIGN.md` §10).
+    pub fn prepare_switch_plan(
+        &self,
+        threads: &ThreadManager,
+        from_irq: bool,
+        outgoing_state: ThreadState,
+    ) -> Result<Option<SwitchPlan>, SchedError> {
         check_may_schedule().map_err(SchedError::CannotSchedule)?;
 
         threads.with_slots(|slots| {
@@ -467,20 +492,30 @@ impl Scheduler {
                 &mut sched.idle_ctx.rsp as *mut u64
             };
 
-            let next_rsp = if let Some(n_idx) = next_idx {
+            let (next_rsp, next_thread, next_kernel_rsp, next_cr3) = if let Some(n_idx) = next_idx {
                 slots[n_idx].state = ThreadState::Running;
                 slots[n_idx].switches_in += 1;
                 slots[n_idx].wait_ticks = 0;
-                sched.current = Some(ThreadId {
+                let tid = ThreadId {
                     slot_idx: n_idx as u16,
                     generation: slots[n_idx].generation,
-                });
+                };
+                sched.current = Some(tid);
                 sched.current_slice_remaining = DEFAULT_TIME_SLICE_TICKS;
-                slots[n_idx].ctx.rsp
+                let ktop = slots[n_idx]
+                    .stack
+                    .as_ref()
+                    .map(|s| s.top as u64)
+                    .unwrap_or(0);
+                let cr3 = match &slots[n_idx].address_space {
+                    crate::thread::ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
+                    crate::thread::ThreadAddressSpace::KernelOnly => None,
+                };
+                (slots[n_idx].ctx.rsp, Some(tid), ktop, cr3)
             } else {
                 sched.current = None;
                 sched.stats.idle_entries += 1;
-                sched.idle_ctx.rsp
+                (sched.idle_ctx.rsp, None, 0, None)
             };
 
             sched.stats.context_switches += 1;
@@ -490,7 +525,13 @@ impl Scheduler {
                 sched.stats.voluntary_yields += 1;
             }
 
-            Ok(Some((prev_rsp_ptr, next_rsp)))
+            Ok(Some(SwitchPlan {
+                prev_rsp_ptr,
+                next_rsp,
+                next_thread,
+                next_kernel_rsp,
+                next_cr3,
+            }))
         })?
     }
 

@@ -5,8 +5,83 @@
 pub const KERNEL_CODE_SELECTOR: u16 = 0x28;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x30;
 pub const KERNEL_TSS_SELECTOR: u16 = 0x38;
+pub const USER_STAR_BASE: u16 = 0x48;
+pub const USER_DATA_SELECTOR: u16 = 0x53;
+pub const USER_CODE_SELECTOR: u16 = 0x5B;
 pub const TSS_SIZE: usize = 104;
 pub const GDT_ENTRY_COUNT: usize = 9;
+pub const RUNTIME_GDT_ENTRY_COUNT: usize = 12;
+
+/// 64-bit Ring 3 data/stack segment descriptor (`P=1, DPL=3, S=1, Type=2 (RW data), G=1`).
+pub const USER_DATA_DESCRIPTOR: u64 = 0x00cf_f200_0000_ffff;
+/// 64-bit Ring 3 code segment descriptor (`P=1, DPL=3, S=1, Type=0xA (RX code), L=1`).
+pub const USER_CODE_DESCRIPTOR: u64 = 0x00af_fa00_0000_ffff;
+
+/// Builds the 12-entry `RUNTIME_GDT` preserving boot entries `0..9` verbatim.
+pub const fn build_runtime_gdt(boot_gdt: [u64; GDT_ENTRY_COUNT]) -> [u64; RUNTIME_GDT_ENTRY_COUNT] {
+    [
+        boot_gdt[0],
+        boot_gdt[1],
+        boot_gdt[2],
+        boot_gdt[3],
+        boot_gdt[4],
+        boot_gdt[5],
+        boot_gdt[6],
+        boot_gdt[7],
+        boot_gdt[8],
+        0, // idx 9 (0x48): STAR[63:48] 32-bit compatibility base placeholder
+        USER_DATA_DESCRIPTOR,
+        USER_CODE_DESCRIPTOR,
+    ]
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[repr(C, packed)]
+struct Gdtr {
+    limit: u16,
+    base: u64,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+static mut RUNTIME_GDT: [u64; RUNTIME_GDT_ENTRY_COUNT] = [0; RUNTIME_GDT_ENTRY_COUNT];
+
+/// Promotes the active GDT from the 9-entry boot `_kernel_gdt` to the 12-entry
+/// `RUNTIME_GDT` containing Ring 3 selectors `0x53` (data/SS) and `0x5B` (code/CS).
+#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+pub fn install_runtime_gdt() -> Result<(), &'static str> {
+    unsafe extern "C" {
+        static _kernel_gdt: [u64; GDT_ENTRY_COUNT];
+    }
+    // SAFETY: Single-core init with IF=0; preserves exact boot descriptors 0..9
+    // including the currently loaded Kernel CS (0x28), DS/SS (0x30), and Busy TSS (0x38).
+    unsafe {
+        let rt = core::ptr::addr_of_mut!(RUNTIME_GDT);
+        *rt = build_runtime_gdt(_kernel_gdt);
+        let gdtr = Gdtr {
+            limit: (RUNTIME_GDT_ENTRY_COUNT * 8 - 1) as u16,
+            base: rt as u64,
+        };
+        core::arch::asm!(
+            "lgdt [{}]",
+            in(reg) &gdtr,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    Ok(())
+}
+
+/// Updates `TSS.rsp0` for the currently executing Thread's Kernel stack.
+#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+pub fn set_runtime_tss_rsp0(rsp0: u64) {
+    unsafe extern "C" {
+        static mut _kernel_tss: Tss64;
+    }
+    // SAFETY: Single-core context switch with IF=0.
+    unsafe {
+        let tss = core::ptr::addr_of_mut!(_kernel_tss);
+        (*tss).rsp0 = rsp0;
+    }
+}
 
 /// Architectural 64-bit Task State Segment (`104` bytes).
 #[repr(C, packed)]

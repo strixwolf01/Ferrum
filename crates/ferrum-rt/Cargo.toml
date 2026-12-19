@@ -1,0 +1,20 @@
+[package]
+name = "ferrum-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+user-bin = []
+
+[[bin]]
+name = "wp10-user"
+path = "src/bin/wp10_user.rs"
+test = false
+bench = false
+required-features = ["user-bin"]
+
+[lints]
+workspace = true
