@@ -24,6 +24,23 @@ pub struct ThreadId {
     pub(crate) generation: u32,
 }
 
+impl ThreadId {
+    pub const fn slot_idx(self) -> u16 {
+        self.slot_idx
+    }
+
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    pub const fn from_raw(slot_idx: u16, generation: u32) -> Self {
+        Self {
+            slot_idx,
+            generation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessRef {
     pub slot_idx: u16,

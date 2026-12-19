@@ -104,13 +104,39 @@ fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
 pub extern "C" fn ferrum_exception_dispatch(
     frame: &mut ferrum_kernel::arch::x86_64::idt::ExceptionFrame,
 ) -> u64 {
-    if frame.vector == 14 {
+    use ferrum_kernel::syscall::{ExceptionDisposition, classify_exception_mode};
+
+    let recovered = if frame.vector == 14 {
         let cr2 = read_cr2();
-        if ferrum_kernel::syscall::try_recover_user_copy_pf(frame, cr2) {
-            return 1;
+        ferrum_kernel::syscall::try_recover_user_copy_pf(frame, cr2)
+    } else {
+        false
+    };
+    match classify_exception_mode(frame.cs, frame.vector, frame.error_code, recovered) {
+        ExceptionDisposition::RecoverUserCopy => 1,
+        ExceptionDisposition::TerminateUser { vector, error_code } => {
+            let mut msg = [0u8; 48];
+            let p = b"UserFaultContained vec=";
+            msg[..p.len()].copy_from_slice(p);
+            let mut pos = p.len();
+            pos += format_u64_dec(vector, &mut msg[pos..]);
+            let mid = b" err=";
+            msg[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            pos += format_u64_dec(error_code, &mut msg[pos..]);
+            emit_info(&msg[..pos]);
+            #[cfg(feature = "test-wp10-user")]
+            {
+                if wp10_user_state::ACTIVE.load(Ordering::Acquire) {
+                    let tid = wp10_user_state::active_thread();
+                    let _ = wp10_user_state::THREADS.request_exit(tid, -1);
+                    let _ = wp10_user_state::THREADS.finish_exit(tid);
+                }
+            }
+            terminal_halt();
         }
+        ExceptionDisposition::FatalKernel => ferrum_exception_fatal(frame),
     }
-    ferrum_exception_fatal(frame)
 }
 
 #[unsafe(no_mangle)]
@@ -123,15 +149,36 @@ pub extern "C" fn ferrum_user_return_fatal(
 #[cfg(feature = "test-wp10-user")]
 mod wp10_user_state {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use ferrum_kernel::cap::RevocationAuthority;
+    use ferrum_kernel::cap::{RevocationAuthority, TransferCoordinator};
     use ferrum_kernel::domain::{DomainManager, ManagedDomainId};
+    use ferrum_kernel::ipc::IpcManager;
+    use ferrum_kernel::proc::{ProcessId, ProcessManager};
+    use ferrum_kernel::sched::Scheduler;
+    use ferrum_kernel::syscall::{DomainRecvRecoveryTable, UserCompletionTable};
+    use ferrum_kernel::thread::{ThreadId, ThreadManager};
+    use ferrum_kernel::vmm::AddressSpacePin;
 
     pub static ACTIVE: AtomicBool = AtomicBool::new(false);
     pub static DOM_SLOT: AtomicU64 = AtomicU64::new(0);
     pub static DOM_GEN: AtomicU64 = AtomicU64::new(0);
+    pub static PEER_DOM_SLOT: AtomicU64 = AtomicU64::new(0);
+    pub static PEER_DOM_GEN: AtomicU64 = AtomicU64::new(0);
+    pub static THREAD_SLOT: AtomicU64 = AtomicU64::new(0);
+    pub static THREAD_GEN: AtomicU64 = AtomicU64::new(0);
+    pub static PROC_SLOT: AtomicU64 = AtomicU64::new(0);
+    pub static PROC_GEN: AtomicU64 = AtomicU64::new(0);
+    pub static USER_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub static mut ACTIVE_AS_PIN: Option<AddressSpacePin> = None;
+
     pub static DOMAINS: DomainManager = DomainManager::new();
     pub static REVOCATION: RevocationAuthority = RevocationAuthority::new();
-    pub static USER_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub static COORD: TransferCoordinator = TransferCoordinator::new();
+    pub static IPC: IpcManager = IpcManager::new();
+    pub static COMPLETIONS: UserCompletionTable = UserCompletionTable::new();
+    pub static RECV_RECOVERY: DomainRecvRecoveryTable = DomainRecvRecoveryTable::new();
+    pub static PROCS: ProcessManager = ProcessManager::new();
+    pub static THREADS: ThreadManager = ThreadManager::new();
+    pub static SCHED: Scheduler = Scheduler::new();
 
     #[repr(align(16))]
     pub struct SyscallStack(pub [u8; 32 * 1024]);
@@ -139,109 +186,125 @@ mod wp10_user_state {
     pub static mut WP10_KSTACK: SyscallStack = SyscallStack([0u8; 32 * 1024]);
 
     pub fn active_domain() -> ManagedDomainId {
-        let slot = DOM_SLOT.load(Ordering::Acquire) as u16;
-        let dom_gen = DOM_GEN.load(Ordering::Acquire) as u32;
-        ManagedDomainId::from_raw(slot, dom_gen)
+        ManagedDomainId::from_raw(
+            DOM_SLOT.load(Ordering::Acquire) as u16,
+            DOM_GEN.load(Ordering::Acquire) as u32,
+        )
+    }
+
+    pub fn peer_domain() -> ManagedDomainId {
+        ManagedDomainId::from_raw(
+            PEER_DOM_SLOT.load(Ordering::Acquire) as u16,
+            PEER_DOM_GEN.load(Ordering::Acquire) as u32,
+        )
+    }
+
+    pub fn active_thread() -> ThreadId {
+        ThreadId::from_raw(
+            THREAD_SLOT.load(Ordering::Acquire) as u16,
+            THREAD_GEN.load(Ordering::Acquire) as u32,
+        )
+    }
+
+    pub fn active_process() -> ProcessId {
+        ProcessId::from_raw(
+            PROC_SLOT.load(Ordering::Acquire) as u16,
+            PROC_GEN.load(Ordering::Acquire) as u32,
+        )
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ferrum_syscall_dispatch(frame: &mut ferrum_kernel::syscall::SyscallFrame) -> u64 {
-    use ferrum_kernel::syscall::{
-        ABI_OK, ABI_VERSION_1, ERR_UNKNOWN_SYSCALL, ERR_USER_COPY_FAULT, ReturnPath, SYS_ABI_INFO,
-        SYS_DIAG_WRITE, SYS_PROC_EXIT, SYS_THREAD_EXIT, UserAbiInfo, classify_return_path,
-    };
+    use ferrum_kernel::syscall::{ERR_UNKNOWN_SYSCALL, ReturnPath, classify_return_path};
+
     #[cfg(feature = "test-wp10-user")]
-    const MAX_DIAG_WRITE_LEN: usize = 512;
-
-    let nr = frame.rax;
-    let a0 = frame.rdi;
-    let a1 = frame.rsi;
-    let a2 = frame.rdx;
-    let a3 = frame.r10;
-
-    let (val, err): (u64, u64) = match nr {
-        SYS_ABI_INFO => {
-            if a0 == 0 || (a0 & 3) != 0 || a0 >= 0x0000_7FFF_FFFF_F000 {
-                (0, ERR_USER_COPY_FAULT)
-            } else {
-                let info = UserAbiInfo {
-                    size: 16,
-                    version: ABI_VERSION_1,
-                    features: 1,
+    let (val, err) = {
+        use ferrum_kernel::syscall::{
+            SyscallCaller, SyscallFlow, SyscallManagers, copy_from_user, copy_to_user,
+            dispatch_syscall,
+        };
+        if !wp10_user_state::ACTIVE.load(Ordering::Acquire) {
+            (0, ERR_UNKNOWN_SYSCALL)
+        } else {
+            let caller = SyscallCaller {
+                domain: wp10_user_state::active_domain(),
+                thread: wp10_user_state::active_thread(),
+                process: wp10_user_state::active_process(),
+                peer_domain: Some(wp10_user_state::peer_domain()),
+            };
+            let mut diag_sink = |msg: &[u8]| emit_info(msg);
+            let mut mgrs = SyscallManagers {
+                domains: &wp10_user_state::DOMAINS,
+                revocation: &wp10_user_state::REVOCATION,
+                coord: &wp10_user_state::COORD,
+                ipc: &wp10_user_state::IPC,
+                completions: &wp10_user_state::COMPLETIONS,
+                recv_recovery: &wp10_user_state::RECV_RECOVERY,
+                procs: &wp10_user_state::PROCS,
+                threads: &wp10_user_state::THREADS,
+                sched: &wp10_user_state::SCHED,
+                wait_queues: &[],
+                diag_sink: &mut diag_sink,
+            };
+            let mut copy_in = |user_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+                // SAFETY: Single-core runtime; ACTIVE_AS_PIN is populated before entering Ring 3.
+                let pin = unsafe {
+                    (*core::ptr::addr_of!(wp10_user_state::ACTIVE_AS_PIN))
+                        .as_ref()
+                        .ok_or(ferrum_kernel::syscall::ERR_INTERNAL)?
                 };
-                // SAFETY: Validated non-null aligned lower-half user pointer in active CR3.
-                unsafe {
-                    core::ptr::write(a0 as *mut UserAbiInfo, info);
+                KERNEL_VMM
+                    .with_vmm(|vmm| copy_from_user(vmm, pin, user_src, dst))
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?
+            };
+            let mut copy_out = |user_dst: u64, src: &[u8]| -> Result<(), u64> {
+                // SAFETY: Single-core runtime; ACTIVE_AS_PIN is populated before entering Ring 3.
+                let pin = unsafe {
+                    (*core::ptr::addr_of!(wp10_user_state::ACTIVE_AS_PIN))
+                        .as_ref()
+                        .ok_or(ferrum_kernel::syscall::ERR_INTERNAL)?
+                };
+                KERNEL_VMM
+                    .with_vmm(|vmm| copy_to_user(vmm, pin, user_dst, src))
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?
+            };
+            let out = dispatch_syscall(
+                frame.rax,
+                [
+                    frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                ],
+                caller,
+                &mut mgrs,
+                &mut copy_in,
+                &mut copy_out,
+            );
+            match out.flow {
+                SyscallFlow::Continue => (out.value, out.err),
+                SyscallFlow::ThreadExit(code) => {
+                    wp10_user_state::USER_EXIT_CODE.store(code as u64, Ordering::Release);
+                    emit_info(b"Wp10ThreadExit");
+                    terminal_halt();
                 }
-                (0, ABI_OK)
-            }
-        }
-        SYS_DIAG_WRITE => {
-            #[cfg(feature = "test-wp10-user")]
-            {
-                if wp10_user_state::ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
-                    let len = a3 as usize;
-                    if a2 == 0 || len == 0 || len > MAX_DIAG_WRITE_LEN {
-                        (0, ferrum_kernel::syscall::ERR_INVALID_ARG)
-                    } else if a2
-                        .checked_add(len as u64)
-                        .is_none_or(|e| e >= 0x0000_7FFF_FFFF_F000)
-                    {
-                        (0, ERR_USER_COPY_FAULT)
+                SyscallFlow::ProcessExit(code) => {
+                    wp10_user_state::USER_EXIT_CODE.store(code as u64, Ordering::Release);
+                    if code == 0 {
+                        emit_info(b"Wp10UserVerified");
                     } else {
-                        let mut buf = [0u8; MAX_DIAG_WRITE_LEN];
-                        // SAFETY: Bounds checked above in active user CR3; bounded copy.
-                        let src = unsafe { core::slice::from_raw_parts(a2 as *const u8, len) };
-                        buf[..len].copy_from_slice(src);
-                        let dom = wp10_user_state::active_domain();
-                        let mut sink = |msg: &[u8]| emit_info(msg);
-                        match ferrum_kernel::syscall::exec_diag_write(
-                            &wp10_user_state::DOMAINS,
-                            &wp10_user_state::REVOCATION,
-                            dom,
-                            a0,
-                            a1,
-                            &buf[..len],
-                            &mut sink,
-                        ) {
-                            Ok(n) => (n as u64, ABI_OK),
-                            Err(e) => (0, e),
-                        }
+                        let mut msg = [0u8; 48];
+                        let p = b"wp10 user exited code=";
+                        msg[..p.len()].copy_from_slice(p);
+                        let n = format_u64_dec(code as u64, &mut msg[p.len()..]);
+                        emit_fatal_and_halt(EVENT_STAGE, &msg[..p.len() + n]);
                     }
-                } else {
-                    (0, ERR_UNKNOWN_SYSCALL)
+                    terminal_halt();
                 }
             }
-            #[cfg(not(feature = "test-wp10-user"))]
-            {
-                let _ = (a0, a1, a2, a3);
-                (0, ERR_UNKNOWN_SYSCALL)
-            }
         }
-        SYS_THREAD_EXIT | SYS_PROC_EXIT => {
-            #[cfg(feature = "test-wp10-user")]
-            {
-                wp10_user_state::USER_EXIT_CODE.store(a0, core::sync::atomic::Ordering::Release);
-                if a0 == 0 {
-                    emit_info(b"Wp10UserVerified");
-                } else {
-                    let mut msg = [0u8; 48];
-                    let p = b"wp10 user exited code=";
-                    msg[..p.len()].copy_from_slice(p);
-                    let n = format_u64_dec(a0, &mut msg[p.len()..]);
-                    emit_fatal_and_halt(EVENT_STAGE, &msg[..p.len() + n]);
-                }
-                terminal_halt();
-            }
-            #[cfg(not(feature = "test-wp10-user"))]
-            {
-                let _ = a0;
-                terminal_halt();
-            }
-        }
-        _ => (0, ERR_UNKNOWN_SYSCALL),
     };
+
+    #[cfg(not(feature = "test-wp10-user"))]
+    let (val, err) = (0, ERR_UNKNOWN_SYSCALL);
 
     frame.rax = val;
     frame.rdx = err;
@@ -2016,32 +2079,36 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
 
     #[cfg(feature = "test-wp10-user")]
     {
+        use ferrum_kernel::arch::x86_64::context::ferrum_context_switch;
         use ferrum_kernel::arch::x86_64::cpu::enable_syscall_msrs;
         use ferrum_kernel::arch::x86_64::cpu_local::{cpu_local_mut, install_wp10_cpu_local};
         use ferrum_kernel::arch::x86_64::gdt_tss::{
-            KERNEL_TSS_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR, install_runtime_gdt,
-            set_runtime_tss_rsp0,
+            KERNEL_TSS_SELECTOR, install_runtime_gdt, set_runtime_tss_rsp0,
         };
         use ferrum_kernel::boot::published_contract;
         use ferrum_kernel::cap::{CapScope, RIGHT_USE, RIGHT_WRITE, ResourceKind, ResourceRights};
         use ferrum_kernel::domain::DomainKind;
-        use ferrum_kernel::loader::{PAGE_SIZE, validate_static_elf64};
+        use ferrum_kernel::ipc::{EndpointAuth, IpcMessage};
+        use ferrum_kernel::loader::{LoadUserParams, load_and_spawn_user_process};
         use ferrum_kernel::syscall::{
-            ABI_VERSION_1, SyscallFrame, UserBootInfo, diagnostic_sink_identity, pack_cap_token,
+            ABI_VERSION_1, UserBootInfo, diagnostic_sink_identity, pack_cap_token,
             pack_handle_token,
         };
-        use ferrum_kernel::vmm::paging::MapPermissions;
+        use ferrum_kernel::thread::{KernelStackDescriptor, ThreadPriority, ThreadState};
 
-        let kstack_top = unsafe {
-            let base = core::ptr::addr_of!(wp10_user_state::WP10_KSTACK.0) as usize;
-            (base + 32 * 1024) as u64
-        };
+        #[unsafe(naked)]
+        unsafe extern "C" fn wp10_user_trampoline() -> ! {
+            core::arch::naked_asm!("mov rdi, r13", "call r12", "cli", "hlt",);
+        }
+
+        let kstack_bottom = unsafe { core::ptr::addr_of!(wp10_user_state::WP10_KSTACK.0) as usize };
+        let kstack_top = kstack_bottom + 32 * 1024;
 
         // 1. Install 12-entry RUNTIME_GDT (Ring 3 selectors 0x53/0x5B), CpuLocal, and SYSCALL MSRs.
         if install_runtime_gdt().is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 runtime gdt failed");
         }
-        if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, kstack_top).is_err() {
+        if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, kstack_top as u64).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 cpu local failed");
         }
         let lstar = _syscall_entry as *const () as usize as u64;
@@ -2049,7 +2116,19 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 syscall msrs failed");
         }
 
-        // 2. Validate staged `/boot/wp10-user.elf` (copied into PMM-owned RAM before VMM switch).
+        // 2. Initialize real IPC manager & Scheduler, plus a real peer Domain for cross-Domain IPC.
+        if wp10_user_state::IPC.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp10 ipc init failed");
+        }
+        if wp10_user_state::SCHED.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp10 sched init failed");
+        }
+        let peer_dom = wp10_user_state::DOMAINS
+            .create_domain(DomainKind::KernelWorker, None)
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer domain failed"));
+        wp10_user_state::PEER_DOM_SLOT.store(peer_dom.slot_idx() as u64, Ordering::Release);
+        wp10_user_state::PEER_DOM_GEN.store(peer_dom.generation() as u64, Ordering::Release);
+
         let (staged_phys, staged_len) = wp10_staged_elf
             .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 module not staged"));
         let contract = published_contract()
@@ -2060,151 +2139,131 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         let elf_bytes = unsafe {
             core::slice::from_raw_parts((hhdm.saturating_add(staged_phys)) as *const u8, staged_len)
         };
-        let elf = validate_static_elf64(elf_bytes)
-            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 elf validation failed"));
-
-        // 3. Create user AddressSpace and map segments with strict W^X.
         let mut accessor = HhdmPageAccessor {
             hhdm_offset: hhdm,
             phys_limit: contract.phys_addr_width.exclusive_limit(),
         };
-        let as_handle = KERNEL_VMM
-            .with_vmm(|vmm| {
-                KERNEL_PMM.with_allocator(|pmm| vmm.create_address_space(pmm, &mut accessor))
-            })
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|r| r.ok())
-            .unwrap_or_else(|| {
-                emit_fatal_and_halt(EVENT_STAGE, b"wp10 create address space failed")
-            });
 
-        for i in 0..elf.segment_count {
-            let seg = elf.segments[i];
-            let pages = seg.page_count();
-            let extent = KERNEL_PMM
-                .with_allocator(|pmm| pmm.allocate_frames(pages, 1))
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_else(|| {
-                    emit_fatal_and_halt(EVENT_STAGE, b"wp10 alloc seg frames failed")
-                });
-            let dst_base = (hhdm + extent.start_phys()) as *mut u8;
-            unsafe {
-                core::ptr::write_bytes(dst_base, 0, (pages * PAGE_SIZE) as usize);
-                if seg.file_size > 0 {
-                    let seg_off = (seg.vaddr - seg.page_start) as usize;
-                    core::ptr::copy_nonoverlapping(
-                        elf_bytes.as_ptr().add(seg.file_offset),
-                        dst_base.add(seg_off),
-                        seg.file_size,
-                    );
-                }
-            }
-            let perms = MapPermissions {
-                writable: seg.writable(),
-                executable: seg.executable(),
-                user: true,
-            };
-            let vrange = VirtRange::from_base_pages(seg.page_start, pages)
-                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 bad seg vrange"));
-            let mapped = KERNEL_VMM.with_vmm(|vmm| {
+        // 3. Load via the REAL staged ELF64 -> VMM -> Process -> Domain -> Thread -> Scheduler path!
+        let kstack = KernelStackDescriptor {
+            bottom: kstack_bottom,
+            top: kstack_top,
+            backing: None,
+        };
+        let placeholder_binfo = UserBootInfo {
+            size: 64,
+            version: ABI_VERSION_1,
+            abi_version: ABI_VERSION_1,
+            flags: 0,
+            diag_handle: 0,
+            diag_cap: 0,
+            ipc_ep_handle: 0,
+            ipc_ep_cap: 0,
+            heap_base: 0,
+            reserved: 0,
+        };
+        let loaded = KERNEL_VMM
+            .with_vmm(|vmm| {
                 KERNEL_PMM.with_allocator(|pmm| {
-                    vmm.map_user_range(
+                    load_and_spawn_user_process(
                         pmm,
+                        vmm,
                         &mut accessor,
                         &X86Tlb,
-                        &as_handle,
-                        vrange,
-                        &extent,
-                        0,
-                        perms,
+                        &wp10_user_state::DOMAINS,
+                        &wp10_user_state::REVOCATION,
+                        &wp10_user_state::PROCS,
+                        &wp10_user_state::THREADS,
+                        &wp10_user_state::SCHED,
+                        LoadUserParams {
+                            service_tag: 0x1010,
+                            elf_bytes,
+                            hhdm_offset: hhdm,
+                            kstack,
+                            trampoline: wp10_user_trampoline,
+                            user_enter: _user_thread_enter as *const () as usize,
+                            priority: ThreadPriority::Normal,
+                            boot_info: placeholder_binfo,
+                        },
                     )
                 })
-            });
-            if mapped
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|r| r.ok())
-                .is_none()
-            {
-                emit_fatal_and_halt(EVENT_STAGE, b"wp10 map seg failed");
-            }
-        }
-
-        // 4. Map 16 KiB user stack (RW+NX) and 4 KiB UserBootInfo (RO+NX).
-        const USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
-        const USER_STACK_PAGES: u64 = 4;
-        const USER_BOOT_INFO_VA: u64 = 0x0000_0000_0081_0000;
-
-        let ustack_ext = KERNEL_PMM
-            .with_allocator(|pmm| pmm.allocate_frames(USER_STACK_PAGES, 1))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 alloc ustack failed"));
-        unsafe {
-            core::ptr::write_bytes(
-                (hhdm + ustack_ext.start_phys()) as *mut u8,
-                0,
-                (USER_STACK_PAGES * PAGE_SIZE) as usize,
-            );
-        }
-        let ustack_vr = VirtRange::from_base_pages(USER_STACK_BASE, USER_STACK_PAGES)
-            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 bad ustack vrange"));
-        let ustack_ok = KERNEL_VMM.with_vmm(|vmm| {
-            KERNEL_PMM.with_allocator(|pmm| {
-                vmm.map_user_range(
-                    pmm,
-                    &mut accessor,
-                    &X86Tlb,
-                    &as_handle,
-                    ustack_vr,
-                    &ustack_ext,
-                    0,
-                    MapPermissions {
-                        writable: true,
-                        executable: false,
-                        user: true,
-                    },
-                )
             })
-        });
-        if ustack_ok
             .ok()
             .and_then(|r| r.ok())
             .and_then(|r| r.ok())
-            .is_none()
-        {
-            emit_fatal_and_halt(EVENT_STAGE, b"wp10 map ustack failed");
-        }
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 staged load failed"));
 
-        let binfo_ext = KERNEL_PMM
-            .with_allocator(|pmm| pmm.allocate_frames(1, 1))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 alloc bootinfo failed"));
-
-        // 5. Create Domain & grant DiagnosticSink Handle+Cap.
-        let dom = wp10_user_state::DOMAINS
-            .create_domain(DomainKind::User, None)
-            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 create domain failed"));
-        wp10_user_state::DOM_SLOT.store(dom.slot_idx() as u64, Ordering::Release);
-        wp10_user_state::DOM_GEN.store(dom.generation() as u64, Ordering::Release);
-        wp10_user_state::ACTIVE.store(true, Ordering::Release);
-
+        // 4. Grant real DiagnosticSink Handle+Cap and real cross-Domain IPC ChannelPair.
         let diag_rights =
             ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE | RIGHT_WRITE)
                 .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 diag rights failed"));
         let (diag_h, diag_c) = wp10_user_state::DOMAINS
             .grant_root(
                 &wp10_user_state::REVOCATION,
-                dom,
+                loaded.domain,
                 diagnostic_sink_identity(),
                 diag_rights,
                 CapScope::Full,
             )
             .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 grant diag failed"));
 
+        let pair = wp10_user_state::IPC
+            .create_channel_pair(
+                &wp10_user_state::DOMAINS,
+                &wp10_user_state::REVOCATION,
+                loaded.domain,
+                peer_dom,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 channel pair failed"));
+
+        // Seed one real message from peer_dom -> loaded.domain so Ring 3 SYS_IPC_RECV receives it.
+        let peer_thread = wp10_user_state::THREADS
+            .allocate_thread(
+                &wp10_user_state::DOMAINS,
+                peer_dom,
+                None,
+                ThreadPriority::Normal,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer thread failed"));
+        let peer_lease = wp10_user_state::DOMAINS
+            .lookup_lease(peer_dom, pair.handle_b)
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer lease failed"));
+        let peer_auth = EndpointAuth {
+            domain: peer_dom,
+            endpoint: pair.ep_b,
+            handle: pair.handle_b,
+            cap: pair.cap_b,
+            lease: &peer_lease,
+        };
+        let seed_msg = IpcMessage::from_slice(1, 0, 0xCAFE, b"hello-from-peer")
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 seed msg failed"));
+        if wp10_user_state::IPC
+            .send_async(
+                &wp10_user_state::DOMAINS,
+                &wp10_user_state::REVOCATION,
+                &peer_auth,
+                peer_thread,
+                seed_msg,
+                None,
+            )
+            .is_err()
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer send failed");
+        }
+        let _ = wp10_user_state::DOMAINS.release_lease(
+            &wp10_user_state::REVOCATION,
+            peer_dom,
+            peer_lease,
+        );
+
+        // 5. Record active User Process/Domain/Thread/AddressSpacePin for syscall & fault paths.
+        let as_pin = KERNEL_VMM
+            .with_vmm(|vmm| vmm.pin_for_thread(&loaded.address_space))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 pin as failed"));
+
+        // Write finalized UserBootInfo into the mapped UserBootInfo physical page via HHDM.
         let binfo = UserBootInfo {
             size: 64,
             version: ABI_VERSION_1,
@@ -2212,85 +2271,60 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             flags: 0,
             diag_handle: pack_handle_token(diag_h),
             diag_cap: pack_cap_token(diag_c),
-            ipc_ep_handle: 0,
-            ipc_ep_cap: 0,
+            ipc_ep_handle: pack_handle_token(pair.handle_a),
+            ipc_ep_cap: pack_cap_token(pair.cap_a),
             heap_base: 0,
             reserved: 0,
         };
-        unsafe {
-            let dst = (hhdm + binfo_ext.start_phys()) as *mut u8;
-            core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
-            core::ptr::write(dst as *mut UserBootInfo, binfo);
-        }
-        let binfo_vr = VirtRange::from_base_pages(USER_BOOT_INFO_VA, 1)
-            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 bad bootinfo vrange"));
-        let binfo_ok = KERNEL_VMM.with_vmm(|vmm| {
-            KERNEL_PMM.with_allocator(|pmm| {
-                vmm.map_user_range(
-                    pmm,
-                    &mut accessor,
-                    &X86Tlb,
-                    &as_handle,
-                    binfo_vr,
-                    &binfo_ext,
-                    0,
-                    MapPermissions {
-                        writable: false,
-                        executable: false,
-                        user: true,
-                    },
-                )
+        let binfo_phys = KERNEL_VMM
+            .with_vmm(|vmm| {
+                vmm.translate_software(&accessor, as_pin.root_phys(), loaded.boot_info_va)
             })
-        });
-        if binfo_ok
             .ok()
             .and_then(|r| r.ok())
-            .and_then(|r| r.ok())
-            .is_none()
-        {
-            emit_fatal_and_halt(EVENT_STAGE, b"wp10 map bootinfo failed");
+            .map(|pte| pte.phys_addr())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 translate bootinfo failed"));
+        // SAFETY: `binfo_phys` is the newly mapped Kernel-owned Usable RAM frame for UserBootInfo.
+        unsafe {
+            core::ptr::write(
+                (hhdm.saturating_add(binfo_phys)) as *mut UserBootInfo,
+                binfo,
+            );
         }
+        // SAFETY: Single-core init before entering Ring 3.
+        unsafe {
+            wp10_user_state::ACTIVE_AS_PIN = Some(as_pin);
+        }
+        wp10_user_state::DOM_SLOT.store(loaded.domain.slot_idx() as u64, Ordering::Release);
+        wp10_user_state::DOM_GEN.store(loaded.domain.generation() as u64, Ordering::Release);
+        wp10_user_state::THREAD_SLOT.store(loaded.thread.slot_idx() as u64, Ordering::Release);
+        wp10_user_state::THREAD_GEN.store(loaded.thread.generation() as u64, Ordering::Release);
+        wp10_user_state::PROC_SLOT.store(loaded.process.slot_idx() as u64, Ordering::Release);
+        wp10_user_state::PROC_GEN.store(loaded.process.generation() as u64, Ordering::Release);
+        wp10_user_state::ACTIVE.store(true, Ordering::Release);
 
-        // 6. Publish & activate user CR3, set TSS.rsp0 & CpuLocal thread state, and enter Ring 3!
-        set_runtime_tss_rsp0(kstack_top);
-        {
+        // 6. Dispatch through the REAL Scheduler::prepare_switch_plan + TSS.rsp0 + CpuLocal + CR3 + ferrum_context_switch!
+        let plan = wp10_user_state::SCHED
+            .prepare_switch_plan(&wp10_user_state::THREADS, false, ThreadState::Ready)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp10 switch plan failed"));
+        if plan.next_kernel_rsp != 0 {
+            set_runtime_tss_rsp0(plan.next_kernel_rsp);
             let local = cpu_local_mut();
-            local.current_kernel_rsp = kstack_top;
-            local.current_thread_slot = 0;
-            local.current_thread_gen = 1;
+            local.current_kernel_rsp = plan.next_kernel_rsp;
+            if let Some(tid) = plan.next_thread {
+                local.current_thread_slot = tid.slot_idx() as u32;
+                local.current_thread_gen = tid.generation();
+            }
         }
-        let act_ok = KERNEL_VMM.with_vmm(|vmm| {
-            vmm.publish(&accessor, &as_handle)?;
-            vmm.activate(&X86Tlb, &as_handle)
-        });
-        if act_ok.ok().and_then(|r| r.ok()).is_none() {
+        if let Err(_) = KERNEL_VMM.with_vmm(|vmm| vmm.activate(&X86Tlb, &loaded.address_space)) {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 activate cr3 failed");
         }
-
-        let frame = SyscallFrame {
-            r15: 0,
-            r14: 0,
-            r13: 0,
-            r12: 0,
-            rbp: 0,
-            rbx: 0,
-            r10: 0,
-            r9: 0,
-            r8: 0,
-            rdi: USER_BOOT_INFO_VA,
-            rsi: 0,
-            rdx: 0,
-            rax: 0,
-            user_rip: elf.entry,
-            user_cs: USER_CODE_SELECTOR as u64,
-            user_rflags: 0x0202,
-            user_rsp: USER_STACK_BASE + USER_STACK_PAGES * PAGE_SIZE - 16,
-            user_ss: USER_DATA_SELECTOR as u64,
-        };
-        // SAFETY: `frame` lives on the current boot stack; `_user_thread_enter` executes `IRETQ`
-        // into Ring 3 and never returns to this function.
+        // SAFETY: `plan.prev_rsp_ptr` points to Scheduler idle_ctx; `plan.next_rsp` was built by
+        // `ThreadManager::initialize_user_thread` and transitions via `wp10_user_trampoline` -> `_user_thread_enter`.
         unsafe {
-            _user_thread_enter(&frame);
+            ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
         }
     }
 

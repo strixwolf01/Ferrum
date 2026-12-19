@@ -346,3 +346,517 @@ fn elf64_validator_accepts_valid_static_image_and_rejects_malformed() {
         Err(ElfError::EntryNotExecutable)
     );
 }
+
+#[test]
+fn exception_mode_separates_user_copy_ring3_and_kernel() {
+    use super::dispatch::{ExceptionDisposition, classify_exception_mode};
+
+    assert_eq!(
+        classify_exception_mode(0x28, 14, 0, true),
+        ExceptionDisposition::RecoverUserCopy
+    );
+    assert_eq!(
+        classify_exception_mode(0x5B, 14, 4, false),
+        ExceptionDisposition::TerminateUser {
+            vector: 14,
+            error_code: 4
+        }
+    );
+    assert_eq!(
+        classify_exception_mode(0x5B, 6, 0, false),
+        ExceptionDisposition::TerminateUser {
+            vector: 6,
+            error_code: 0
+        }
+    );
+    assert_eq!(
+        classify_exception_mode(0x28, 14, 0, false),
+        ExceptionDisposition::FatalKernel
+    );
+}
+
+#[test]
+fn dispatch_all_ten_syscalls_and_recovery_paths() {
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{EndpointAuth, IpcManager, IpcMessage};
+    use crate::proc::{ProcessManager, ProcessState};
+    use crate::sched::Scheduler;
+    use crate::thread::{ProcessRef, ThreadManager, ThreadPriority, ThreadState};
+
+    use super::abi::{
+        ABI_OK, ERR_DOMAIN_MISMATCH, ERR_PERM_DENIED, ERR_UNKNOWN_SYSCALL, ERR_USER_COPY_FAULT,
+        IPC_POLL_FLAG_CONSUME, IPC_SEND_FLAG_RETRIEVE_PENDING, SYS_ABI_INFO, SYS_DIAG_WRITE,
+        SYS_HANDLE_CLOSE, SYS_IPC_CANCEL, SYS_IPC_POLL_COMPLETION, SYS_IPC_RECV, SYS_IPC_SEND,
+        SYS_IPC_WAIT, SYS_PROC_EXIT, SYS_THREAD_EXIT, UserAbiInfo, UserCompletionOutcome,
+        UserIpcRecvRes,
+    };
+    use super::dispatch::{SyscallCaller, SyscallFlow, SyscallManagers, dispatch_syscall};
+    use super::{
+        IPC_RECV_FLAG_RETRY_PENDING, bytes_as_struct, diagnostic_sink_identity, pack_cap_token,
+        pack_handle_token, struct_as_bytes,
+    };
+
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    // Create Process + User Domain A + 2 Threads (for distinct SYS_THREAD_EXIT vs SYS_PROC_EXIT).
+    let pid = procs.begin_create(0x10).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = ProcessRef {
+        slot_idx: pid.slot_idx(),
+        generation: pid.generation(),
+    };
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta1 = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let ta2 = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut stack1 = std::vec![0u128; 1024]; // 16 KiB, 16-byte aligned
+    let mut stack2 = std::vec![0u128; 1024]; // 16 KiB, 16-byte aligned
+    unsafe extern "C" fn dummy_trampoline() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_entry(_: usize) -> i32 {
+        0
+    }
+    threads
+        .initialize_thread(
+            ta1,
+            crate::thread::KernelStackDescriptor {
+                bottom: stack1.as_mut_ptr() as usize,
+                top: (stack1.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_trampoline,
+            dummy_entry,
+            0,
+            crate::thread::ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            ta2,
+            crate::thread::KernelStackDescriptor {
+                bottom: stack2.as_mut_ptr() as usize,
+                top: (stack2.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_trampoline,
+            dummy_entry,
+            0,
+            crate::thread::ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta1).unwrap();
+    procs.attach_thread(&threads, pid, ta2).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    // Create Peer Domain B + ChannelPair.
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let tb = threads
+        .allocate_thread(&domains, dom_b, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    // Grant DiagnosticSink Handle+Cap to Domain A.
+    let diag_rights =
+        ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE | RIGHT_WRITE).unwrap();
+    let (diag_h, diag_c) = domains
+        .grant_root(
+            &rev,
+            dom_a,
+            diagnostic_sink_identity(),
+            diag_rights,
+            CapScope::Full,
+        )
+        .unwrap();
+
+    let caller_a1 = SyscallCaller {
+        domain: dom_a,
+        thread: ta1,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let caller_a2 = SyscallCaller {
+        domain: dom_a,
+        thread: ta2,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+
+    let mut diag_log = std::vec::Vec::new();
+    let mut diag_sink = |b: &[u8]| diag_log.extend_from_slice(b);
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+
+    let mut no_in = |_addr: u64, _dst: &mut [u8]| Err(ERR_USER_COPY_FAULT);
+    let mut fail_out = |_addr: u64, _src: &[u8]| Err(ERR_USER_COPY_FAULT);
+
+    // 0. SYS_ABI_INFO (valid + faulted copy_out).
+    let mut out_buf = std::vec![0u8; 256];
+    let mut copy_out_ok = |_addr: u64, src: &[u8]| {
+        out_buf[..src.len()].copy_from_slice(src);
+        Ok(())
+    };
+    let o = dispatch_syscall(
+        SYS_ABI_INFO,
+        [0x1000, 0, 0, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_out_ok,
+    );
+    assert_eq!(o.err, ABI_OK);
+    let abi_info: UserAbiInfo = bytes_as_struct(&out_buf[..16]).unwrap();
+    assert_eq!(abi_info.version, ABI_VERSION_1);
+    let o_fault = dispatch_syscall(
+        SYS_ABI_INFO,
+        [0x1000, 0, 0, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_fault.err, ERR_USER_COPY_FAULT);
+
+    // 4. SYS_DIAG_WRITE (AUTH-001 denial, faulted copy_in, valid write).
+    let mut copy_msg = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&b"hello-diag"[..dst.len()]);
+        Ok(())
+    };
+    let o_bad_cap = dispatch_syscall(
+        SYS_DIAG_WRITE,
+        [
+            pack_handle_token(diag_h),
+            pack_cap_token(diag_c) ^ 1,
+            0x2000,
+            10,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_msg,
+        &mut fail_out,
+    );
+    assert_eq!(o_bad_cap.err, ERR_PERM_DENIED);
+    let o_bad_in = dispatch_syscall(
+        SYS_DIAG_WRITE,
+        [
+            pack_handle_token(diag_h),
+            pack_cap_token(diag_c),
+            0x2000,
+            10,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_bad_in.err, ERR_USER_COPY_FAULT);
+    let o_diag_ok = dispatch_syscall(
+        SYS_DIAG_WRITE,
+        [
+            pack_handle_token(diag_h),
+            pack_cap_token(diag_c),
+            0x2000,
+            10,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_msg,
+        &mut fail_out,
+    );
+    assert_eq!(o_diag_ok.err, ABI_OK);
+    assert_eq!(o_diag_ok.value, 10);
+
+    // 5. SYS_IPC_SEND with injected copy_out fault -> committed-result recovery!
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: 0,
+        payload_len: 4,
+        msg_tag: 0xAA,
+        request_cookie: 0x7788,
+        deadline_ns: 0,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..4].copy_from_slice(b"ping");
+    let req_bytes = struct_as_bytes(&req).to_vec();
+    let mut copy_req = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let o_send_fault = dispatch_syscall(
+        SYS_IPC_SEND,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x3000,
+            0x4000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_req,
+        &mut fail_out,
+    );
+    assert_eq!(o_send_fault.err, ERR_USER_COPY_FAULT);
+
+    let mut tok_buf = [0u8; 24];
+    let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+        tok_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let o_recover = dispatch_syscall(
+        SYS_IPC_SEND,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x7788,
+            0x4000,
+            IPC_SEND_FLAG_RETRIEVE_PENDING,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_tok_out,
+    );
+    assert_eq!(o_recover.err, ABI_OK);
+    let comp_tok: UserCompletionToken = bytes_as_struct(&tok_buf).unwrap();
+    assert_ne!(comp_tok.token_lo, 0);
+
+    // Foreign Domain B cannot cancel Domain A's completion token!
+    let foreign_caller = SyscallCaller {
+        domain: dom_b,
+        thread: tb,
+        process: pid,
+        peer_domain: Some(dom_a),
+    };
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        Ok(())
+    };
+    let o_foreign = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x4000, 0, 0, 0, 0, 0],
+        foreign_caller,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut fail_out,
+    );
+    assert!(o_foreign.err == ERR_DOMAIN_MISMATCH || o_foreign.err != ABI_OK);
+
+    // 8. SYS_IPC_WAIT on Completion (pending -> ERR_WOULD_BLOCK).
+    let o_wait = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2,
+            0x4000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_wait.err, super::abi::ERR_WOULD_BLOCK);
+
+    // 9. SYS_IPC_CANCEL then 7. SYS_IPC_POLL_COMPLETION with copy-out failure before consume!
+    let o_cancel = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x4000, 0, 0, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_cancel.err, ABI_OK);
+
+    let o_poll_fault = dispatch_syscall(
+        SYS_IPC_POLL_COMPLETION,
+        [0x4000, 0x5000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_poll_fault.err, ERR_USER_COPY_FAULT);
+
+    let mut outcome_buf = [0u8; 16];
+    let mut copy_outcome_out = |_addr: u64, src: &[u8]| {
+        outcome_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let o_poll_ok = dispatch_syscall(
+        SYS_IPC_POLL_COMPLETION,
+        [0x4000, 0x5000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut copy_outcome_out,
+    );
+    assert_eq!(o_poll_ok.err, ABI_OK);
+    let outcome: UserCompletionOutcome = bytes_as_struct(&outcome_buf).unwrap();
+    assert_eq!(outcome.outcome_code, 2);
+
+    // 6. SYS_IPC_RECV with copy_out fault followed by same-Domain cross-Thread recovery (ta2)!
+    let peer_lease = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let peer_auth = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &peer_lease,
+    };
+    let seed = IpcMessage::from_slice(1, 0, 0x55, b"reply").unwrap();
+    let _ = ipc
+        .send_async(&domains, &rev, &peer_auth, tb, seed, None)
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_b, peer_lease);
+
+    let o_recv_fault = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x6000,
+            0,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_recv_fault.err, ERR_USER_COPY_FAULT);
+
+    let mut rx_buf = [0u8; 192];
+    let mut copy_rx_out = |_addr: u64, src: &[u8]| {
+        rx_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let o_recv_retry = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x6000,
+            IPC_RECV_FLAG_RETRY_PENDING,
+            0,
+            0,
+        ],
+        caller_a2,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_out,
+    );
+    assert_eq!(o_recv_retry.err, ABI_OK);
+    let rx: UserIpcRecvRes = bytes_as_struct(&rx_buf).unwrap();
+    assert_eq!(rx.msg_tag, 0x55);
+    assert_eq!(&rx.payload[..5], b"reply");
+
+    // 3. SYS_HANDLE_CLOSE invalidates handle.
+    let o_close = dispatch_syscall(
+        SYS_HANDLE_CLOSE,
+        [pack_handle_token(diag_h), 0, 0, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_close.err, ABI_OK);
+    let o_after = dispatch_syscall(
+        SYS_DIAG_WRITE,
+        [
+            pack_handle_token(diag_h),
+            pack_cap_token(diag_c),
+            0x2000,
+            10,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_msg,
+        &mut fail_out,
+    );
+    assert_eq!(o_after.err, ERR_PERM_DENIED);
+
+    // Unknown syscall rejected.
+    let o_unk = dispatch_syscall(99, [0; 6], caller_a1, &mut mgrs, &mut no_in, &mut fail_out);
+    assert_eq!(o_unk.err, ERR_UNKNOWN_SYSCALL);
+
+    // 1. SYS_THREAD_EXIT exits ONLY ta1; ta2 remains Ready!
+    let o_texit = dispatch_syscall(
+        SYS_THREAD_EXIT,
+        [7, 0, 0, 0, 0, 0],
+        caller_a1,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_texit.flow, SyscallFlow::ThreadExit(7));
+    assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Exited);
+    assert_eq!(threads.thread_state(ta2).unwrap(), ThreadState::Ready);
+
+    // 2. SYS_PROC_EXIT transitions the Process teardown path!
+    let o_pexit = dispatch_syscall(
+        SYS_PROC_EXIT,
+        [0, 0, 0, 0, 0, 0],
+        caller_a2,
+        &mut mgrs,
+        &mut no_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_pexit.flow, SyscallFlow::ProcessExit(0));
+    let _ = mgrs;
+    assert_eq!(diag_log.as_slice(), b"hello-diag");
+    let _ = ProcessState::Exited;
+}

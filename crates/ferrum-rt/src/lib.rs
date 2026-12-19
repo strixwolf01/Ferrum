@@ -328,6 +328,27 @@ pub fn sys_ipc_poll_completion(
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn sys_ipc_wait(
+    ep_handle: u64,
+    ep_cap: u64,
+    condition: u64,
+    cookie_or_tok: u64,
+    deadline_ns: u64,
+) -> Result<u64, u64> {
+    unsafe {
+        syscall5(
+            SYS_IPC_WAIT,
+            ep_handle,
+            ep_cap,
+            condition,
+            cookie_or_tok,
+            deadline_ns,
+        )
+    }
+    .as_result()
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn sys_ipc_cancel(tok: &UserCompletionToken) -> Result<(), u64> {
     unsafe { syscall1(SYS_IPC_CANCEL, tok as *const UserCompletionToken as u64) }
         .as_result()

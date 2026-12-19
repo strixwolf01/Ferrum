@@ -5,6 +5,7 @@
 
 pub mod abi;
 pub mod completion;
+pub mod dispatch;
 pub mod entry;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,10 @@ pub use completion::{
     CompletionEntryState, CompletionLeaseToken, DomainRecvRecoveryTable,
     MAX_PENDING_RECV_DELIVERIES, MAX_USER_COMPLETION_ENTRIES, RecvDeliveryState, RecvLeaseToken,
     UserCompletionTable,
+};
+pub use dispatch::{
+    ExceptionDisposition, SyscallCaller, SyscallFlow, SyscallManagers, SyscallOutcome,
+    classify_exception_mode, dispatch_syscall,
 };
 pub use entry::{ReturnPath, SyscallFrame, classify_return_path, sanitize_user_rflags};
 
@@ -225,7 +230,7 @@ pub fn exec_diag_write(
     handle_raw: u64,
     cap_raw: u64,
     staged_bytes: &[u8],
-    sink: &mut impl FnMut(&[u8]),
+    sink: &mut (impl FnMut(&[u8]) + ?Sized),
 ) -> Result<usize, u64> {
     if staged_bytes.len() > MAX_ABI_INLINE_PAYLOAD {
         return Err(ERR_INVALID_ARG);
