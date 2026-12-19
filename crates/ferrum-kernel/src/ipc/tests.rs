@@ -2476,3 +2476,147 @@ fn wp09_channel_retirement_blocked_until_pin_and_ledger_clear_then_reusable() {
     assert!(reused.channel.generation > f.pair.channel.generation);
     f.release_ep_leases();
 }
+
+#[test]
+fn wp09_stale_owner_guard_cannot_clear_reused_slot_and_reuse_blocked_while_owned() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"aba-guard");
+
+    // Simulate incomplete release on slot 0 (owner_tokens[0] = 999 while ledger[0] = None).
+    f.ipc.set_owner_token_raw_for_test(0, 999);
+
+    // An old OwnerGuard with stale token 555 must NOT clear token 999.
+    f.ipc.drop_stale_owner_guard_for_test(0, 555);
+    assert_eq!(f.ipc.owner_token_for_test(0), 999);
+
+    // Recovery must NOT reuse slot 0 while owner_tokens[0] != 0; it allocates slot 1 instead.
+    let mut slot0_during = 0u64;
+    let mut slot1_during = 0u64;
+    f.ipc
+        .recover_transfer_install_with_hook_for_test(&f.domains, &f.coord, &f.rev, comp, || {
+            slot0_during = f.ipc.owner_token_for_test(0);
+            slot1_during = f.ipc.owner_token_for_test(1);
+        })
+        .unwrap();
+    assert_eq!(slot0_during, 999);
+    assert_ne!(slot1_during, 0);
+    assert_eq!(f.ipc.owner_token_for_test(1), 0);
+
+    // Matching token 999 clears slot 0 cleanly.
+    f.ipc.drop_stale_owner_guard_for_test(0, 999);
+    assert_eq!(f.ipc.owner_token_for_test(0), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_duplicate_recovery_for_same_tx_cannot_create_second_owner_or_pin() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"unique-tx");
+
+    let mut nested_res = Ok(());
+    let mut nested_ledger_count = 0usize;
+    let mut nested_pin_count = 0usize;
+    f.ipc
+        .recover_transfer_install_with_hook_for_test(&f.domains, &f.coord, &f.rev, comp, || {
+            nested_res = f
+                .ipc
+                .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp);
+            nested_ledger_count = f.ipc.ledger_count_for_test();
+            nested_pin_count = f.ipc.channel_recovery_pin_count_for_test(f.pair.channel);
+        })
+        .unwrap();
+
+    assert_eq!(nested_res, Err(IpcError::Sync(SyncError::BusyOrRecursive)));
+    assert_eq!(nested_ledger_count, 1);
+    assert_eq!(nested_pin_count, 1);
+    assert_eq!(f.ipc.ledger_count_for_test(), 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_active_reserved_inspection_race_blocks_concurrent_install() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"reserved-race");
+
+    // Pre-install failure + channel contention leaves ActiveReserved with tx_state == Committed.
+    f.coord.inject_handle_commit_after_cap_failure_once();
+    f.ipc
+        .inject_channel_contention_on_pin_release_once_for_test();
+    assert!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp)
+            .is_err()
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // While worker claims & inspects ActiveReserved, a concurrent recover_transfer_install
+    // for the same tx must be rejected cleanly (cannot race installation).
+    let mut concurrent_res = Ok(());
+    let remaining = f
+        .ipc
+        .recover_ledger_entries_with_hook_for_test(&f.domains, &f.coord, &f.rev, || {
+            concurrent_res = f
+                .ipc
+                .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp);
+        })
+        .unwrap();
+    assert_eq!(
+        concurrent_res,
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+
+    // Since tx was Committed (not installed), recovery still succeeds afterward.
+    f.ipc
+        .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp)
+        .unwrap();
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_pin_release_rejects_zero_pin_and_channel_gen_mismatch_without_clearing() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"pin-invariants");
+
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // 1. Zero pin count must surface PinAccountingViolation and NOT clear the ledger.
+    f.ipc.set_channel_pin_count_for_test(f.pair.channel, 0);
+    assert_eq!(
+        f.ipc.force_pin_release_for_test(f.pair.channel, 0),
+        Err(IpcError::PinAccountingViolation)
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.owner_token_for_test(0), 0);
+
+    // 2. Restore pin count to 1, corrupt ledger channel_gen -> StaleChannel;
+    //    must NOT modify Channel pin count and must NOT clear ledger record.
+    f.ipc.set_channel_pin_count_for_test(f.pair.channel, 1);
+    f.ipc
+        .corrupt_ledger_channel_gen_for_test(0, f.pair.channel.generation + 99);
+    assert_eq!(
+        f.ipc.force_pin_release_for_test(f.pair.channel, 0),
+        Err(IpcError::StaleChannel)
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+    assert_eq!(f.ipc.owner_token_for_test(0), 0);
+
+    // Restore exact channel_gen -> force_pin_release_for_test succeeds cleanly.
+    f.ipc
+        .corrupt_ledger_channel_gen_for_test(0, f.pair.channel.generation);
+    f.ipc.force_pin_release_for_test(f.pair.channel, 0).unwrap();
+    assert_eq!(f.ipc.ledger_count_for_test(), 0);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}

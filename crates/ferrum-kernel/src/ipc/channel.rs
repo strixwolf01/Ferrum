@@ -646,6 +646,24 @@ impl ChannelInner {
         }
     }
 
+    /// Validates that any `PendingReclaimRecord` matching `expected.tx_id` has identical
+    /// receiver/dir/completion identity before removing it; returns `false` on mismatch.
+    pub fn validate_and_remove_pending_reclaim(&mut self, expected: PendingReclaimRecord) -> bool {
+        for slot in &self.pending_reclaims {
+            if let Some(r) = slot
+                && r.tx_id == expected.tx_id
+                && (r.receiver_domain != expected.receiver_domain
+                    || r.dir != expected.dir
+                    || r.comp_slot != expected.comp_slot
+                    || r.comp_gen != expected.comp_gen)
+            {
+                return false;
+            }
+        }
+        self.remove_pending_reclaim(expected.tx_id);
+        true
+    }
+
     pub fn has_pending_reclaims(&self) -> bool {
         self.pending_reclaims.iter().any(|s| s.is_some())
     }
