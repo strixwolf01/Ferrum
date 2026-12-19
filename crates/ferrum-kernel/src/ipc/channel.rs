@@ -620,17 +620,27 @@ impl ChannelInner {
     }
 
     pub fn push_pending_reclaim(&mut self, rec: PendingReclaimRecord) -> Result<(), IpcError> {
-        if self
-            .pending_reclaims
-            .iter()
-            .flatten()
-            .any(|r| r.tx_id == rec.tx_id)
-        {
-            return Ok(());
+        self.register_pending_reclaim_idempotent(rec).map(|_| ())
+    }
+
+    /// Idempotently registers `rec` in `pending_reclaims`. Returns `Ok(true)` if newly
+    /// inserted, `Ok(false)` if an identical record already exists, or `Err` on
+    /// identity mismatch (`PinAccountingViolation`) or capacity exhaustion.
+    pub fn register_pending_reclaim_idempotent(
+        &mut self,
+        rec: PendingReclaimRecord,
+    ) -> Result<bool, IpcError> {
+        for r in self.pending_reclaims.iter().flatten() {
+            if r.tx_id == rec.tx_id {
+                if *r == rec {
+                    return Ok(false);
+                }
+                return Err(IpcError::PinAccountingViolation);
+            }
         }
         if let Some(slot) = self.pending_reclaims.iter_mut().find(|s| s.is_none()) {
             *slot = Some(rec);
-            Ok(())
+            Ok(true)
         } else {
             Err(IpcError::CapacityExceeded)
         }
@@ -647,20 +657,29 @@ impl ChannelInner {
     }
 
     /// Validates that any `PendingReclaimRecord` matching `expected.tx_id` has identical
-    /// receiver/dir/completion identity before removing it; returns `false` on mismatch.
-    pub fn validate_and_remove_pending_reclaim(&mut self, expected: PendingReclaimRecord) -> bool {
+    /// identity and no duplicates; when `require_present` is true, an exact record must exist.
+    pub fn validate_and_remove_pending_reclaim(
+        &mut self,
+        expected: PendingReclaimRecord,
+        require_present: bool,
+    ) -> bool {
+        let mut match_count = 0usize;
         for slot in &self.pending_reclaims {
             if let Some(r) = slot
                 && r.tx_id == expected.tx_id
-                && (r.receiver_domain != expected.receiver_domain
-                    || r.dir != expected.dir
-                    || r.comp_slot != expected.comp_slot
-                    || r.comp_gen != expected.comp_gen)
             {
-                return false;
+                if *r != expected {
+                    return false;
+                }
+                match_count += 1;
             }
         }
-        self.remove_pending_reclaim(expected.tx_id);
+        if match_count > 1 || (require_present && match_count == 0) {
+            return false;
+        }
+        if match_count == 1 {
+            self.remove_pending_reclaim(expected.tx_id);
+        }
         true
     }
 

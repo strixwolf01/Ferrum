@@ -337,6 +337,7 @@ enum LedgerContentionPoint {
     AfterInstall,
     OnPublish,
     OnPinRelease,
+    OnCleanupReg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +361,7 @@ struct RecoveryLedgerEntry {
     tx_id: TransferTxId,
     recv_domain_id: DomainId,
     owner_token: u64,
+    requires_pending_reclaim: bool,
 }
 
 impl RecoveryLedgerEntry {
@@ -418,6 +420,10 @@ pub struct IpcManager {
     force_channel_contention_on_pin_release_once: AtomicBool,
     #[cfg(test)]
     force_ledger_contention_on_pin_release_once: AtomicBool,
+    #[cfg(test)]
+    force_channel_contention_on_cleanup_reg_once: AtomicBool,
+    #[cfg(test)]
+    force_ledger_contention_on_cleanup_reg_once: AtomicBool,
 }
 
 impl IpcManager {
@@ -441,6 +447,10 @@ impl IpcManager {
             force_channel_contention_on_pin_release_once: AtomicBool::new(false),
             #[cfg(test)]
             force_ledger_contention_on_pin_release_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_channel_contention_on_cleanup_reg_once: AtomicBool::new(false),
+            #[cfg(test)]
+            force_ledger_contention_on_cleanup_reg_once: AtomicBool::new(false),
         }
     }
 
@@ -1160,6 +1170,7 @@ impl IpcManager {
                 tx_id: tx,
                 recv_domain_id: recv_dom_id,
                 owner_token: 0,
+                requires_pending_reclaim: false,
             };
             let (l_idx, owner_tok) = if let Some(existing_idx) =
                 ledger.iter().position(|s| s.is_some_and(|e| e.tx_id == tx))
@@ -1420,6 +1431,20 @@ impl IpcManager {
         slot.lock.try_lock()
     }
 
+    fn try_lock_channel_cleanup_reg<'a>(
+        &self,
+        slot: &'a ChannelSlot,
+    ) -> Result<crate::sync::TaskLockGuard<'a, channel::ChannelInner>, SyncError> {
+        #[cfg(test)]
+        if self
+            .force_channel_contention_on_cleanup_reg_once
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(SyncError::BusyOrRecursive);
+        }
+        slot.lock.try_lock()
+    }
+
     fn try_lock_recovery_ledger(
         &self,
         point: LedgerContentionPoint,
@@ -1438,6 +1463,9 @@ impl IpcManager {
                     .swap(false, Ordering::AcqRel),
                 LedgerContentionPoint::OnPinRelease => self
                     .force_ledger_contention_on_pin_release_once
+                    .swap(false, Ordering::AcqRel),
+                LedgerContentionPoint::OnCleanupReg => self
+                    .force_ledger_contention_on_cleanup_reg_once
                     .swap(false, Ordering::AcqRel),
             };
             if contended {
@@ -1525,7 +1553,10 @@ impl IpcManager {
             return Err(IpcError::PinAccountingViolation);
         };
         if remove_pending_reclaim
-            && !ch.validate_and_remove_pending_reclaim(entry.as_pending_reclaim())
+            && !ch.validate_and_remove_pending_reclaim(
+                entry.as_pending_reclaim(),
+                entry.requires_pending_reclaim,
+            )
         {
             if !matches!(
                 ch.state,
@@ -1563,6 +1594,52 @@ impl IpcManager {
         }
     }
 
+    /// Idempotently registers `expected.as_pending_reclaim()` on `slot` and transitions the
+    /// ledger entry to `CleanupPending { requires_pending_reclaim: true }` under `IPC_CHANNEL -> IPC_RECOVERY`.
+    /// On contention or capacity exhaustion, rolls back any newly inserted record and preserves
+    /// the caller's ledger entry and recovery pin.
+    fn register_pending_reclaim_from_ledger(
+        &self,
+        slot: &ChannelSlot,
+        expected: &RecoveryLedgerEntry,
+        ledger_idx: usize,
+        owner_tok: u64,
+    ) -> Result<(), IpcError> {
+        let mut ch = self.try_lock_channel_cleanup_reg(slot)?;
+        if ch.generation != expected.channel_gen {
+            return Err(IpcError::StaleChannel);
+        }
+        let inserted = ch.register_pending_reclaim_idempotent(expected.as_pending_reclaim())?;
+        let mut ledger = match self.try_lock_recovery_ledger(LedgerContentionPoint::OnCleanupReg) {
+            Ok(g) => g,
+            Err(sync_err) => {
+                if inserted {
+                    ch.remove_pending_reclaim(expected.tx_id);
+                }
+                return Err(IpcError::Sync(sync_err));
+            }
+        };
+        let Some(entry) = ledger[ledger_idx].as_mut() else {
+            if inserted {
+                ch.remove_pending_reclaim(expected.tx_id);
+            }
+            return Err(IpcError::NotFound);
+        };
+        if !entry.matches_identity(expected)
+            || entry.owner_token != owner_tok
+            || self.owner_tokens[ledger_idx].load(Ordering::Acquire) != owner_tok
+        {
+            if inserted {
+                ch.remove_pending_reclaim(expected.tx_id);
+            }
+            return Err(IpcError::StaleCompletion);
+        }
+        entry.requires_pending_reclaim = true;
+        entry.state = RecoveryLedgerState::CleanupPending;
+        entry.owner_token = 0;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_contended_post_install(
         &self,
@@ -1583,7 +1660,10 @@ impl IpcManager {
                 false,
                 RecoveryLedgerState::PinReleasePending,
             );
-        } else {
+        } else if self
+            .register_pending_reclaim_from_ledger(slot, expected, ledger_idx, owner_tok)
+            .is_err()
+        {
             self.relinquish_ledger_state(
                 ledger_idx,
                 owner_tok,
@@ -1624,24 +1704,27 @@ impl IpcManager {
             && ch.generation == token.channel_gen
         {
             let mut cleared = false;
-            if ch
-                .push_pending_reclaim(expected.as_pending_reclaim())
-                .is_ok()
-                && let Ok(mut ledger) = self.recovery_ledger.try_lock()
-                && ledger[ledger_idx]
-                    .is_some_and(|e| e.matches_identity(expected) && e.owner_token == owner_tok)
-                && self.owner_tokens[ledger_idx].load(Ordering::Acquire) == owner_tok
-                && let Some(next_pins) = ch.active_recovery_count.checked_sub(1)
+            if let Ok(inserted) =
+                ch.register_pending_reclaim_idempotent(expected.as_pending_reclaim())
             {
-                ch.active_recovery_count = next_pins;
-                ledger[ledger_idx] = None;
-                let _ = self.owner_tokens[ledger_idx].compare_exchange(
-                    owner_tok,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                cleared = true;
+                if let Ok(mut ledger) = self.recovery_ledger.try_lock()
+                    && ledger[ledger_idx]
+                        .is_some_and(|e| e.matches_identity(expected) && e.owner_token == owner_tok)
+                    && self.owner_tokens[ledger_idx].load(Ordering::Acquire) == owner_tok
+                    && let Some(next_pins) = ch.active_recovery_count.checked_sub(1)
+                {
+                    ch.active_recovery_count = next_pins;
+                    ledger[ledger_idx] = None;
+                    let _ = self.owner_tokens[ledger_idx].compare_exchange(
+                        owner_tok,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    cleared = true;
+                } else if inserted {
+                    ch.remove_pending_reclaim(expected.tx_id);
+                }
             }
             if matches!(
                 ch.state,
@@ -1922,6 +2005,7 @@ impl IpcManager {
                         },
                         recv_domain_id: dom_id,
                         owner_token: 0,
+                        requires_pending_reclaim: false,
                     });
                 }
             }
@@ -1966,6 +2050,114 @@ impl IpcManager {
     pub(crate) fn inject_ledger_contention_on_pin_release_once_for_test(&self) {
         self.force_ledger_contention_on_pin_release_once
             .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_channel_contention_on_cleanup_reg_once_for_test(&self) {
+        self.force_channel_contention_on_cleanup_reg_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_ledger_contention_on_cleanup_reg_once_for_test(&self) {
+        self.force_ledger_contention_on_cleanup_reg_once
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_pending_reclaim_for_test(
+        &self,
+        id: ChannelId,
+        ledger_idx: usize,
+    ) -> Result<(), IpcError> {
+        let slot = self.channel_slot(id.slot_idx)?;
+        let expected = self
+            .recovery_ledger
+            .try_lock()?
+            .get(ledger_idx)
+            .and_then(|s| *s)
+            .ok_or(IpcError::NotFound)?;
+        let tok = self.alloc_owner_token()?;
+        {
+            let mut ledger = self.recovery_ledger.try_lock()?;
+            if let Some(e) = ledger[ledger_idx].as_mut() {
+                e.owner_token = tok;
+            }
+            self.owner_tokens[ledger_idx].store(tok, Ordering::Release);
+        }
+        let _g = OwnerGuard {
+            slot_owner: &self.owner_tokens[ledger_idx],
+            token: tok,
+        };
+        let res = self.register_pending_reclaim_from_ledger(slot, &expected, ledger_idx, tok);
+        if res.is_err() {
+            self.relinquish_ledger_state(
+                ledger_idx,
+                tok,
+                expected.tx_id,
+                RecoveryLedgerState::CleanupPending,
+            );
+        }
+        res
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_requires_pending_reclaim_for_test(&self, idx: usize, required: bool) {
+        if let Ok(mut ledger) = self.recovery_ledger.try_lock()
+            && let Some(entry) = ledger[idx].as_mut()
+        {
+            entry.requires_pending_reclaim = required;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requires_pending_reclaim_for_test(&self, idx: usize) -> Option<bool> {
+        self.recovery_ledger
+            .try_lock()
+            .ok()
+            .and_then(|l| l.get(idx).and_then(|e| *e))
+            .map(|e| e.requires_pending_reclaim)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_pending_reclaim_count_for_test(&self, id: ChannelId) -> usize {
+        self.channel_slot(id.slot_idx)
+            .ok()
+            .and_then(|s| s.lock.try_lock().ok())
+            .filter(|ch| ch.generation == id.generation)
+            .map(|ch| ch.pending_reclaims.iter().flatten().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill_pending_reclaims_for_test(&self, id: ChannelId, dom_id: DomainId) {
+        if let Ok(slot) = self.channel_slot(id.slot_idx)
+            && let Ok(mut ch) = slot.lock.try_lock()
+            && ch.generation == id.generation
+        {
+            for idx in 0..MAX_PENDING_TRANSFER_RECORDS {
+                let _ = ch.register_pending_reclaim_idempotent(PendingReclaimRecord {
+                    tx_id: TransferTxId {
+                        slot_idx: 200 + idx as u16,
+                        generation: u32::MAX,
+                    },
+                    receiver_domain: dom_id,
+                    dir: 0,
+                    comp_slot: 0,
+                    comp_gen: 1,
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_pending_reclaims_for_test(&self, id: ChannelId) {
+        if let Ok(slot) = self.channel_slot(id.slot_idx)
+            && let Ok(mut ch) = slot.lock.try_lock()
+            && ch.generation == id.generation
+        {
+            ch.pending_reclaims = [None; MAX_PENDING_TRANSFER_RECORDS];
+        }
     }
 
     #[cfg(test)]

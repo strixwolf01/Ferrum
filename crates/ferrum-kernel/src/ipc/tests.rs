@@ -2620,3 +2620,137 @@ fn wp09_pin_release_rejects_zero_pin_and_channel_gen_mismatch_without_clearing()
     assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
     f.release_ep_leases();
 }
+
+#[test]
+fn wp09_cleanup_pending_requires_record_vs_ledger_only() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"cleanup-contract");
+
+    // Publish contention leaves CleanupPending with requires_pending_reclaim == false.
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(false));
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        0
+    );
+
+    // If requires_pending_reclaim is true while no PendingReclaimRecord exists,
+    // pin release MUST fail with PinAccountingViolation and NOT clear the ledger.
+    f.ipc.set_requires_pending_reclaim_for_test(0, true);
+    assert_eq!(
+        f.ipc.force_pin_release_for_test(f.pair.channel, 0),
+        Err(IpcError::PinAccountingViolation)
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // Register the exact PendingReclaimRecord, then recover_ledger_entries succeeds:
+    // removes exactly 1 pending_reclaim, decrements 1 pin, and clears ledger.
+    f.ipc
+        .register_pending_reclaim_for_test(f.pair.channel, 0)
+        .unwrap();
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(true));
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        1
+    );
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
+
+#[test]
+fn wp09_cleanup_registration_idempotent_capacity_and_lock_contention() {
+    let f = RecoveryTestFixture::new();
+    let comp = f.send_committed_installing(b"cleanup-reg");
+
+    f.ipc.inject_ledger_contention_on_publish_once_for_test();
+    assert_eq!(
+        f.ipc
+            .recover_transfer_install(&f.domains, &f.coord, &f.rev, comp),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // 1. Channel lock contention preserves ledger ownership and pin.
+    f.ipc
+        .inject_channel_contention_on_cleanup_reg_once_for_test();
+    assert_eq!(
+        f.ipc.register_pending_reclaim_for_test(f.pair.channel, 0),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(false));
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // 2. Ledger lock contention rolls back pushed pending_reclaim and preserves ledger + pin.
+    f.ipc
+        .inject_ledger_contention_on_cleanup_reg_once_for_test();
+    assert_eq!(
+        f.ipc.register_pending_reclaim_for_test(f.pair.channel, 0),
+        Err(IpcError::Sync(SyncError::BusyOrRecursive))
+    );
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(false));
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+
+    // 3. Pending-reclaim capacity exhaustion preserves ledger + pin.
+    f.ipc
+        .fill_pending_reclaims_for_test(f.pair.channel, f.dom_b.domain_id());
+    assert_eq!(
+        f.ipc.register_pending_reclaim_for_test(f.pair.channel, 0),
+        Err(IpcError::CapacityExceeded)
+    );
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(false));
+    assert_eq!(f.ipc.ledger_count_for_test(), 1);
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 1);
+    f.ipc.clear_pending_reclaims_for_test(f.pair.channel);
+
+    // 4. Duplicate registration is idempotent (exactly 1 pending_reclaim record).
+    f.ipc
+        .register_pending_reclaim_for_test(f.pair.channel, 0)
+        .unwrap();
+    f.ipc
+        .register_pending_reclaim_for_test(f.pair.channel, 0)
+        .unwrap();
+    assert_eq!(f.ipc.requires_pending_reclaim_for_test(0), Some(true));
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        1
+    );
+
+    // 5. Worker retry completes cleanup, removes the record, and releases the pin.
+    assert_eq!(
+        f.ipc
+            .recover_ledger_entries(&f.domains, &f.coord, &f.rev)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        f.ipc.channel_pending_reclaim_count_for_test(f.pair.channel),
+        0
+    );
+    assert_eq!(f.ipc.channel_recovery_pin_count_for_test(f.pair.channel), 0);
+    f.release_ep_leases();
+}
