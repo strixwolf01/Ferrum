@@ -15,6 +15,7 @@ pub mod cap;
 pub mod diag;
 pub mod domain;
 pub mod init_state;
+pub mod ipc;
 pub mod irq;
 pub mod pmm;
 pub mod proc;

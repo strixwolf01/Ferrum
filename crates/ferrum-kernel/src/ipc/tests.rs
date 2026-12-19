@@ -1,0 +1,944 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::boxed::Box;
+
+use crate::cap::{
+    CapError, CapScope, RIGHT_DERIVE, RIGHT_READ, RIGHT_TRANSFER, RIGHT_USE, RIGHT_WRITE,
+    ResourceAuditEffect, ResourceIdentity, ResourceKind, ResourceRights, RevocationAuthority,
+    TransferCoordinator, TransferMode,
+};
+use crate::domain::{DomainError, DomainKind, DomainManager};
+use crate::proc::{ProcessManager, ProcessState};
+use crate::sched::Scheduler;
+use crate::sync::{LockRank, SyncError, TaskLock, enter_hard_irq};
+use crate::thread::{
+    KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority, ThreadState,
+    host_dummy_trampoline,
+};
+
+use super::*;
+
+#[repr(C, align(16))]
+struct TestStack([u8; 16 * 1024]);
+
+fn boxed_stack() -> (Box<TestStack>, KernelStackDescriptor) {
+    let mut b = Box::new(TestStack([0u8; 16 * 1024]));
+    let bot = b.0.as_mut_ptr() as usize;
+    let top = bot + 16 * 1024;
+    (
+        b,
+        KernelStackDescriptor {
+            bottom: bot,
+            top,
+            backing: None,
+        },
+    )
+}
+
+fn dummy_entry(_arg: usize) -> i32 {
+    0
+}
+
+type TestIpcEnv = (
+    Box<RevocationAuthority>,
+    Box<DomainManager>,
+    Box<TransferCoordinator>,
+    Box<ThreadManager>,
+    Box<Scheduler>,
+    Box<IpcManager>,
+);
+
+fn setup_ipc_env() -> TestIpcEnv {
+    let rev = Box::new(RevocationAuthority::new());
+    let domains = Box::new(DomainManager::new());
+    let coord = Box::new(TransferCoordinator::new());
+    let threads = Box::new(ThreadManager::new());
+    let sched = Box::new(Scheduler::new());
+    sched.init().unwrap();
+    let ipc = Box::new(IpcManager::new());
+    ipc.init().unwrap();
+    (rev, domains, coord, threads, sched, ipc)
+}
+
+#[test]
+fn wp09_channel_point_to_point_isolation_identity_and_stale_reuse() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_c = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw_a = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw_a, None, ThreadPriority::Normal)
+        .unwrap();
+
+    // Endpoint rights reject RIGHT_TRANSFER in first slice.
+    assert_eq!(
+        ResourceRights::new(ResourceKind::Endpoint, RIGHT_USE | RIGHT_TRANSFER),
+        Err(CapError::UnsupportedRight)
+    );
+
+    let pair1 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let pair2 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_c)
+        .unwrap();
+    assert_ne!(pair1.channel, pair2.channel);
+    assert_ne!(
+        pair1.ep_a.to_resource_identity(),
+        pair2.ep_a.to_resource_identity()
+    );
+
+    // Domain mismatch rejected.
+    let lease_a = domains.lookup_lease(dom_a, pair1.handle_a).unwrap();
+    let bad_dom_auth = EndpointAuth {
+        domain: dom_c,
+        endpoint: pair1.ep_a,
+        handle: pair1.handle_a,
+        cap: pair1.cap_a,
+        lease: &lease_a,
+    };
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &bad_dom_auth,
+            ta,
+            IpcMessage::from_slice(1, 0, 1, b"x").unwrap(),
+            None
+        ),
+        Err(IpcError::DomainMismatch)
+    );
+
+    // Point-to-point isolation: message on pair1 does not appear on pair2.
+    let auth_1a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair1.ep_a,
+        handle: pair1.handle_a,
+        cap: pair1.cap_a,
+        lease: &lease_a,
+    };
+    let comp1 = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_1a,
+            ta,
+            IpcMessage::from_slice(1, 0, 10, b"p1").unwrap(),
+            None,
+        )
+        .unwrap();
+    let lease_2c = domains.lookup_lease(dom_c, pair2.handle_c_or_b()).unwrap();
+    let auth_2c = EndpointAuth {
+        domain: dom_c,
+        endpoint: pair2.ep_b,
+        handle: pair2.handle_b,
+        cap: pair2.cap_b,
+        lease: &lease_2c,
+    };
+    assert_eq!(ipc.receive(&domains, &rev, &coord, &auth_2c).unwrap(), None);
+
+    // Close pair1, consume completion, retire slot, and reuse slot for pair3.
+    let _ = ipc
+        .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair1.ep_b)
+        .unwrap();
+    assert_eq!(
+        ipc.consume_completion(comp1).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    ipc.retire_closed_channel(pair1.channel).unwrap();
+    assert_eq!(
+        ipc.retire_closed_channel(pair1.channel),
+        Err(IpcError::StaleChannel)
+    );
+
+    let pair3 = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    assert_eq!(pair3.channel.slot_idx(), pair1.channel.slot_idx());
+    assert_ne!(pair3.channel.generation(), pair1.channel.generation());
+
+    // Old Endpoint from pair1 cannot resolve to replacement pair3.
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &auth_1a,
+            ta,
+            IpcMessage::from_slice(1, 0, 11, b"stale").unwrap(),
+            None,
+        ),
+        Err(IpcError::StaleChannel)
+    );
+
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_c, lease_2c).unwrap();
+}
+
+trait PairExt {
+    fn handle_c_or_b(&self) -> crate::cap::HandleToken;
+}
+impl PairExt for ChannelPair {
+    fn handle_c_or_b(&self) -> crate::cap::HandleToken {
+        self.handle_b
+    }
+}
+
+#[test]
+fn wp09_capability_protection_handle_without_cap_rights_scope_and_revocation_race() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    // 1. Handle without Capability denied (AUTH-001).
+    let bare_h = domains
+        .authority(dom_a)
+        .unwrap()
+        .insert_unprivileged_handle(pair.ep_a.to_resource_identity())
+        .unwrap();
+    let bare_lease = domains.lookup_lease(dom_a, bare_h).unwrap();
+    let bare_auth = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: bare_h,
+        cap: pair.cap_a,
+        lease: &bare_lease,
+    };
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &bare_auth,
+            ta,
+            IpcMessage::from_slice(1, 0, 1, b"x").unwrap(),
+            None,
+        ),
+        Err(IpcError::InvalidRights)
+    );
+    domains.release_lease(&rev, dom_a, bare_lease).unwrap();
+
+    // 2. Derived read-only Endpoint cap cannot send; derived write-only cannot receive.
+    let ro_rights = ResourceRights::new(ResourceKind::Endpoint, RIGHT_USE | RIGHT_READ).unwrap();
+    let (ro_h, ro_c) = domains
+        .authority(dom_a)
+        .unwrap()
+        .derive_local(&rev, pair.handle_a, pair.cap_a, ro_rights, CapScope::Full)
+        .unwrap();
+    let ro_lease = domains.lookup_lease(dom_a, ro_h).unwrap();
+    let ro_auth = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: ro_h,
+        cap: ro_c,
+        lease: &ro_lease,
+    };
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &ro_auth,
+            ta,
+            IpcMessage::from_slice(1, 0, 2, b"no").unwrap(),
+            None,
+        ),
+        Err(IpcError::InvalidRights)
+    );
+    assert_eq!(ipc.receive(&domains, &rev, &coord, &ro_auth).unwrap(), None);
+
+    // 3. Revocation racing with send/receive commit immediately invalidates derived cap.
+    domains
+        .authority(dom_a)
+        .unwrap()
+        .revoke_handle(&rev, pair.handle_a, pair.cap_a)
+        .unwrap();
+    assert_eq!(
+        ipc.receive(&domains, &rev, &coord, &ro_auth),
+        Err(IpcError::Capability(CapError::Revoked))
+    );
+    domains.release_lease(&rev, dom_a, ro_lease).unwrap();
+}
+
+#[test]
+fn wp09_framing_validation_rejects_malformed_version_length_flags_and_payload() {
+    let (rev, domains, _coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+
+    // Unknown flags & oversized payload at construction.
+    assert_eq!(
+        IpcMessage::from_slice(1, 0x8000, 1, b"ok"),
+        Err(FrameError::UnknownFlags)
+    );
+    let big = [0u8; MAX_INLINE_PAYLOAD + 1];
+    assert_eq!(
+        IpcMessage::from_slice(1, 0, 1, &big),
+        Err(FrameError::PayloadTooLarge)
+    );
+
+    // Bad protocol, bad version, length mismatch, missing deadline with flag, HAS_CAP on send_async.
+    let mut bad_proto = IpcMessage::from_slice(1, 0, 1, b"ab").unwrap();
+    bad_proto.header.protocol_id = 0xDEAD_BEEF;
+    assert_eq!(
+        ipc.send_async(&domains, &rev, &auth_a, ta, bad_proto, None),
+        Err(IpcError::InvalidMessage)
+    );
+
+    let mut bad_ver = IpcMessage::from_slice(1, 0, 1, b"ab").unwrap();
+    bad_ver.header.version = 99;
+    assert_eq!(
+        ipc.send_async(&domains, &rev, &auth_a, ta, bad_ver, None),
+        Err(IpcError::InvalidMessage)
+    );
+
+    let mut bad_len = IpcMessage::from_slice(1, 0, 1, b"ab").unwrap();
+    bad_len.header.declared_len = 5;
+    assert_eq!(
+        ipc.send_async(&domains, &rev, &auth_a, ta, bad_len, None),
+        Err(IpcError::InvalidMessage)
+    );
+
+    let dl_flag_msg = IpcMessage::from_slice(1, IPC_FLAG_HAS_DEADLINE, 1, b"ab").unwrap();
+    assert_eq!(
+        ipc.send_async(&domains, &rev, &auth_a, ta, dl_flag_msg, None),
+        Err(IpcError::InvalidMessage)
+    );
+
+    let cap_flag_msg = IpcMessage::from_slice(1, IPC_FLAG_HAS_CAP, 1, b"ab").unwrap();
+    assert_eq!(
+        ipc.send_async(&domains, &rev, &auth_a, ta, cap_flag_msg, None),
+        Err(IpcError::InvalidMessage)
+    );
+
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+}
+
+#[test]
+fn wp09_queue_saturation_sender_quota_fairness_and_fifo_sequence() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+
+    let mut tids = [crate::thread::ThreadId {
+        slot_idx: 0,
+        generation: 0,
+    }; 5];
+    for t in &mut tids {
+        *t = threads
+            .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+            .unwrap();
+    }
+
+    // 4 threads * 4 outstanding = 16 messages.
+    let mut seq_expected = 1u64;
+    for i in 0..MAX_OUTSTANDING_PER_SENDER {
+        let m = IpcMessage::from_slice(1, 0, i as u64, &[0, i]).unwrap();
+        ipc.send_async(&domains, &rev, &auth_a, tids[0], m, None)
+            .unwrap();
+    }
+    // 5th from tids[0] while queue has < 16 -> SenderQuotaExceeded.
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            tids[0],
+            IpcMessage::from_slice(1, 0, 99, b"q").unwrap(),
+            None,
+        ),
+        Err(IpcError::SenderQuotaExceeded)
+    );
+    for (s, tid) in tids.iter().enumerate().take(4).skip(1) {
+        for i in 0..MAX_OUTSTANDING_PER_SENDER {
+            let m =
+                IpcMessage::from_slice(1, 0, (s * 10 + i as usize) as u64, &[s as u8, i]).unwrap();
+            ipc.send_async(&domains, &rev, &auth_a, *tid, m, None)
+                .unwrap();
+        }
+    }
+
+    // 5th thread when queue == 16 -> QueueFull.
+    assert_eq!(
+        ipc.send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            tids[4],
+            IpcMessage::from_slice(1, 0, 100, b"f").unwrap(),
+            None,
+        ),
+        Err(IpcError::QueueFull)
+    );
+
+    // FIFO order by accepted_seq + quota release on dequeue.
+    for _ in 0..MAX_MESSAGES_PER_DIRECTION {
+        let d = ipc
+            .receive(&domains, &rev, &coord, &auth_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.accepted_seq, seq_expected);
+        seq_expected += 1;
+    }
+    assert_eq!(ipc.receive(&domains, &rev, &coord, &auth_b).unwrap(), None);
+
+    // tids[0] can send again after quota release.
+    let c = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            tids[0],
+            IpcMessage::from_slice(1, 0, 101, b"ok").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ipc.consume_completion(c).unwrap(),
+        CompletionOutcome::Completed
+    );
+
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+}
+
+#[test]
+fn wp09_completion_tokens_cancel_timeout_peer_loss_races_and_no_slot_reuse() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+
+    // 1. Delivered message stays Completed even after cancel_submission or peer loss.
+    let c_done = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            ta,
+            IpcMessage::from_slice(1, 0, 1, b"done").unwrap(),
+            Some(100),
+        )
+        .unwrap();
+    let _ = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ipc.cancel_submission(Some(&domains), Some(&coord), Some(&rev), c_done)
+            .unwrap(),
+        CompletionOutcome::Completed
+    );
+    assert_eq!(
+        ipc.expire_deadlines(Some(&domains), Some(&coord), Some(&rev), pair.channel, 999)
+            .unwrap(),
+        0
+    );
+
+    // 2. Timeout wins over later cancel_submission.
+    let c_to = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            ta,
+            IpcMessage::from_slice(1, 0, 2, b"to").unwrap(),
+            Some(500),
+        )
+        .unwrap();
+    assert_eq!(
+        ipc.expire_deadlines(Some(&domains), Some(&coord), Some(&rev), pair.channel, 500)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ipc.cancel_submission(Some(&domains), Some(&coord), Some(&rev), c_to)
+            .unwrap(),
+        CompletionOutcome::TimedOut
+    );
+
+    // 3. Cancel wins over later expire_deadlines.
+    let c_can = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            ta,
+            IpcMessage::from_slice(1, 0, 3, b"can").unwrap(),
+            Some(600),
+        )
+        .unwrap();
+    assert_eq!(
+        ipc.cancel_submission(Some(&domains), Some(&coord), Some(&rev), c_can)
+            .unwrap(),
+        CompletionOutcome::Cancelled
+    );
+    assert_eq!(
+        ipc.expire_deadlines(Some(&domains), Some(&coord), Some(&rev), pair.channel, 999)
+            .unwrap(),
+        0
+    );
+
+    // Unconsumed terminal completion blocks Channel retirement.
+    let _ = ipc
+        .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair.ep_b)
+        .unwrap();
+    assert_eq!(
+        ipc.retire_closed_channel(pair.channel),
+        Err(IpcError::QuiescencePending)
+    );
+    assert_eq!(
+        ipc.consume_completion(c_done).unwrap(),
+        CompletionOutcome::Completed
+    );
+    assert_eq!(
+        ipc.consume_completion(c_to).unwrap(),
+        CompletionOutcome::TimedOut
+    );
+    assert_eq!(
+        ipc.consume_completion(c_can).unwrap(),
+        CompletionOutcome::Cancelled
+    );
+    // Double consume rejected as StaleCompletion.
+    assert_eq!(
+        ipc.consume_completion(c_can),
+        Err(IpcError::StaleCompletion)
+    );
+    ipc.retire_closed_channel(pair.channel).unwrap();
+
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+}
+
+#[test]
+fn wp09_wait_queue_lost_wakeup_races_and_quiescence_before_reuse() {
+    let (rev, domains, coord, threads, sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let (_s, st) = boxed_stack();
+    let tb = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    threads
+        .initialize_thread(
+            tb,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads.mark_ready(tb).unwrap();
+    sched.enqueue_ready(&threads, tb).unwrap();
+    assert_eq!(
+        sched
+            .step_dispatch_for_test(&threads, false, ThreadState::Ready)
+            .unwrap(),
+        Some(tb)
+    );
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    // Writable is already satisfied -> ConditionReady.
+    assert_eq!(
+        ipc.register_waiter(
+            &threads,
+            &sched,
+            pair.ep_a,
+            IpcWaitCondition::Writable,
+            1,
+            None
+        )
+        .unwrap(),
+        IpcWaitResult::ConditionReady
+    );
+
+    // Readable is not satisfied -> Blocked.
+    let w_res = ipc
+        .register_waiter(
+            &threads,
+            &sched,
+            pair.ep_b,
+            IpcWaitCondition::Readable,
+            2,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(w_res, IpcWaitResult::Blocked { .. }));
+    assert_eq!(threads.thread_state(tb).unwrap(), ThreadState::Blocked);
+
+    // send_async_waking wakes tb -> Ready.
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let c = ipc
+        .send_async_waking(
+            &domains,
+            &rev,
+            &auth_a,
+            tb,
+            IpcMessage::from_slice(1, 0, 1, b"wake").unwrap(),
+            None,
+            &threads,
+            &sched,
+        )
+        .unwrap();
+    assert_eq!(threads.thread_state(tb).unwrap(), ThreadState::Ready);
+
+    // Close and consume completion -> retire succeeds.
+    let _ = ipc
+        .close_endpoint(Some(&domains), Some(&coord), Some(&rev), pair.ep_b)
+        .unwrap();
+    assert_eq!(
+        ipc.consume_completion(c).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+    ipc.retire_closed_channel(pair.channel).unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+}
+
+#[test]
+fn wp09_capability_transfer_move_derive_fault_injection_and_quarantine_recovery() {
+    let (rev, domains, coord, threads, _sched, ipc) = setup_ipc_env();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let kw = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let ta = threads
+        .allocate_thread(&domains, kw, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let lease_b = domains.lookup_lease(dom_b, pair.handle_b).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let auth_b = EndpointAuth {
+        domain: dom_b,
+        endpoint: pair.ep_b,
+        handle: pair.handle_b,
+        cap: pair.cap_b,
+        lease: &lease_b,
+    };
+
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0x1234, 1);
+    let obj_rights = ResourceRights::new(
+        ResourceKind::MemoryObject,
+        RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER | RIGHT_DERIVE,
+    )
+    .unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+
+    // 1. Derive transfer: sender retains Handle, receiver gets receiver-local Handle+Cap.
+    let c_drv = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(10, IPC_FLAG_HAS_CAP, 1, b"drv").unwrap(),
+            None,
+        )
+        .unwrap();
+    let d1 = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    let xfer1 = d1.transferred_cap.unwrap();
+    assert_ne!(xfer1.handle, src_h);
+    let dst_l1 = domains.lookup_lease(dom_b, xfer1.handle).unwrap();
+    let mut audit = ResourceAuditEffect;
+    assert_eq!(
+        domains
+            .commit_effect(
+                &rev,
+                dom_b,
+                xfer1.handle,
+                xfer1.cap,
+                &dst_l1,
+                obj_res,
+                ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                &CapScope::Full,
+                &mut audit,
+            )
+            .unwrap(),
+        0x1234
+    );
+    domains.release_lease(&rev, dom_b, dst_l1).unwrap();
+    assert_eq!(
+        ipc.consume_completion(c_drv).unwrap(),
+        CompletionOutcome::Completed
+    );
+
+    // 2. Post-commit install failure injection -> invisible until recover_transfer_install!
+    coord.inject_post_commit_install_failure_once();
+    let c_rec = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(11, IPC_FLAG_HAS_CAP, 2, b"rec").unwrap(),
+            None,
+        )
+        .unwrap();
+    // Invisible to receive() while CommittedInstalling!
+    assert_eq!(ipc.receive(&domains, &rev, &coord, &auth_b).unwrap(), None);
+    ipc.recover_transfer_install(&domains, &coord, c_rec)
+        .unwrap();
+    let d2 = ipc
+        .receive(&domains, &rev, &coord, &auth_b)
+        .unwrap()
+        .unwrap();
+    assert!(d2.transferred_cap.is_some());
+    assert_eq!(
+        ipc.consume_completion(c_rec).unwrap(),
+        CompletionOutcome::Completed
+    );
+
+    // 3. Post-commit rollback failure injection -> Channel Quarantined + recovery!
+    coord.inject_handle_commit_after_cap_failure_once();
+    coord.inject_rollback_failure_once();
+    assert_eq!(
+        ipc.send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Derive {
+                rights: ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ).unwrap(),
+                scope: CapScope::Full,
+            },
+            IpcMessage::from_slice(12, IPC_FLAG_HAS_CAP, 3, b"quar").unwrap(),
+            None,
+        ),
+        Err(IpcError::Capability(CapError::ResourceQuarantined))
+    );
+    let q_info = ipc.inspect_quarantine(pair.channel).unwrap();
+    assert_eq!(q_info.state, ChannelLifecycleState::Quarantined);
+    assert_eq!(q_info.quarantined_transfers, 1);
+    assert_eq!(
+        ipc.recover_quarantined_channel(&coord, &domains, &rev, pair.channel)
+            .unwrap(),
+        ChannelLifecycleState::Closed
+    );
+
+    domains.release_lease(&rev, dom_a, src_l).unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+    domains.release_lease(&rev, dom_b, lease_b).unwrap();
+}
+
+#[test]
+fn wp09_domain_and_process_teardown_with_active_channels_and_lock_ranks() {
+    let (rev, domains, coord, threads, sched, ipc) = setup_ipc_env();
+    let procs = Box::new(ProcessManager::new());
+
+    let pid = procs.begin_create(500).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+
+    let (_s, st) = boxed_stack();
+    let t = threads
+        .allocate_thread(
+            &domains,
+            dom_a,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            t,
+            st,
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, t).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let c_pending = ipc
+        .send_async(
+            &domains,
+            &rev,
+            &auth_a,
+            t,
+            IpcMessage::from_slice(1, 0, 77, b"bye").unwrap(),
+            None,
+        )
+        .unwrap();
+    domains.release_lease(&rev, dom_a, lease_a).unwrap();
+
+    // First exit_process_with_ipc closes dom_a's Endpoint, resolves c_pending as PeerLost,
+    // and keeps Process Exiting because c_pending is still unconsumed (pending_quiescence == 1).
+    let st1 = procs
+        .exit_process_with_ipc(&domains, &threads, &sched, &rev, &[], &ipc, &coord, pid, 7)
+        .unwrap();
+    assert_eq!(st1.state, ProcessState::Exiting);
+    assert!(!st1.domains_reclaimed);
+    assert_eq!(
+        ipc.consume_completion(c_pending).unwrap(),
+        CompletionOutcome::PeerLost
+    );
+
+    // Retry exit_process_with_ipc now retires Channel & Domain and completes Exited!
+    let st2 = procs
+        .exit_process_with_ipc(&domains, &threads, &sched, &rev, &[], &ipc, &coord, pid, 99)
+        .unwrap();
+    assert_eq!(st2.state, ProcessState::Exited);
+    assert_eq!(st2.exit_code, Some(7));
+    assert!(st2.domains_reclaimed);
+    assert_eq!(domains.domain_state(dom_a), Err(DomainError::StaleDomain));
+
+    // Debug lockdep: holding IPC_CHANNEL (52) and acquiring CAP_DOMAIN (40) fails with RankViolation!
+    let ch_lock = TaskLock::new(LockRank::IPC_CHANNEL, ());
+    let dom_lock = TaskLock::new(LockRank::CAP_DOMAIN, ());
+    let _g = ch_lock.try_lock().unwrap();
+    assert!(matches!(dom_lock.try_lock(), Err(SyncError::RankViolation)));
+    drop(_g);
+
+    // Hard IRQ context cannot acquire IPC_CHANNEL lock.
+    let _irq = enter_hard_irq();
+    assert!(matches!(
+        ch_lock.try_lock(),
+        Err(SyncError::ForbiddenInHardIrq)
+    ));
+}

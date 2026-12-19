@@ -406,6 +406,13 @@ def main() -> None:
             "__entry_stack_bottom",
             "__entry_stack_top",
         ),
+        (
+            "test-wp09-ipc",
+            "[INFO] Wp09IpcVerified",
+            "wp09-ipc.log",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+        ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:
         esp_f, syms_f = build_image(feat)

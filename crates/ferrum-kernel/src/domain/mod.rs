@@ -10,8 +10,8 @@
 
 use crate::cap::{
     CapError, CapScope, CapToken, CloseOutcome, DomainAuthority, DomainId, HandleSlotState,
-    HandleToken, MAX_HANDLES_PER_DOMAIN, OperationLease, ResourceIdentity, ResourceRights,
-    RevocationAuthority,
+    HandleToken, MAX_HANDLES_PER_DOMAIN, OperationLease, ResourceEffectCommit, ResourceIdentity,
+    ResourceRights, RevocationAuthority,
 };
 use crate::sync::{LockRank, SyncError, TaskLock};
 use crate::thread::ProcessRef;
@@ -28,6 +28,13 @@ pub struct ManagedDomainId {
 impl ManagedDomainId {
     pub const fn domain_id(self) -> DomainId {
         DomainId(((self.generation & MAX_DOMAIN_GENERATION) << 4) | (self.slot_idx as u32 & 0xF))
+    }
+
+    pub(crate) const fn from_domain_id_for_ipc(id: DomainId) -> Self {
+        Self {
+            slot_idx: (id.0 & 0xF) as u16,
+            generation: (id.0 >> 4) & MAX_DOMAIN_GENERATION,
+        }
     }
 }
 
@@ -203,6 +210,43 @@ impl DomainManager {
         let slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
         Ok(slots[idx].state)
+    }
+
+    pub(crate) fn is_active(&self, id: ManagedDomainId) -> Result<bool, DomainError> {
+        Ok(self.domain_state(id)? == DomainState::Active)
+    }
+
+    pub(crate) fn authority(&self, id: ManagedDomainId) -> Result<&DomainAuthority, DomainError> {
+        let slots = self.slots.try_lock()?;
+        let idx = Self::validate_slot(&slots, id)?;
+        Ok(&self.authorities[idx])
+    }
+
+    /// Executes a crate-sealed [`ResourceEffectCommit`] inside `id`'s `DomainAuthority`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_effect<E: ResourceEffectCommit>(
+        &self,
+        revocation: &RevocationAuthority,
+        id: ManagedDomainId,
+        handle: HandleToken,
+        cap: CapToken,
+        lease: &OperationLease,
+        expected_resource: ResourceIdentity,
+        required_rights: ResourceRights,
+        required_scope: &CapScope,
+        effect: &mut E,
+    ) -> Result<E::Output, DomainError> {
+        let auth = self.authority(id)?;
+        Ok(auth.commit_effect(
+            revocation,
+            handle,
+            cap,
+            lease,
+            expected_resource,
+            required_rights,
+            required_scope,
+            effect,
+        )?)
     }
 
     pub fn domain_kind(&self, id: ManagedDomainId) -> Result<DomainKind, DomainError> {

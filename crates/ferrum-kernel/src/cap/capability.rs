@@ -28,7 +28,9 @@ pub const fn supported_rights_mask(kind: ResourceKind) -> u32 {
         ResourceKind::Channel => {
             RIGHT_USE | RIGHT_READ | RIGHT_WRITE | RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE
         }
-        ResourceKind::Endpoint => RIGHT_USE | RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE,
+        ResourceKind::Endpoint => {
+            RIGHT_USE | RIGHT_READ | RIGHT_WRITE | RIGHT_CONTROL | RIGHT_DERIVE
+        }
         ResourceKind::Process | ResourceKind::Thread => {
             RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE
         }

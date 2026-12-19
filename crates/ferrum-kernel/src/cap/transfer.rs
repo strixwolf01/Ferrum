@@ -519,6 +519,27 @@ pub fn commit_transfer(
     revocation: &RevocationAuthority,
     tx_id: TransferTxId,
 ) -> Result<CommitTransferResult, CapError> {
+    commit_transfer_with_hook(coord, sender, receiver, revocation, tx_id, |_, _| Ok(()))
+}
+
+/// Crate-sealed [`commit_transfer`] variant allowing a sibling Kernel subsystem
+/// (such as WP-09 IPC) to validate its own Endpoint authority and bind the
+/// committed transfer inside the exact `TRANSFER_COORD -> CAP_DOMAIN -> REVOCATION`
+/// irreversible commit window before source authority is consumed.
+pub(crate) fn commit_transfer_with_hook<F>(
+    coord: &TransferCoordinator,
+    sender: &DomainAuthority,
+    receiver: &DomainAuthority,
+    revocation: &RevocationAuthority,
+    tx_id: TransferTxId,
+    pre_commit_hook: F,
+) -> Result<CommitTransferResult, CapError>
+where
+    F: FnOnce(
+        &crate::cap::DomainAuthorityInner,
+        &crate::cap::capability::RevocationAuthorityInner,
+    ) -> Result<(), CapError>,
+{
     coord.with_inner(|c| {
         let tx_idx = c.validate_tx(tx_id)?;
         let rec = c.records[tx_idx];
@@ -545,9 +566,10 @@ pub fn commit_transfer(
             r_dom.caps.check_reserved(rec.dst_cap_slot, rec.dst_cap_gen)
         })??;
 
-        // Irreversible commit point (coord -> sender -> revocation).
+        // Irreversible commit point (coord -> sender -> revocation -> [optional IPC_CHANNEL]).
         let commit_res: Result<(), CapError> = sender.with_inner(|s_dom| {
             revocation.with_authority(|rev| {
+                pre_commit_hook(s_dom, rev)?;
                 if rec.is_move {
                     rev.validate_active(rec.lineage)?;
                     let h_idx = rec.src_handle_slot as usize;

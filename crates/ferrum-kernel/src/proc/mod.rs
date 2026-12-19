@@ -6,8 +6,9 @@
 //! Staged creation has one publication/commit point (`Allocated -> Initialized -> Ready`);
 //! Process execution exit (`Exited`) remains distinct from Domain/resource reclamation.
 
-use crate::cap::RevocationAuthority;
+use crate::cap::{RevocationAuthority, TransferCoordinator};
 use crate::domain::{DomainError, DomainManager, DomainState, ManagedDomainId};
+use crate::ipc::IpcManager;
 use crate::sched::{SchedError, Scheduler};
 use crate::sync::{LockRank, SyncError, TaskLock, WaitQueue};
 use crate::thread::{
@@ -466,6 +467,56 @@ impl ProcessManager {
         id: ProcessId,
         exit_code: i32,
     ) -> Result<ProcessExitStatus, ProcessError> {
+        self.exit_process_inner(
+            domains,
+            threads,
+            sched,
+            revocation,
+            wait_queues,
+            None,
+            id,
+            exit_code,
+        )
+    }
+
+    /// Process exit integrated with IPC Domain-wide Endpoint teardown (`WP-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn exit_process_with_ipc(
+        &self,
+        domains: &DomainManager,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+        revocation: &RevocationAuthority,
+        wait_queues: &[&WaitQueue],
+        ipc: &IpcManager,
+        coord: &TransferCoordinator,
+        id: ProcessId,
+        exit_code: i32,
+    ) -> Result<ProcessExitStatus, ProcessError> {
+        self.exit_process_inner(
+            domains,
+            threads,
+            sched,
+            revocation,
+            wait_queues,
+            Some((ipc, coord)),
+            id,
+            exit_code,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exit_process_inner(
+        &self,
+        domains: &DomainManager,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+        revocation: &RevocationAuthority,
+        wait_queues: &[&WaitQueue],
+        ipc: Option<(&IpcManager, &TransferCoordinator)>,
+        id: ProcessId,
+        exit_code: i32,
+    ) -> Result<ProcessExitStatus, ProcessError> {
         let mut slots = self.slots.try_lock()?;
         let idx = Self::validate_slot(&slots, id)?;
         if !matches!(
@@ -534,6 +585,30 @@ impl ProcessManager {
                 continue;
             }
             if let Some(d) = slots[idx].domains[i] {
+                if let Some((ipc_mgr, coord)) = ipc {
+                    match ipc_mgr.close_domain_endpoints(
+                        Some(domains),
+                        Some(coord),
+                        Some(revocation),
+                        d,
+                    ) {
+                        Ok(rep) => {
+                            if rep.quarantined_channels > 0 {
+                                all_domains_retired = false;
+                                any_quarantined = true;
+                                continue;
+                            }
+                            if rep.pending_quiescence > 0 {
+                                all_domains_retired = false;
+                                continue;
+                            }
+                        }
+                        Err(_) => {
+                            all_domains_retired = false;
+                            continue;
+                        }
+                    }
+                }
                 match domains.drain_and_close(revocation, d) {
                     Ok(DomainState::Closed) => {
                         if domains.retire_closed_domain(d).is_ok() {
