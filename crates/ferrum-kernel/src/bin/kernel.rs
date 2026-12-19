@@ -221,8 +221,8 @@ pub extern "C" fn ferrum_syscall_dispatch(frame: &mut ferrum_kernel::syscall::Sy
     #[cfg(feature = "test-wp10-user")]
     let (val, err) = {
         use ferrum_kernel::syscall::{
-            SyscallCaller, SyscallFlow, SyscallManagers, copy_from_user, copy_to_user,
-            dispatch_syscall,
+            _user_copy_bytes, SyscallCaller, SyscallFlow, SyscallManagers, dispatch_syscall,
+            map_vmm_err,
         };
         if !wp10_user_state::ACTIVE.load(Ordering::Acquire) {
             (0, ERR_UNKNOWN_SYSCALL)
@@ -248,26 +248,70 @@ pub extern "C" fn ferrum_syscall_dispatch(frame: &mut ferrum_kernel::syscall::Sy
                 diag_sink: &mut diag_sink,
             };
             let mut copy_in = |user_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+                ferrum_kernel::sync::check_may_user_copy()
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?;
                 // SAFETY: Single-core runtime; ACTIVE_AS_PIN is populated before entering Ring 3.
                 let pin = unsafe {
                     (*core::ptr::addr_of!(wp10_user_state::ACTIVE_AS_PIN))
                         .as_ref()
                         .ok_or(ferrum_kernel::syscall::ERR_INTERNAL)?
                 };
-                KERNEL_VMM
-                    .with_vmm(|vmm| copy_from_user(vmm, pin, user_src, dst))
+                // 1. Pin under VMM lock, then DROP lock before touching user memory.
+                let copy_pin = KERNEL_VMM
+                    .with_vmm(|vmm| vmm.pin_user_copy_range_by_pin(pin, user_src, dst.len(), false))
                     .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?
+                    .map_err(map_vmm_err)?;
+                // 2. Copy with NO locks held via fault-contained `_user_copy_bytes`.
+                let fault = unsafe {
+                    _user_copy_bytes(
+                        dst.as_mut_ptr(),
+                        user_src as *const u8,
+                        dst.len(),
+                        copy_pin.start(),
+                        copy_pin.end(),
+                    )
+                };
+                // 3. Reacquire VMM lock to unpin.
+                let unpin_res = KERNEL_VMM
+                    .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?;
+                if fault != 0 {
+                    return Err(ferrum_kernel::syscall::ERR_USER_COPY_FAULT);
+                }
+                unpin_res.map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)
             };
             let mut copy_out = |user_dst: u64, src: &[u8]| -> Result<(), u64> {
+                ferrum_kernel::sync::check_may_user_copy()
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?;
                 // SAFETY: Single-core runtime; ACTIVE_AS_PIN is populated before entering Ring 3.
                 let pin = unsafe {
                     (*core::ptr::addr_of!(wp10_user_state::ACTIVE_AS_PIN))
                         .as_ref()
                         .ok_or(ferrum_kernel::syscall::ERR_INTERNAL)?
                 };
-                KERNEL_VMM
-                    .with_vmm(|vmm| copy_to_user(vmm, pin, user_dst, src))
+                // 1. Pin under VMM lock, then DROP lock before touching user memory.
+                let copy_pin = KERNEL_VMM
+                    .with_vmm(|vmm| vmm.pin_user_copy_range_by_pin(pin, user_dst, src.len(), true))
                     .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?
+                    .map_err(map_vmm_err)?;
+                // 2. Copy with NO locks held via fault-contained `_user_copy_bytes`.
+                let fault = unsafe {
+                    _user_copy_bytes(
+                        user_dst as *mut u8,
+                        src.as_ptr(),
+                        src.len(),
+                        copy_pin.start(),
+                        copy_pin.end(),
+                    )
+                };
+                // 3. Reacquire VMM lock to unpin.
+                let unpin_res = KERNEL_VMM
+                    .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
+                    .map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)?;
+                if fault != 0 {
+                    return Err(ferrum_kernel::syscall::ERR_USER_COPY_FAULT);
+                }
+                unpin_res.map_err(|_| ferrum_kernel::syscall::ERR_INTERNAL)
             };
             let out = dispatch_syscall(
                 frame.rax,
