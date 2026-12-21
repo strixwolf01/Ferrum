@@ -1,11 +1,13 @@
-# Ferrum — CPU Capability Enablement Architecture Review
+# WP-13 — CPU Capability Enablement Design
 
+**Work package:** `WP-13 — CPU Capability Enablement Design`  
 **Status:** `PROPOSED — DESIGN ONLY (NOT ACCEPTED, NOT IMPLEMENTED)`  
 **Date:** `2026-12-21`  
-**Baseline commit:** `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f` (parent `31c1b72dc8e0735ec58498c66eb657dfd37b7fd6`, branch `dev`, CI run `50789045269` passing)  
+**Compiler-policy baseline:** `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f` (parent `31c1b72dc8e0735ec58498c66eb657dfd37b7fd6`, CI run `50789045269` passing)  
+**WP-13 design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (branch `dev`)  
 **Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **Scope notice:** This document is a design-only architecture review. It does not enable any global FP/SIMD target feature, remove or weaken the current crate-root compile-time guard, introduce `target-cpu=native`, modify WP-10 implementation code, start WP-11/WP-12, or freeze any new contract or ADR.
+> **WP-13 scope notice:** This is a design-only work package. It does not enable any global FP/SIMD target feature, remove or weaken the current crate-root compile-time guard, introduce `target-cpu=native`, modify accepted WP-10 implementation code, start or alter WP-11/WP-12, authorize implementation work, or freeze any new contract or ADR. WP-13 remains proposed until independent architecture review and explicit owner acceptance.
 
 ---
 
@@ -29,7 +31,7 @@
 - Enabling global `x87`, `SSE*`, `AVX*`, or `AVX-512` target features in `.cargo/config.toml`.
 - Claiming that `mmx` is disabled merely because `rustc --print cfg` omits it.
 - Treating `AVX-512` as a current implementation requirement (it is analyzed for future compatibility only).
-- Reopening accepted WP-10 design/implementation or starting WP-11/WP-12.
+- Reopening accepted WP-10 design/implementation; changing the WP-11/WP-12 delivery path; or implementing CPU capability enablement as part of this design package.
 
 ---
 

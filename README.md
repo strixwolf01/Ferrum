@@ -17,7 +17,7 @@ Ferrum Kernel is licensed under [GNU GPL-2.0-or-later](LICENSE). Independent Use
 
 ## Development status
 
-The repository is bootstrapped for WP-00. It currently contains a minimal Rust workspace and a no_std Kernel crate. Bootloader integration, Kernel entry, memory management, scheduling, capabilities, IPC, and Userspace execution are future work packages.
+WP-00 through WP-09 are accepted and formally closed. WP-10's design is accepted and closed; its implementation is implemented and owner-accepted (2026-12-21), with the documentation-only closure commit still pending. WP-11 (Diagnostic Userspace service) and WP-12 (Vertical-slice verification) have not started. WP-13 (CPU Capability Enablement Design) is defined as a separate proposed, design-only work package; it is not yet accepted or implemented and does not authorize enabling CPU features. The repository contains working boot, memory-management, scheduling, capability, bounded-IPC, syscall/runtime, and tested Ring 3 paths, but the production kernel image does not yet automatically start an initial Userspace process. Ferrum remains a Kernel project, not a complete operating system.
 
 The accepted architecture, ADRs, technical contracts, freeze records, reviews, and implementation plan are maintained in this repository under [Documentation/architecture/](Documentation/architecture/README.md). There is no separate design-repository dependency.
 
@@ -25,4 +25,6 @@ The accepted architecture, ADRs, technical contracts, freeze records, reviews, a
 
 - main is the stable repository baseline.
 - dev is the active integration branch.
-- Work-package changes should be developed on focused branches and reviewed into dev.
+- `dev` is the active integration branch and the target for authorized work-package changes.
+- Keep `main` untouched as the stable repository baseline unless the owner explicitly authorizes a change there.
+- Do not create a separate work branch or pull request unless explicitly requested or required to contain an exceptional risk.
