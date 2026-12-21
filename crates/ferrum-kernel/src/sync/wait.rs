@@ -240,6 +240,20 @@ impl WaitQueue {
         Ok(woken)
     }
 
+    /// Cancels a `Waiting` waiter (`Waiting -> Cancelled`) and immediately retires its
+    /// slot (advancing generation, or permanently retiring at `u32::MAX`) so no
+    /// capacity is leaked on `ConditionReady` or aborted pre-block waits.
+    pub fn cancel_and_retire(&self, token: WaitToken) -> Result<(), SyncError> {
+        let mut guard = self.inner.try_lock()?;
+        let idx = guard.validate_slot(token)?;
+        if guard.slots[idx].state != WaitState::Waiting {
+            return Err(SyncError::InvalidWaitTransition);
+        }
+        guard.active_waiters -= 1;
+        guard.retire_slot(idx);
+        Ok(())
+    }
+
     /// Cancels a `Waiting` waiter (`Waiting -> Cancelled`).
     ///
     /// Returns `Err(SyncError::InvalidWaitTransition)` if `token` already reached

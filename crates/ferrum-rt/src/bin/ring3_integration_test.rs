@@ -176,10 +176,7 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
     if sys_ipc_poll_completion(&comp_tok, &mut outcome, false) != Ok(0) {
         sys_proc_exit(14);
     }
-    if sys_ipc_cancel(&comp_tok).is_err() {
-        sys_proc_exit(15);
-    }
-    // Terminal Completion wait MUST return exact `Ok(1)` (`ConditionReady`).
+    // Block on the pending Completion (`cond=2`). `peer_dom` receives `from-ring3` and wakes us!
     if sys_ipc_wait(
         boot.ipc_ep_handle,
         boot.ipc_ep_cap,
@@ -190,10 +187,41 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
     {
         sys_proc_exit(21);
     }
-    // Poll with consume now observes terminal Cancelled outcome (code 2).
-    if sys_ipc_poll_completion(&comp_tok, &mut outcome, true) != Ok(1) || outcome.outcome_code != 2
+    if sys_diag_write(boot.diag_handle, boot.diag_cap, b"Wp10CompWaitResumed").is_err() {
+        sys_proc_exit(23);
+    }
+    // Poll with consume now observes terminal Completed outcome (code 1).
+    if sys_ipc_poll_completion(&comp_tok, &mut outcome, true) != Ok(1) || outcome.outcome_code != 1
     {
         sys_proc_exit(16);
+    }
+
+    // Second send + explicit `SYS_IPC_CANCEL` -> immediate `ConditionReady` wait + Cancelled (code 2).
+    let mut comp_tok2 = UserCompletionToken {
+        size: 24,
+        version: ABI_VERSION_1,
+        token_lo: 0,
+        token_hi: 0,
+    };
+    if sys_ipc_send(boot.ipc_ep_handle, boot.ipc_ep_cap, &req, &mut comp_tok2).is_err() {
+        sys_proc_exit(24);
+    }
+    if sys_ipc_cancel(&comp_tok2).is_err() {
+        sys_proc_exit(15);
+    }
+    if sys_ipc_wait(
+        boot.ipc_ep_handle,
+        boot.ipc_ep_cap,
+        2,
+        &comp_tok2 as *const UserCompletionToken as u64,
+        0,
+    ) != Ok(1)
+    {
+        sys_proc_exit(25);
+    }
+    if sys_ipc_poll_completion(&comp_tok2, &mut outcome, true) != Ok(1) || outcome.outcome_code != 2
+    {
+        sys_proc_exit(26);
     }
 
     // 8. Verify `SYS_HANDLE_CLOSE` invalidates subsequent use.

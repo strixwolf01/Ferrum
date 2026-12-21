@@ -16,12 +16,12 @@ use crate::sync::WaitQueue;
 use crate::thread::{ThreadId, ThreadManager};
 
 use super::abi::{
-    ABI_OK, ABI_VERSION_1, ERR_DOMAIN_MISMATCH, ERR_INTERNAL, ERR_INVALID_ARG, ERR_PERM_DENIED,
-    ERR_STALE_COMPLETION, ERR_UNKNOWN_SYSCALL, ERR_WOULD_BLOCK, IPC_REQ_FLAG_HAS_CAP,
-    IPC_SEND_FLAG_RETRIEVE_PENDING, MAX_ABI_INLINE_PAYLOAD, SYS_ABI_INFO, SYS_DIAG_WRITE,
-    SYS_HANDLE_CLOSE, SYS_IPC_CANCEL, SYS_IPC_POLL_COMPLETION, SYS_IPC_RECV, SYS_IPC_SEND,
-    SYS_IPC_WAIT, SYS_PROC_EXIT, SYS_THREAD_EXIT, UserAbiInfo, UserCompletionToken, UserIpcRecvRes,
-    UserIpcSendReq, validate_completion_token, validate_ipc_send_req,
+    ABI_OK, ABI_VERSION_1, ERR_ALREADY_TERMINAL, ERR_DOMAIN_MISMATCH, ERR_INTERNAL,
+    ERR_INVALID_ARG, ERR_PERM_DENIED, ERR_STALE_COMPLETION, ERR_UNKNOWN_SYSCALL, ERR_WOULD_BLOCK,
+    IPC_REQ_FLAG_HAS_CAP, IPC_SEND_FLAG_RETRIEVE_PENDING, MAX_ABI_INLINE_PAYLOAD, SYS_ABI_INFO,
+    SYS_DIAG_WRITE, SYS_HANDLE_CLOSE, SYS_IPC_CANCEL, SYS_IPC_POLL_COMPLETION, SYS_IPC_RECV,
+    SYS_IPC_SEND, SYS_IPC_WAIT, SYS_PROC_EXIT, SYS_THREAD_EXIT, UserAbiInfo, UserCompletionToken,
+    UserIpcRecvRes, UserIpcSendReq, validate_completion_token, validate_ipc_send_req,
 };
 use super::completion::{
     DomainRecvRecoveryTable, UserCompletionTable, close_reclaimed_handles, map_ipc_err,
@@ -268,6 +268,8 @@ pub fn dispatch_syscall(
                 mgrs.coord,
                 mgrs.revocation,
                 mgrs.ipc,
+                mgrs.threads,
+                mgrs.sched,
                 caller.domain,
                 &tok,
             ) {
@@ -492,7 +494,7 @@ fn exec_sys_ipc_recv(
         };
     }
 
-    let (lease, recv_res) = match with_endpoint_auth(
+    let (lease, recv_res, ep_id) = match with_endpoint_auth(
         mgrs.domains,
         mgrs.revocation,
         caller.domain,
@@ -505,15 +507,20 @@ fn exec_sys_ipc_recv(
                 .ipc
                 .receive(mgrs.domains, mgrs.revocation, mgrs.coord, auth)
                 .map_err(map_ipc_err);
-            Ok((lease, r))
+            Ok((lease, r, ep_id))
         },
     ) {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(e) => return SyscallOutcome::err(e),
     };
 
     let delivered = match recv_res {
-        Ok(Some(d)) => d,
+        Ok(Some(d)) => {
+            let _ = mgrs
+                .ipc
+                .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched);
+            d
+        }
         Ok(None) => {
             mgrs.recv_recovery.abort_recv_reservation(lease);
             return SyscallOutcome::err(ERR_WOULD_BLOCK);
@@ -624,8 +631,13 @@ fn exec_sys_ipc_wait(
         },
     );
     match res {
-        Ok(IpcWaitResult::ConditionReady) | Ok(IpcWaitResult::AlreadyWoken(_)) => {
-            SyscallOutcome::ok(1)
+        Ok(IpcWaitResult::ConditionReady)
+        | Ok(IpcWaitResult::AlreadyWoken(crate::sync::WaitOutcome::Woken)) => SyscallOutcome::ok(1),
+        Ok(IpcWaitResult::AlreadyWoken(crate::sync::WaitOutcome::TimedOut)) => {
+            SyscallOutcome::err(ERR_WOULD_BLOCK)
+        }
+        Ok(IpcWaitResult::AlreadyWoken(crate::sync::WaitOutcome::Cancelled)) => {
+            SyscallOutcome::err(ERR_ALREADY_TERMINAL)
         }
         Ok(IpcWaitResult::Blocked { plan, .. }) => SyscallOutcome {
             value: 0,

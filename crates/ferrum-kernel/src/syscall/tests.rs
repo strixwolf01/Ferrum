@@ -1086,20 +1086,23 @@ fn wp10_sys_ipc_wait_block_wake_and_switch_plan() {
     assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Blocked);
     assert_eq!(threads.thread_state(ta2).unwrap(), ThreadState::Running);
 
-    // Resolve the internal completion token and wake blocked Completion waiters.
-    let lease = completions
-        .with_table(|t| t.resolve_and_lease(dom_a, &comp_tok))
-        .unwrap()
-        .unwrap();
-    let internal = lease.internal_token.unwrap();
-    let _ = completions.with_table(|t| t.release_op_lease(lease));
-    let _ = ipc
-        .cancel_submission(Some(&domains), Some(&coord), Some(&rev), internal)
-        .unwrap();
-    let woken = ipc
-        .wake_completion_waiters(internal, &threads, &sched)
-        .unwrap();
-    assert_eq!(woken, 1);
+    // Cancel through the PRODUCTION `SYS_IPC_CANCEL` syscall path (NO manual wake call!).
+    let cancel_caller = SyscallCaller {
+        domain: dom_a,
+        thread: ta2,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let o_cancel = dispatch_syscall(
+        crate::syscall::SYS_IPC_CANCEL,
+        [0x5000, 0, 0, 0, 0, 0],
+        cancel_caller,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert_eq!(o_cancel.err, ABI_OK);
+    // `ta1` MUST have been woken automatically to `Ready` with `WaitOutcome::Woken`!
     assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Ready);
     assert_eq!(
         threads.last_wait_outcome(ta1).unwrap(),
@@ -1149,4 +1152,331 @@ fn wp10_sys_ipc_wait_block_wake_and_switch_plan() {
     assert_eq!(o_wait_done.err, ABI_OK);
     assert_eq!(o_wait_done.value, 1);
     assert_eq!(o_wait_done.flow, SyscallFlow::Continue);
+    let _ = comp_tok;
+}
+
+#[test]
+fn wp10_wait_queue_reuse_immediate_outcomes_and_completion_wakes() {
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{IpcManager, IpcMessage};
+    use crate::proc::ProcessManager;
+    use crate::sched::{Scheduler, WaitBlockResult};
+    use crate::sync::{MAX_WAITERS, SyncError, WaitOutcome, WaitQueue};
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, ERR_ALREADY_TERMINAL, ERR_USER_COPY_FAULT, ERR_WOULD_BLOCK,
+        MAX_ABI_INLINE_PAYLOAD, SYS_IPC_SEND, SYS_IPC_WAIT, SyscallCaller, SyscallFlow,
+        SyscallManagers, UserCompletionToken, UserIpcSendReq, dispatch_syscall, pack_cap_token,
+        pack_handle_token, struct_as_bytes,
+    };
+    use crate::thread::{
+        KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority, ThreadState,
+    };
+
+    // 1. Repeated WaitQueue slot reuse beyond MAX_WAITERS (32) with generation advancement.
+    let wq = WaitQueue::new();
+    let threads_q = ThreadManager::new();
+    let sched_q = Scheduler::new();
+    sched_q.init().unwrap();
+    let domains_q = DomainManager::new();
+    let kw = domains_q.create_kernel_worker_context().unwrap();
+    let tq = threads_q
+        .allocate_thread(&domains_q, kw.domain_id, None, ThreadPriority::Normal)
+        .unwrap();
+    let mut sq = std::vec![0u128; 1024];
+    unsafe extern "C" fn dummy_tramp() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_fn(_: usize) -> i32 {
+        0
+    }
+    threads_q
+        .initialize_thread(
+            tq,
+            KernelStackDescriptor {
+                bottom: sq.as_mut_ptr() as usize,
+                top: (sq.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads_q.mark_ready(tq).unwrap();
+    sched_q.enqueue_ready(&threads_q, tq).unwrap();
+
+    for cycle in 0..(MAX_WAITERS + 12) {
+        let _ = sched_q
+            .prepare_switch_plan(&threads_q, false, ThreadState::Ready)
+            .unwrap();
+        let tok = wq.register_waiter_with_deadline(Some(1_000)).unwrap();
+        if cycle % 3 == 0 {
+            // Signal-before-block retires slot and yields Immediate(Woken).
+            assert_eq!(wq.wake_one(), Ok(true));
+            assert_eq!(
+                sched_q.prepare_block_on_wait(&threads_q, &wq, tok, 10),
+                Ok(WaitBlockResult::Immediate(WaitOutcome::Woken))
+            );
+        } else if cycle % 3 == 1 {
+            // Timeout-before-block decrements active_waiters, retires slot, yields Immediate(TimedOut).
+            assert_eq!(
+                sched_q.prepare_block_on_wait(&threads_q, &wq, tok, 2_000),
+                Ok(WaitBlockResult::Immediate(WaitOutcome::TimedOut))
+            );
+        } else {
+            // Cancel-before-block retires slot and yields Immediate(Cancelled).
+            assert_eq!(wq.cancel(tok), Ok(()));
+            assert_eq!(
+                sched_q.prepare_block_on_wait(&threads_q, &wq, tok, 10),
+                Ok(WaitBlockResult::Immediate(WaitOutcome::Cancelled))
+            );
+        }
+        assert_eq!(wq.active_waiting_count(), Ok(0));
+        // Stale token rejected after slot retirement.
+        assert_eq!(wq.consume_outcome(tok), Err(SyncError::StaleWaitToken));
+    }
+
+    // Also verify full capacity recovery across bound block -> wake cycles (> MAX_WAITERS).
+    for _ in 0..(MAX_WAITERS + 4) {
+        if threads_q.thread_state(tq).unwrap() == ThreadState::Ready {
+            let _ = sched_q
+                .prepare_switch_plan(&threads_q, false, ThreadState::Ready)
+                .unwrap();
+        }
+        let tok = wq.register_waiter().unwrap();
+        assert!(matches!(
+            sched_q
+                .prepare_block_on_wait(&threads_q, &wq, tok, 0)
+                .unwrap(),
+            WaitBlockResult::SwitchRequired { .. }
+        ));
+        assert_eq!(sched_q.wake_one_waiter(&threads_q, &wq), Ok(true));
+        assert_eq!(threads_q.thread_state(tq).unwrap(), ThreadState::Ready);
+        assert_eq!(
+            threads_q.last_wait_outcome(tq).unwrap(),
+            Some(WaitOutcome::Woken)
+        );
+        assert_eq!(wq.consume_outcome(tok), Err(SyncError::StaleWaitToken));
+        assert_eq!(wq.active_waiting_count(), Ok(0));
+    }
+
+    // 2. Verify ConditionReady, timeout (`expire_deadlines_waking`), and teardown (`close_endpoint_waking`).
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    let pid = procs.begin_create(202).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = pid.as_process_ref();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut sa = std::vec![0u128; 1024];
+    threads
+        .initialize_thread(
+            ta,
+            KernelStackDescriptor {
+                bottom: sa.as_mut_ptr() as usize,
+                top: (sa.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let caller = SyscallCaller {
+        domain: dom_a,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let mut diag_sink = |_b: &[u8]| {};
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+
+    // Repeated ConditionReady on Writable (cond=1) never exhausts the 32-slot WaitQueue!
+    let mut no_in = |_addr: u64, _dst: &mut [u8]| Err(ERR_USER_COPY_FAULT);
+    let mut no_out = |_addr: u64, _src: &[u8]| Err(ERR_USER_COPY_FAULT);
+    for _ in 0..(MAX_WAITERS + 8) {
+        let o = dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                1, // Writable -> immediately ConditionReady
+                0,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut no_in,
+            &mut no_out,
+        );
+        assert_eq!(o.err, ABI_OK);
+        assert_eq!(o.value, 1);
+        assert_eq!(o.flow, SyscallFlow::Continue);
+    }
+
+    // Timeout via `expire_deadlines_waking` wakes blocked Completion waiter.
+    let _ = sched
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: crate::syscall::IPC_REQ_FLAG_HAS_DEADLINE,
+        payload_len: 2,
+        msg_tag: 0x33,
+        request_cookie: 0x44,
+        deadline_ns: 500,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..2].copy_from_slice(b"to");
+    let req_bytes = struct_as_bytes(&req);
+    let mut copy_req_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut tok_buf = [0u8; 24];
+    let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+        tok_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let o_send = dispatch_syscall(
+        SYS_IPC_SEND,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x1000,
+            0x2000,
+            0,
+            0,
+        ],
+        caller,
+        &mut mgrs,
+        &mut copy_req_in,
+        &mut copy_tok_out,
+    );
+    assert_eq!(o_send.err, ABI_OK);
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        Ok(())
+    };
+    let o_wait_to = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2,
+            0x3000,
+            0,
+            0,
+        ],
+        caller,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert!(matches!(o_wait_to.flow, SyscallFlow::BlockSwitch { .. }));
+    assert_eq!(threads.thread_state(ta).unwrap(), ThreadState::Blocked);
+    let expired = ipc
+        .expire_deadlines_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.channel,
+            1_000,
+            &threads,
+            &sched,
+        )
+        .unwrap();
+    assert_eq!(expired, 1);
+    assert_eq!(threads.thread_state(ta).unwrap(), ThreadState::Ready);
+
+    // Verify immediate outcome constants match contract.
+    assert_ne!(ERR_WOULD_BLOCK, ABI_OK);
+    assert_ne!(ERR_ALREADY_TERMINAL, ABI_OK);
+
+    // Teardown via `close_endpoint_waking` wakes blocked Readable waiter cleanly.
+    let _ = sched
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    let o_wait_pl = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0, // Readable on empty channel
+            0,
+            0,
+            0,
+        ],
+        caller,
+        &mut mgrs,
+        &mut no_in,
+        &mut no_out,
+    );
+    assert!(matches!(o_wait_pl.flow, SyscallFlow::BlockSwitch { .. }));
+    assert_eq!(threads.thread_state(ta).unwrap(), ThreadState::Blocked);
+    let _ = ipc
+        .close_endpoint_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.ep_b,
+            &threads,
+            &sched,
+        )
+        .unwrap();
+    assert_eq!(threads.thread_state(ta).unwrap(), ThreadState::Ready);
+    let _ = IpcMessage::from_slice(0, 0, 0, b"");
+    let _ = UserCompletionToken {
+        size: 24,
+        version: ABI_VERSION_1,
+        token_lo: 0,
+        token_hi: 0,
+    };
 }

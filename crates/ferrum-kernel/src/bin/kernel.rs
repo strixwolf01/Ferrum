@@ -113,7 +113,6 @@ mod user_runtime {
     use ferrum_kernel::sched::{Scheduler, SwitchPlan};
     use ferrum_kernel::syscall::{DomainRecvRecoveryTable, UserCompletionTable};
     use ferrum_kernel::thread::{ThreadId, ThreadManager, ThreadState};
-    use ferrum_kernel::vmm::AddressSpacePin;
     use ferrum_kernel::vmm::paging::{HardwareTlb, X86Tlb};
 
     pub static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -122,7 +121,6 @@ mod user_runtime {
     pub static PROC_SLOT: AtomicU64 = AtomicU64::new(0);
     pub static PROC_GEN: AtomicU64 = AtomicU64::new(0);
     pub static USER_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
-    pub static mut ACTIVE_AS_PIN: Option<AddressSpacePin> = None;
 
     pub static DOMAINS: DomainManager = DomainManager::new();
     pub static REVOCATION: RevocationAuthority = RevocationAuthority::new();
@@ -293,128 +291,133 @@ pub extern "C" fn ferrum_syscall_dispatch(frame: &mut ferrum_kernel::syscall::Sy
     };
     use ferrum_kernel::thread::ThreadState;
 
-    let (val, err) =
-        if let Some((dom, tid, pid, user_cr3)) = user_runtime::current_caller_from_cpu_local() {
-            let caller = SyscallCaller {
-                domain: dom,
-                thread: tid,
-                process: pid,
-                peer_domain: user_runtime::peer_domain(),
+    let (val, err) = if let Some((dom, tid, pid, user_cr3)) =
+        user_runtime::current_caller_from_cpu_local()
+    {
+        let caller = SyscallCaller {
+            domain: dom,
+            thread: tid,
+            process: pid,
+            peer_domain: user_runtime::peer_domain(),
+        };
+        let mut diag_sink = |msg: &[u8]| emit_info(msg);
+        let mut mgrs = SyscallManagers {
+            domains: &user_runtime::DOMAINS,
+            revocation: &user_runtime::REVOCATION,
+            coord: &user_runtime::COORD,
+            ipc: &user_runtime::IPC,
+            completions: &user_runtime::COMPLETIONS,
+            recv_recovery: &user_runtime::RECV_RECOVERY,
+            procs: &user_runtime::PROCS,
+            threads: &user_runtime::THREADS,
+            sched: &user_runtime::SCHED,
+            wait_queues: &[],
+            diag_sink: &mut diag_sink,
+        };
+        let mut copy_in = |user_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            ferrum_kernel::sync::check_may_user_copy().map_err(|_| ERR_INTERNAL)?;
+            // 1. Extract the Thread's AddressSpaceRef under THREAD (55) and drop immediately
+            //    so VMM (10) is acquired in strict rank order with zero global pin state.
+            let as_ref = user_runtime::THREADS
+                .user_address_space_ref(tid)
+                .map_err(|_| ERR_INTERNAL)?
+                .ok_or(ERR_INTERNAL)?;
+            if as_ref.root_phys != user_cr3 {
+                return Err(ERR_INTERNAL);
+            }
+            // 2. Pin under VMM (10) lock, then DROP lock before touching user memory.
+            let copy_pin = KERNEL_VMM
+                .with_vmm(|vmm| vmm.pin_user_copy_range_by_ref(as_ref, user_src, dst.len(), false))
+                .map_err(|_| ERR_INTERNAL)?
+                .map_err(map_vmm_err)?;
+            // 3. Copy with NO locks held via fault-contained `_user_copy_bytes`.
+            let fault = unsafe {
+                _user_copy_bytes(
+                    dst.as_mut_ptr(),
+                    user_src as *const u8,
+                    dst.len(),
+                    copy_pin.start(),
+                    copy_pin.end(),
+                )
             };
-            let mut diag_sink = |msg: &[u8]| emit_info(msg);
-            let mut mgrs = SyscallManagers {
-                domains: &user_runtime::DOMAINS,
-                revocation: &user_runtime::REVOCATION,
-                coord: &user_runtime::COORD,
-                ipc: &user_runtime::IPC,
-                completions: &user_runtime::COMPLETIONS,
-                recv_recovery: &user_runtime::RECV_RECOVERY,
-                procs: &user_runtime::PROCS,
-                threads: &user_runtime::THREADS,
-                sched: &user_runtime::SCHED,
-                wait_queues: &[],
-                diag_sink: &mut diag_sink,
+            // 4. Reacquire VMM (10) lock to unpin.
+            let unpin_res = KERNEL_VMM
+                .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
+                .map_err(|_| ERR_INTERNAL)?;
+            if fault != 0 {
+                return Err(ERR_USER_COPY_FAULT);
+            }
+            unpin_res.map_err(|_| ERR_INTERNAL)
+        };
+        let mut copy_out = |user_dst: u64, src: &[u8]| -> Result<(), u64> {
+            ferrum_kernel::sync::check_may_user_copy().map_err(|_| ERR_INTERNAL)?;
+            // 1. Extract the Thread's AddressSpaceRef under THREAD (55) and drop immediately
+            //    so VMM (10) is acquired in strict rank order with zero global pin state.
+            let as_ref = user_runtime::THREADS
+                .user_address_space_ref(tid)
+                .map_err(|_| ERR_INTERNAL)?
+                .ok_or(ERR_INTERNAL)?;
+            if as_ref.root_phys != user_cr3 {
+                return Err(ERR_INTERNAL);
+            }
+            // 2. Pin under VMM (10) lock, then DROP lock before touching user memory.
+            let copy_pin = KERNEL_VMM
+                .with_vmm(|vmm| vmm.pin_user_copy_range_by_ref(as_ref, user_dst, src.len(), true))
+                .map_err(|_| ERR_INTERNAL)?
+                .map_err(map_vmm_err)?;
+            // 3. Copy with NO locks held via fault-contained `_user_copy_bytes`.
+            let fault = unsafe {
+                _user_copy_bytes(
+                    user_dst as *mut u8,
+                    src.as_ptr(),
+                    src.len(),
+                    copy_pin.start(),
+                    copy_pin.end(),
+                )
             };
-            let mut copy_in = |user_src: u64, dst: &mut [u8]| -> Result<(), u64> {
-                ferrum_kernel::sync::check_may_user_copy().map_err(|_| ERR_INTERNAL)?;
-                // SAFETY: Single-core runtime; verify pin matches the scheduled Thread's CR3.
-                let pin = unsafe {
-                    (*core::ptr::addr_of!(user_runtime::ACTIVE_AS_PIN))
-                        .as_ref()
-                        .filter(|p| p.root_phys() == user_cr3)
-                        .ok_or(ERR_INTERNAL)?
-                };
-                // 1. Pin under VMM lock, then DROP lock before touching user memory.
-                let copy_pin = KERNEL_VMM
-                    .with_vmm(|vmm| vmm.pin_user_copy_range_by_pin(pin, user_src, dst.len(), false))
-                    .map_err(|_| ERR_INTERNAL)?
-                    .map_err(map_vmm_err)?;
-                // 2. Copy with NO locks held via fault-contained `_user_copy_bytes`.
-                let fault = unsafe {
-                    _user_copy_bytes(
-                        dst.as_mut_ptr(),
-                        user_src as *const u8,
-                        dst.len(),
-                        copy_pin.start(),
-                        copy_pin.end(),
-                    )
-                };
-                // 3. Reacquire VMM lock to unpin.
-                let unpin_res = KERNEL_VMM
-                    .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
-                    .map_err(|_| ERR_INTERNAL)?;
-                if fault != 0 {
-                    return Err(ERR_USER_COPY_FAULT);
+            // 4. Reacquire VMM (10) lock to unpin.
+            let unpin_res = KERNEL_VMM
+                .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
+                .map_err(|_| ERR_INTERNAL)?;
+            if fault != 0 {
+                return Err(ERR_USER_COPY_FAULT);
+            }
+            unpin_res.map_err(|_| ERR_INTERNAL)
+        };
+        let out = dispatch_syscall(
+            frame.rax,
+            [
+                frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        match out.flow {
+            SyscallFlow::Continue => (out.value, out.err),
+            SyscallFlow::ThreadExit(code) | SyscallFlow::ProcessExit(code) => {
+                user_runtime::USER_EXIT_CODE.store(code as u64, Ordering::Release);
+                user_runtime::handoff_to_scheduler(ThreadState::Exited);
+            }
+            SyscallFlow::BlockSwitch { plan } => {
+                // SAFETY: Scheduler prepared full SwitchPlan with no locks held;
+                // apply destination CR3, TSS.rsp0, and CpuLocal before switching.
+                unsafe {
+                    user_runtime::apply_switch_plan_and_switch(plan);
                 }
-                unpin_res.map_err(|_| ERR_INTERNAL)
-            };
-            let mut copy_out = |user_dst: u64, src: &[u8]| -> Result<(), u64> {
-                ferrum_kernel::sync::check_may_user_copy().map_err(|_| ERR_INTERNAL)?;
-                // SAFETY: Single-core runtime; verify pin matches the scheduled Thread's CR3.
-                let pin = unsafe {
-                    (*core::ptr::addr_of!(user_runtime::ACTIVE_AS_PIN))
-                        .as_ref()
-                        .filter(|p| p.root_phys() == user_cr3)
-                        .ok_or(ERR_INTERNAL)?
-                };
-                // 1. Pin under VMM lock, then DROP lock before touching user memory.
-                let copy_pin = KERNEL_VMM
-                    .with_vmm(|vmm| vmm.pin_user_copy_range_by_pin(pin, user_dst, src.len(), true))
-                    .map_err(|_| ERR_INTERNAL)?
-                    .map_err(map_vmm_err)?;
-                // 2. Copy with NO locks held via fault-contained `_user_copy_bytes`.
-                let fault = unsafe {
-                    _user_copy_bytes(
-                        user_dst as *mut u8,
-                        src.as_ptr(),
-                        src.len(),
-                        copy_pin.start(),
-                        copy_pin.end(),
-                    )
-                };
-                // 3. Reacquire VMM lock to unpin.
-                let unpin_res = KERNEL_VMM
-                    .with_vmm(|vmm| vmm.unpin_user_copy_range(copy_pin))
-                    .map_err(|_| ERR_INTERNAL)?;
-                if fault != 0 {
-                    return Err(ERR_USER_COPY_FAULT);
-                }
-                unpin_res.map_err(|_| ERR_INTERNAL)
-            };
-            let out = dispatch_syscall(
-                frame.rax,
-                [
-                    frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
-                ],
-                caller,
-                &mut mgrs,
-                &mut copy_in,
-                &mut copy_out,
-            );
-            match out.flow {
-                SyscallFlow::Continue => (out.value, out.err),
-                SyscallFlow::ThreadExit(code) | SyscallFlow::ProcessExit(code) => {
-                    user_runtime::USER_EXIT_CODE.store(code as u64, Ordering::Release);
-                    user_runtime::handoff_to_scheduler(ThreadState::Exited);
-                }
-                SyscallFlow::BlockSwitch { plan } => {
-                    // SAFETY: Scheduler prepared full SwitchPlan with no locks held;
-                    // apply destination CR3, TSS.rsp0, and CpuLocal before switching.
-                    unsafe {
-                        user_runtime::apply_switch_plan_and_switch(plan);
-                    }
-                    // Resumed after wake/timeout/cancel: return exact WaitOutcome result.
-                    match user_runtime::THREADS.last_wait_outcome(caller.thread) {
-                        Ok(Some(WaitOutcome::Woken)) => (1, ABI_OK),
-                        Ok(Some(WaitOutcome::TimedOut)) => (0, ERR_WOULD_BLOCK),
-                        Ok(Some(WaitOutcome::Cancelled)) => (0, ERR_ALREADY_TERMINAL),
-                        _ => (0, ERR_INTERNAL),
-                    }
+                // Resumed after wake/timeout/cancel: return exact WaitOutcome result.
+                match user_runtime::THREADS.last_wait_outcome(caller.thread) {
+                    Ok(Some(WaitOutcome::Woken)) => (1, ABI_OK),
+                    Ok(Some(WaitOutcome::TimedOut)) => (0, ERR_WOULD_BLOCK),
+                    Ok(Some(WaitOutcome::Cancelled)) => (0, ERR_ALREADY_TERMINAL),
+                    _ => (0, ERR_INTERNAL),
                 }
             }
-        } else {
-            (0, ERR_UNKNOWN_SYSCALL)
-        };
+        }
+    } else {
+        (0, ERR_UNKNOWN_SYSCALL)
+    };
 
     frame.rax = val;
     frame.rdx = err;
@@ -1515,7 +1518,11 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
                         core::arch::asm!("sti", options(nomem, nostack));
                     }
-                    let outcome = WP08_WAITQ.consume_outcome(tok).expect("consume");
+                    let outcome = KERNEL_SCHEDULER
+                        .current_thread()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| KERNEL_THREADS.last_wait_outcome(id).ok().flatten());
                     if outcome != Some(WaitOutcome::Woken) {
                         emit_fatal_and_halt(EVENT_STAGE, b"wp08 wait outcome not woken");
                     }
@@ -2396,14 +2403,14 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     binfo,
                 );
             }
-            // SAFETY: Single-core init before switching to this User Thread.
-            unsafe {
-                user_runtime::ACTIVE_AS_PIN = Some(as_pin);
-            }
+            // Single-core init before switching to this User Thread.
+            // UserCopy derives the Thread's AddressSpaceRef directly from `THREADS` (no global pin!).
             user_runtime::USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
             user_runtime::PROC_SLOT.store(loaded.process.slot_idx() as u64, Ordering::Release);
             user_runtime::PROC_GEN.store(loaded.process.generation() as u64, Ordering::Release);
             user_runtime::ACTIVE.store(true, Ordering::Release);
+            // Release the local diagnostic pin copy now that `loaded.thread` owns its own pin.
+            let _ = KERNEL_VMM.with_vmm(|vmm| vmm.unpin_for_thread(as_pin));
 
             let plan = user_runtime::SCHED
                 .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
@@ -2473,6 +2480,63 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 // SAFETY: Resumes the woken User Thread through the unified handoff path.
                 unsafe {
                     user_runtime::apply_switch_plan_and_switch(resume_plan);
+                }
+
+                // Second return to `kernel_main` in phase 0 occurs when Ring 3 blocks inside
+                // `SYS_IPC_WAIT(cond=2, Completion)` on its pending `SYS_IPC_SEND`.
+                // Receive the message from `peer_dom` AND wake the Completion waiter via the
+                // production `wake_recv_completion_waiters` path!
+                if user_runtime::THREADS.thread_state(loaded.thread) != Ok(ThreadState::Blocked) {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp10 comp waiter not blocked");
+                }
+                emit_info(b"Wp10CompWaitBlocked");
+
+                let peer_lease2 = user_runtime::DOMAINS
+                    .lookup_lease(peer_dom, h_b)
+                    .unwrap_or_else(|_| {
+                        emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer lease2 failed")
+                    });
+                let peer_auth2 = EndpointAuth {
+                    domain: peer_dom,
+                    endpoint: ep_b,
+                    handle: h_b,
+                    cap: c_b,
+                    lease: &peer_lease2,
+                };
+                match user_runtime::IPC.receive(
+                    &user_runtime::DOMAINS,
+                    &user_runtime::REVOCATION,
+                    &user_runtime::COORD,
+                    &peer_auth2,
+                ) {
+                    Ok(Some(msg)) if msg.payload_bytes() == b"from-ring3" => {}
+                    _ => emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer recv failed"),
+                }
+                let _ = user_runtime::IPC.wake_recv_completion_waiters(
+                    ep_b,
+                    &user_runtime::THREADS,
+                    &user_runtime::SCHED,
+                );
+                let _ = user_runtime::DOMAINS.release_lease(
+                    &user_runtime::REVOCATION,
+                    peer_dom,
+                    peer_lease2,
+                );
+                if user_runtime::THREADS.thread_state(loaded.thread) != Ok(ThreadState::Ready) {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp10 comp waiter not woken to ready");
+                }
+                emit_info(b"Wp10CompWaitWoken");
+
+                let resume_plan2 = user_runtime::SCHED
+                    .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        emit_fatal_and_halt(EVENT_STAGE, b"wp10 resume plan2 failed")
+                    });
+                // SAFETY: Resumes the woken User Thread to observe Completed outcome and finish.
+                unsafe {
+                    user_runtime::apply_switch_plan_and_switch(resume_plan2);
                 }
             }
 

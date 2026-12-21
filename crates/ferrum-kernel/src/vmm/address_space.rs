@@ -127,7 +127,24 @@ pub struct AddressSpacePin {
     root_phys: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressSpaceRef {
+    pub vmm_id: u32,
+    pub slot_idx: u16,
+    pub generation: u32,
+    pub root_phys: u64,
+}
+
 impl AddressSpacePin {
+    pub const fn as_ref_descriptor(&self) -> AddressSpaceRef {
+        AddressSpaceRef {
+            vmm_id: self.vmm_id,
+            slot_idx: self.slot_idx,
+            generation: self.generation,
+            root_phys: self.root_phys,
+        }
+    }
+
     pub const fn vmm_id(&self) -> u32 {
         self.vmm_id
     }
@@ -1053,6 +1070,33 @@ impl VmmManager {
         write_required: bool,
     ) -> Result<UserCopyPin, VmmError> {
         let idx = self.validate_handle(handle)?;
+        self.pin_user_copy_range_inner(idx, start, len, write_required)
+    }
+
+    /// Variant for syscall execution using a Thread's [`AddressSpaceRef`] extracted
+    /// under `THREAD (55)` and immediately dropped before acquiring `VMM (10)`
+    /// (preserving `VMM (10) < THREAD (55)` lock order with zero global pin state).
+    pub fn pin_user_copy_range_by_ref(
+        &mut self,
+        as_ref: AddressSpaceRef,
+        start: u64,
+        len: usize,
+        write_required: bool,
+    ) -> Result<UserCopyPin, VmmError> {
+        if as_ref.vmm_id != self.vmm_id {
+            return Err(VmmError::ForeignHandle);
+        }
+        let idx = as_ref.slot_idx as usize;
+        if idx >= MAX_ADDRESS_SPACES
+            || self.spaces[idx].generation != as_ref.generation
+            || self.spaces[idx].root_frame.as_ref().map(|h| h.start_phys())
+                != Some(as_ref.root_phys)
+        {
+            return Err(VmmError::StaleHandle);
+        }
+        if self.spaces[idx].thread_refs == 0 {
+            return Err(VmmError::StaleHandle);
+        }
         self.pin_user_copy_range_inner(idx, start, len, write_required)
     }
 

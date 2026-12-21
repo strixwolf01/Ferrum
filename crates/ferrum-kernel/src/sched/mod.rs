@@ -587,6 +587,7 @@ impl Scheduler {
             if let Some(dl) = slot.deadline_ns
                 && now_ns >= dl
             {
+                wq.active_waiters -= 1;
                 wq.retire_slot(w_idx);
                 return Ok(WaitBlockResult::Immediate(WaitOutcome::TimedOut));
             }
@@ -695,17 +696,22 @@ impl Scheduler {
                     },
                     WaitOutcome::Woken,
                 )?;
+                // Outcome is durably preserved on the Thread; retire the slot immediately
+                // so bounded WaitQueue capacity is never leaked.
+                wq.active_waiters -= 1;
+                wq.retire_slot(w_idx);
+            } else {
+                wq.slots[w_idx].state = WaitState::Woken;
+                wq.active_waiters -= 1;
             }
-            wq.slots[w_idx].state = WaitState::Woken;
-            wq.active_waiters -= 1;
             Ok(true)
         })?
     }
 
     /// Wakes all `Waiting` waiters on `queue` (`WAIT_QUEUE -> THREAD -> SCHEDULER`),
-    /// transitioning any bound `Blocked` Thread to `Ready` before committing the `WaitSlot`.
-    /// Also wakes any bound `Blocked` Thread whose `WaitSlot` was previously transitioned
-    /// to `Woken` by lock-only `WaitQueue::wake_all()` (clearing `waiter_thread`).
+    /// transitioning any bound `Blocked` Thread to `Ready` and preserving `WaitOutcome::Woken`
+    /// BEFORE retiring the `WaitSlot`. Also wakes any bound `Blocked` Thread whose `WaitSlot`
+    /// was previously transitioned to `Woken` by lock-only `WaitQueue::wake_all()`.
     pub fn wake_all_waiters(
         &self,
         threads: &ThreadManager,
@@ -716,7 +722,7 @@ impl Scheduler {
             for idx in 0..wq.slots.len() {
                 match wq.slots[idx].state {
                     WaitState::Waiting => {
-                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread.take() {
+                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread {
                             self.wake_bound_thread_locked(
                                 threads,
                                 ThreadId {
@@ -725,13 +731,16 @@ impl Scheduler {
                                 },
                                 WaitOutcome::Woken,
                             )?;
+                            wq.active_waiters -= 1;
+                            wq.retire_slot(idx);
+                        } else {
+                            wq.slots[idx].state = WaitState::Woken;
+                            wq.active_waiters -= 1;
                         }
-                        wq.slots[idx].state = WaitState::Woken;
-                        wq.active_waiters -= 1;
                         woken += 1;
                     }
                     WaitState::Woken => {
-                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread.take() {
+                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread {
                             self.wake_bound_thread_locked(
                                 threads,
                                 ThreadId {
@@ -740,6 +749,7 @@ impl Scheduler {
                                 },
                                 WaitOutcome::Woken,
                             )?;
+                            wq.retire_slot(idx);
                             woken += 1;
                         }
                     }
@@ -751,7 +761,7 @@ impl Scheduler {
     }
 
     /// Cancels `token` (`Waiting -> Cancelled`) failure-atomically (`WAIT_QUEUE -> THREAD -> SCHEDULER`):
-    /// wakes any bound `Blocked` Thread BEFORE mutating the `WaitSlot`.
+    /// wakes any bound `Blocked` Thread (preserving `WaitOutcome::Cancelled`) BEFORE retiring the slot.
     pub fn cancel_waiter(
         &self,
         threads: &ThreadManager,
@@ -773,15 +783,19 @@ impl Scheduler {
                     },
                     WaitOutcome::Cancelled,
                 )?;
+                wq.active_waiters -= 1;
+                wq.retire_slot(w_idx);
+            } else {
+                wq.slots[w_idx].state = WaitState::Cancelled;
+                wq.active_waiters -= 1;
             }
-            wq.slots[w_idx].state = WaitState::Cancelled;
-            wq.active_waiters -= 1;
             Ok(())
         })?
     }
 
     /// Expires all `Waiting` waiters with `deadline_ns <= now_ns` (`Waiting -> TimedOut`)
-    /// failure-atomically: wakes each bound `Blocked` Thread BEFORE mutating its `WaitSlot`.
+    /// failure-atomically: wakes each bound `Blocked` Thread (preserving `WaitOutcome::TimedOut`)
+    /// BEFORE retiring its `WaitSlot`.
     pub fn expire_wait_deadlines(
         &self,
         threads: &ThreadManager,
@@ -804,9 +818,12 @@ impl Scheduler {
                             },
                             WaitOutcome::TimedOut,
                         )?;
+                        wq.active_waiters -= 1;
+                        wq.retire_slot(idx);
+                    } else {
+                        wq.slots[idx].state = WaitState::TimedOut;
+                        wq.active_waiters -= 1;
                     }
-                    wq.slots[idx].state = WaitState::TimedOut;
-                    wq.active_waiters -= 1;
                     expired += 1;
                 }
             }

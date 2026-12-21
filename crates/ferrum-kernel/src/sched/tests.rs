@@ -478,22 +478,27 @@ fn wp08_waitqueue_lost_wakeup_races_fifo_and_timeouts() {
     assert_eq!(threads.thread_state(t2), Ok(ThreadState::Blocked));
     assert_eq!(sched.current_thread(), Ok(None)); // Idle
 
-    // FIFO wake wakes t1 first.
+    // FIFO wake wakes t1 first, preserves outcome on Thread, and immediately retires slot.
     assert_eq!(sched.wake_one_waiter(&threads, &wq), Ok(true));
     assert_eq!(threads.thread_state(t1), Ok(ThreadState::Ready));
+    assert_eq!(threads.last_wait_outcome(t1), Ok(Some(WaitOutcome::Woken)));
     assert_eq!(threads.thread_state(t2), Ok(ThreadState::Blocked));
-    assert_eq!(wq.consume_outcome(tok1), Ok(Some(WaitOutcome::Woken)));
-    // Stale token rejected after consumption.
+    // Slot is already retired after bound wake; stale token is rejected.
     assert_eq!(wq.consume_outcome(tok1), Err(SyncError::StaleWaitToken));
 
-    // Expire deadline wakes t2 with TimedOut; cancel after timeout is rejected.
+    // Expire deadline wakes t2 with TimedOut, preserves outcome, and retires slot.
     assert_eq!(sched.expire_wait_deadlines(&threads, &wq, 1_000), Ok(1));
     assert_eq!(threads.thread_state(t2), Ok(ThreadState::Ready));
     assert_eq!(
-        sched.cancel_waiter(&threads, &wq, tok2),
-        Err(SchedError::Sync(SyncError::InvalidWaitTransition))
+        threads.last_wait_outcome(t2),
+        Ok(Some(WaitOutcome::TimedOut))
     );
-    assert_eq!(wq.consume_outcome(tok2), Ok(Some(WaitOutcome::TimedOut)));
+    // Cancel after timeout/retirement is rejected as StaleWaitToken.
+    assert_eq!(
+        sched.cancel_waiter(&threads, &wq, tok2),
+        Err(SchedError::Sync(SyncError::StaleWaitToken))
+    );
+    assert_eq!(wq.consume_outcome(tok2), Err(SyncError::StaleWaitToken));
 }
 
 #[test]
@@ -690,10 +695,11 @@ fn wp08_ownership_invariants_exit_lifecycle_and_failure_atomicity() {
     );
     assert_eq!(threads.thread_state(tw), Ok(ThreadState::Blocked));
     assert_eq!(wq2.poll_outcome(tok_w), Ok(None));
-    // Retry with `sched_ok` succeeds!
+    // Retry with `sched_ok` succeeds, preserves outcome on Thread, and retires slot!
     assert_eq!(sched_ok.wake_one_waiter(&threads, &wq2), Ok(true));
     assert_eq!(threads.thread_state(tw), Ok(ThreadState::Ready));
-    assert_eq!(wq2.consume_outcome(tok_w), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(threads.last_wait_outcome(tw), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(wq2.consume_outcome(tok_w), Err(SyncError::StaleWaitToken));
 }
 
 #[test]

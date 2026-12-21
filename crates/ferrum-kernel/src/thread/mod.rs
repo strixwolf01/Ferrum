@@ -503,6 +503,24 @@ impl ThreadManager {
         })?
     }
 
+    /// Extracts the copyable [`crate::vmm::AddressSpaceRef`] from a live User Thread's
+    /// owned `AddressSpacePin` under `THREAD (55)` and releases the lock immediately
+    /// so the caller can acquire `VMM (10)` in valid rank order (`VMM < THREAD`).
+    ///
+    /// The Thread retains sole ownership of the move-only `AddressSpacePin`.
+    pub fn user_address_space_ref(
+        &self,
+        id: ThreadId,
+    ) -> Result<Option<crate::vmm::AddressSpaceRef>, ThreadError> {
+        self.with_slots(|slots| {
+            let idx = Self::validate_slot(slots, id)?;
+            Ok(match &slots[idx].address_space {
+                ThreadAddressSpace::User(pin) => Some(pin.as_ref_descriptor()),
+                ThreadAddressSpace::KernelOnly => None,
+            })
+        })?
+    }
+
     /// Records `Exiting` and `exit_code` without reclaiming stack or external resources.
     pub fn request_exit(&self, id: ThreadId, exit_code: i32) -> Result<(), ThreadError> {
         self.with_slots(|slots| {

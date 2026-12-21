@@ -335,12 +335,15 @@ pub fn exec_ipc_poll_completion(
 }
 
 /// Executes `SYS_IPC_CANCEL` using the same Domain-scoped `UserCompletionTable` rules.
+#[allow(clippy::too_many_arguments)]
 pub fn exec_ipc_cancel(
     table: &UserCompletionTable,
     domains: &DomainManager,
     coord: &TransferCoordinator,
     revocation: &RevocationAuthority,
     ipc: &IpcManager,
+    threads: &crate::thread::ThreadManager,
+    sched: &crate::sched::Scheduler,
     caller_dom: ManagedDomainId,
     tok: &UserCompletionToken,
 ) -> Result<(), u64> {
@@ -352,6 +355,9 @@ pub fn exec_ipc_cancel(
     let res = ipc
         .cancel_submission(Some(domains), Some(coord), Some(revocation), internal)
         .map_err(completion::map_ipc_err);
+    if res.is_ok() {
+        let _ = ipc.wake_completion_waiters(internal, threads, sched);
+    }
     let _ = table.with_table(|t| t.release_op_lease(lease));
     res.map(|_| ())
 }

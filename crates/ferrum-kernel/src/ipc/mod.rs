@@ -2625,7 +2625,7 @@ impl IpcManager {
             let ch = match slot.lock.try_lock() {
                 Ok(g) => g,
                 Err(e) => {
-                    let _ = wq.cancel(tok);
+                    let _ = wq.cancel_and_retire(tok);
                     return Err(e.into());
                 }
             };
@@ -2644,14 +2644,14 @@ impl IpcManager {
                 }
                 Err(e) => {
                     drop(ch);
-                    let _ = wq.cancel(tok);
+                    let _ = wq.cancel_and_retire(tok);
                     return Err(e);
                 }
             }
         };
 
         if satisfied {
-            let _ = wq.cancel(tok);
+            let _ = wq.cancel_and_retire(tok);
             return Ok(IpcWaitResult::ConditionReady);
         }
 
@@ -2663,8 +2663,8 @@ impl IpcManager {
         }
     }
 
-    /// Wakes any Scheduler-bound `Blocked` waiters on the Completion WaitQueue
-    /// corresponding to `token`.
+    /// Wakes any Scheduler-bound `Blocked` waiters on the Completion and Writable
+    /// WaitQueues corresponding to `token` (and retires their WaitQueue slots safely).
     pub fn wake_completion_waiters(
         &self,
         token: crate::ipc::channel::CompletionToken,
@@ -2677,7 +2677,71 @@ impl IpcManager {
         if dir >= 2 {
             return Err(IpcError::StaleCompletion);
         }
-        Ok(sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?)
+        let mut woken = sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?;
+        woken += sched.wake_all_waiters(threads, &slot.waiters.writable[dir])?;
+        Ok(woken)
+    }
+
+    /// Wakes Scheduler-bound `Blocked` waiters on a Channel's Writable and Completion
+    /// queues for the peer's receive direction (called after `receive` completes).
+    pub fn wake_recv_completion_waiters(
+        &self,
+        ep: EndpointId,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+    ) -> Result<usize, IpcError> {
+        self.require_init()?;
+        let slot = self.channel_slot(ep.channel_slot)?;
+        let dir = ep.side.recv_dir();
+        let mut woken = sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?;
+        woken += sched.wake_all_waiters(threads, &slot.waiters.writable[dir])?;
+        Ok(woken)
+    }
+
+    /// Expires queued messages whose monotonic `deadline_ns <= now_ns` as `TimedOut`
+    /// and wakes all Scheduler-bound `Blocked` waiters on affected directions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expire_deadlines_waking(
+        &self,
+        domains: Option<&DomainManager>,
+        coord: Option<&TransferCoordinator>,
+        revocation: Option<&RevocationAuthority>,
+        channel_id: ChannelId,
+        now_ns: u64,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+    ) -> Result<usize, IpcError> {
+        let expired = self.expire_deadlines(domains, coord, revocation, channel_id, now_ns)?;
+        if expired > 0 {
+            let slot = self.channel_slot(channel_id.slot_idx)?;
+            for dir in 0..2 {
+                let _ = sched.wake_all_waiters(threads, &slot.waiters.writable[dir]);
+                let _ = sched.wake_all_waiters(threads, &slot.waiters.completion[dir]);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Closes an Endpoint and wakes all Scheduler-bound `Blocked` waiters on every
+    /// direction queue (`Readable`, `Writable`, `Completion`) so no Thread is stranded.
+    pub fn close_endpoint_waking(
+        &self,
+        domains: Option<&DomainManager>,
+        coord: Option<&TransferCoordinator>,
+        revocation: Option<&RevocationAuthority>,
+        ep: EndpointId,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+    ) -> Result<ChannelLifecycleState, IpcError> {
+        let state = self.close_endpoint(domains, coord, revocation, ep)?;
+        if let Ok(slot) = self.channel_slot(ep.channel_slot) {
+            for dir in 0..2 {
+                let _ = sched.wake_all_waiters(threads, &slot.waiters.readable[dir]);
+                let _ = sched.wake_all_waiters(threads, &slot.waiters.writable[dir]);
+                let _ = sched.wake_all_waiters(threads, &slot.waiters.completion[dir]);
+            }
+        }
+        Ok(state)
     }
 
     /// Closes an Endpoint idempotently, transitioning the Channel to `Closing` -> `Closed`
