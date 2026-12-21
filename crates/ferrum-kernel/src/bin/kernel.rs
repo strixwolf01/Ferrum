@@ -127,6 +127,15 @@ pub extern "C" fn ferrum_exception_dispatch(
             emit_info(&msg[..pos]);
             #[cfg(feature = "test-wp10-user")]
             {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut detail = *b"uf cr2=0000000000000000 rip=0000000000000000";
+                let cr2_v = read_cr2();
+                let rip_v = frame.rip;
+                for i in 0..16 {
+                    detail[7 + i] = HEX[((cr2_v >> ((15 - i) * 4)) & 0xf) as usize];
+                    detail[28 + i] = HEX[((rip_v >> ((15 - i) * 4)) & 0xf) as usize];
+                }
+                emit_info(&detail);
                 if wp10_user_state::ACTIVE.load(Ordering::Acquire) {
                     let tid = wp10_user_state::active_thread();
                     let _ = wp10_user_state::THREADS.request_exit(tid, -1);
