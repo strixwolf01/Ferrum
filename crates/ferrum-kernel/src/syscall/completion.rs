@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::cap::HandleToken;
 use crate::domain::{DomainManager, MAX_DOMAINS, ManagedDomainId};
@@ -21,7 +21,6 @@ use super::abi::{
 
 pub const MAX_USER_COMPLETION_ENTRIES: usize = 128;
 pub const MAX_PENDING_RECV_DELIVERIES: usize = 8;
-const MAX_ACTIVE_OPS_PER_ENTRY: u16 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionEntryState {
@@ -35,6 +34,9 @@ pub enum CompletionEntryState {
 struct CompletionEntry {
     state: CompletionEntryState,
     active_ops: u16,
+    /// Bitmask of currently active logical leases (`bit k == 1` iff lease `k` is live).
+    /// Invariant: `active_ops == active_lease_mask.count_ones() as u16`.
+    active_lease_mask: u32,
     consume_claimed: bool,
     consume_retry_pending: bool,
     copy_out_pending: bool,
@@ -50,6 +52,7 @@ impl CompletionEntry {
         Self {
             state: CompletionEntryState::Empty,
             active_ops: 0,
+            active_lease_mask: 0,
             consume_claimed: false,
             consume_retry_pending: false,
             copy_out_pending: false,
@@ -63,6 +66,24 @@ impl CompletionEntry {
             internal_token: None,
         }
     }
+
+    fn alloc_lease_bit(&mut self) -> Result<u8, u64> {
+        let free = !self.active_lease_mask;
+        if free == 0 {
+            return Err(ERR_CAPACITY_EXCEEDED);
+        }
+        let bit = free.trailing_zeros() as u8;
+        self.active_lease_mask |= 1u32 << bit;
+        self.active_ops = self.active_lease_mask.count_ones() as u16;
+        Ok(bit)
+    }
+
+    fn release_lease_bit(&mut self, bit: u8) {
+        if bit < 32 {
+            self.active_lease_mask &= !(1u32 << bit);
+            self.active_ops = self.active_lease_mask.count_ones() as u16;
+        }
+    }
 }
 
 /// Logical operation/reservation lease handle referencing one `UserCompletionTable` slot.
@@ -71,6 +92,7 @@ pub struct CompletionLeaseToken {
     pub slot_idx: usize,
     pub token_lo: u64,
     pub token_hi: u64,
+    pub lease_bit: u8,
     pub internal_token: Option<CompletionToken>,
 }
 
@@ -135,6 +157,7 @@ impl UserCompletionTableInner {
         self.entries[idx] = CompletionEntry {
             state: CompletionEntryState::Reserved,
             active_ops: 1,
+            active_lease_mask: 1u32 << 0,
             consume_claimed: false,
             consume_retry_pending: false,
             copy_out_pending: false,
@@ -148,6 +171,7 @@ impl UserCompletionTableInner {
             slot_idx: idx,
             token_lo,
             token_hi,
+            lease_bit: 0,
             internal_token: None,
         })
     }
@@ -165,7 +189,7 @@ impl UserCompletionTableInner {
         e.internal_token = None;
         e.copy_out_pending = false;
         e.request_cookie = 0;
-        e.active_ops = e.active_ops.saturating_sub(1);
+        e.release_lease_bit(lease.lease_bit);
         if e.active_ops == 0 && !e.consume_retry_pending {
             *e = CompletionEntry::empty();
         }
@@ -225,7 +249,7 @@ impl UserCompletionTableInner {
                 e.copy_out_pending = true;
             }
         }
-        e.active_ops = e.active_ops.saturating_sub(1);
+        e.release_lease_bit(lease.lease_bit);
         if e.state == CompletionEntryState::Retiring
             && e.active_ops == 0
             && !e.consume_retry_pending
@@ -257,15 +281,12 @@ impl UserCompletionTableInner {
             return Err(ERR_STALE_COMPLETION);
         };
         let e = &mut self.entries[idx];
-        let next_ops = e.active_ops.checked_add(1).ok_or(ERR_CAPACITY_EXCEEDED)?;
-        if next_ops > MAX_ACTIVE_OPS_PER_ENTRY {
-            return Err(ERR_CAPACITY_EXCEEDED);
-        }
-        e.active_ops = next_ops;
+        let lease_bit = e.alloc_lease_bit()?;
         let lease = CompletionLeaseToken {
             slot_idx: idx,
             token_lo: e.token_lo,
             token_hi: e.token_hi,
+            lease_bit,
             internal_token: e.internal_token,
         };
         let tok = UserCompletionToken {
@@ -296,15 +317,12 @@ impl UserCompletionTableInner {
         if e.issuing_domain != caller_dom {
             return Err(ERR_DOMAIN_MISMATCH);
         }
-        let next_ops = e.active_ops.checked_add(1).ok_or(ERR_CAPACITY_EXCEEDED)?;
-        if next_ops > MAX_ACTIVE_OPS_PER_ENTRY {
-            return Err(ERR_CAPACITY_EXCEEDED);
-        }
-        e.active_ops = next_ops;
+        let lease_bit = e.alloc_lease_bit()?;
         Ok(CompletionLeaseToken {
             slot_idx: idx,
             token_lo: e.token_lo,
             token_hi: e.token_hi,
+            lease_bit,
             internal_token: e.internal_token,
         })
     }
@@ -347,7 +365,7 @@ impl UserCompletionTableInner {
             e.consume_retry_pending = false;
             e.internal_token = None;
         }
-        e.active_ops = e.active_ops.saturating_sub(1);
+        e.release_lease_bit(lease.lease_bit);
         if e.state == CompletionEntryState::Retiring
             && e.active_ops == 0
             && !e.consume_retry_pending
@@ -364,7 +382,7 @@ impl UserCompletionTableInner {
         if e.token_lo != lease.token_lo || e.token_hi != lease.token_hi {
             return;
         }
-        e.active_ops = e.active_ops.saturating_sub(1);
+        e.release_lease_bit(lease.lease_bit);
         if e.state == CompletionEntryState::Retiring
             && e.active_ops == 0
             && !e.consume_retry_pending
@@ -417,12 +435,13 @@ impl UserCompletionTableInner {
                 && e.consume_retry_pending
                 && e.active_ops == 0
                 && dom.is_none_or(|d| e.issuing_domain == d)
+                && let Ok(lease_bit) = e.alloc_lease_bit()
             {
-                e.active_ops = 1;
                 out[n] = Some(CompletionLeaseToken {
                     slot_idx: idx,
                     token_lo: e.token_lo,
                     token_hi: e.token_hi,
+                    lease_bit,
                     internal_token: e.internal_token,
                 });
                 n += 1;
@@ -450,12 +469,29 @@ impl Default for UserCompletionTableInner {
     }
 }
 
+/// Lock-free, identity-checked, exactly-once deferred operation-lease release cell.
+/// Keyed by `(token_lo, token_hi)` and per-lease bitmask `mask`, so:
+/// - Releasing the same logical `CompletionLeaseToken` twice ORs the same bit (idempotent).
+/// - A deferred release can never decrement an unrelated lease or survive slot reuse.
+struct PendingOpReleaseCell {
+    token_lo: AtomicU64,
+    token_hi: AtomicU64,
+    mask: AtomicU32,
+}
+
+impl PendingOpReleaseCell {
+    const fn empty() -> Self {
+        Self {
+            token_lo: AtomicU64::new(0),
+            token_hi: AtomicU64::new(0),
+            mask: AtomicU32::new(0),
+        }
+    }
+}
+
 pub struct UserCompletionTable {
     inner: TaskLock<UserCompletionTableInner>,
-    /// Lock-free count of deferred `release_op_lease` calls per slot when `try_lock()` fails.
-    /// Because a slot with `active_ops > 0` cannot be reused until `active_ops == 0`,
-    /// this counter is ABA-free and drained on every subsequent lock acquisition.
-    pending_op_releases: [AtomicU16; MAX_USER_COMPLETION_ENTRIES],
+    pending_op_releases: [PendingOpReleaseCell; MAX_USER_COMPLETION_ENTRIES],
     #[cfg(test)]
     force_lock_fail: AtomicUsize,
 }
@@ -464,7 +500,8 @@ impl UserCompletionTable {
     pub const fn new() -> Self {
         Self {
             inner: TaskLock::new(LockRank::DOMAIN_MGR, UserCompletionTableInner::new()),
-            pending_op_releases: [const { AtomicU16::new(0) }; MAX_USER_COMPLETION_ENTRIES],
+            pending_op_releases: [const { PendingOpReleaseCell::empty() };
+                MAX_USER_COMPLETION_ENTRIES],
             #[cfg(test)]
             force_lock_fail: AtomicUsize::new(0),
         }
@@ -472,10 +509,17 @@ impl UserCompletionTable {
 
     fn drain_pending_releases(&self, guard: &mut UserCompletionTableInner) {
         for idx in 0..MAX_USER_COMPLETION_ENTRIES {
-            let n = self.pending_op_releases[idx].swap(0, Ordering::AcqRel);
-            if n > 0 {
-                let e = &mut guard.entries[idx];
-                e.active_ops = e.active_ops.saturating_sub(n);
+            let cell = &self.pending_op_releases[idx];
+            let mask = cell.mask.swap(0, Ordering::AcqRel);
+            if mask == 0 {
+                continue;
+            }
+            let p_lo = cell.token_lo.load(Ordering::Acquire);
+            let p_hi = cell.token_hi.load(Ordering::Acquire);
+            let e = &mut guard.entries[idx];
+            if e.token_lo == p_lo && e.token_hi == p_hi {
+                e.active_lease_mask &= !mask;
+                e.active_ops = e.active_lease_mask.count_ones() as u16;
                 if e.state == CompletionEntryState::Retiring
                     && e.active_ops == 0
                     && !e.consume_retry_pending
@@ -515,10 +559,11 @@ impl UserCompletionTable {
     }
 
     /// Releases an operation lease immediately under lock; if `try_lock()` fails,
-    /// durably records the release in `pending_op_releases` (drained on the next lock
-    /// acquisition) and returns `Err(ERR_INTERNAL)` so the failure is never hidden.
+    /// records the exact `(token_lo, token_hi, lease_bit)` in `pending_op_releases`
+    /// (strictly idempotent / exactly-once, drained on the next lock acquisition)
+    /// and returns `Err(ERR_INTERNAL)` so the failure is never hidden.
     pub fn release_op_lease_or_defer(&self, lease: CompletionLeaseToken) -> Result<(), u64> {
-        if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES {
+        if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES || lease.lease_bit >= 32 {
             return Err(ERR_INTERNAL);
         }
         match self.try_lock_inner() {
@@ -527,10 +572,19 @@ impl UserCompletionTable {
                 Ok(())
             }
             Err(e) => {
-                self.pending_op_releases[lease.slot_idx].fetch_add(1, Ordering::AcqRel);
+                let cell = &self.pending_op_releases[lease.slot_idx];
+                cell.token_lo.store(lease.token_lo, Ordering::Release);
+                cell.token_hi.store(lease.token_hi, Ordering::Release);
+                cell.mask
+                    .fetch_or(1u32 << lease.lease_bit, Ordering::AcqRel);
                 Err(e)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_release_mask_for_test(&self, idx: usize) -> u32 {
+        self.pending_op_releases[idx].mask.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

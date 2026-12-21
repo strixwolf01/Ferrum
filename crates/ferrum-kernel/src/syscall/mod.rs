@@ -265,6 +265,17 @@ pub fn exec_diag_write(
     }
 }
 
+/// Explicit error precedence helper: primary operation error > deferred lease-release error.
+/// When `primary` is `Ok(v)` and `rel` is `Err(e)`, surfaces `Err(e)` so release failures
+/// are never silently discarded.
+#[inline]
+fn finish_with_lease_release<T>(primary: Result<T, u64>, rel: Result<(), u64>) -> Result<T, u64> {
+    match primary {
+        Ok(v) => rel.map(|()| v),
+        Err(e) => Err(e),
+    }
+}
+
 /// Executes `SYS_IPC_POLL_COMPLETION` with copy-out-before-consume semantics.
 pub fn exec_ipc_poll_completion(
     table: &UserCompletionTable,
@@ -279,19 +290,19 @@ pub fn exec_ipc_poll_completion(
     }
     let lease = table.with_table(|t| t.resolve_and_lease(caller_dom, tok))??;
     let Some(internal) = lease.internal_token else {
-        let _ = table.with_table(|t| t.release_op_lease(lease));
-        return Err(ERR_STALE_COMPLETION);
+        let rel_res = table.release_op_lease_or_defer(lease);
+        return finish_with_lease_release(Err(ERR_STALE_COMPLETION), rel_res);
     };
     let polled = match ipc.poll_completion(internal) {
         Ok(p) => p,
         Err(e) => {
-            let _ = table.with_table(|t| t.release_op_lease(lease));
-            return Err(completion::map_ipc_err(e));
+            let rel_res = table.release_op_lease_or_defer(lease);
+            return finish_with_lease_release(Err(completion::map_ipc_err(e)), rel_res);
         }
     };
     let Some(outcome) = polled else {
-        let _ = table.with_table(|t| t.release_op_lease(lease));
-        return Ok(0);
+        let rel_res = table.release_op_lease_or_defer(lease);
+        return finish_with_lease_release(Ok(0), rel_res);
     };
 
     let out = UserCompletionOutcome {
@@ -302,18 +313,18 @@ pub fn exec_ipc_poll_completion(
     };
     // Copy out BEFORE consuming so a copy-out fault never loses a terminal completion.
     if let Err(err) = write_outcome(&out) {
-        let _ = table.with_table(|t| t.release_op_lease(lease));
-        return Err(err);
+        let rel_res = table.release_op_lease_or_defer(lease);
+        return finish_with_lease_release(Err(err), rel_res);
     }
     if (flags & IPC_POLL_FLAG_CONSUME) == 0 {
-        let _ = table.with_table(|t| t.release_op_lease(lease));
-        return Ok(1);
+        let rel_res = table.release_op_lease_or_defer(lease);
+        return finish_with_lease_release(Ok(1), rel_res);
     }
     let claimed_internal = match table.with_table(|t| t.claim_consume(&lease)) {
         Ok(Ok(it)) => it,
         Ok(Err(e)) | Err(e) => {
-            let _ = table.with_table(|t| t.release_op_lease(lease));
-            return Err(e);
+            let rel_res = table.release_op_lease_or_defer(lease);
+            return finish_with_lease_release(Err(e), rel_res);
         }
     };
     match ipc.consume_completion(claimed_internal) {
@@ -349,8 +360,8 @@ pub fn exec_ipc_cancel(
 ) -> Result<(), u64> {
     let lease = table.with_table(|t| t.resolve_and_lease(caller_dom, tok))??;
     let Some(internal) = lease.internal_token else {
-        let _ = table.release_op_lease_or_defer(lease);
-        return Err(ERR_STALE_COMPLETION);
+        let rel_res = table.release_op_lease_or_defer(lease);
+        return finish_with_lease_release(Err(ERR_STALE_COMPLETION), rel_res);
     };
     let res = ipc
         .cancel_submission(Some(domains), Some(coord), Some(revocation), internal)
@@ -363,9 +374,7 @@ pub fn exec_ipc_cancel(
         Ok(())
     };
     let rel_res = table.release_op_lease_or_defer(lease);
-    res?;
-    wake_res?;
-    rel_res
+    finish_with_lease_release(res.and(wake_res), rel_res)
 }
 
 /// Helper to build a WP-09 `EndpointAuth` from unpacked user Handle+Cap scalars.

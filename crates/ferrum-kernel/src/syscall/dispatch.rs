@@ -637,15 +637,27 @@ fn exec_sys_ipc_wait(
             Ok(Err(e)) | Err(e) => return SyscallOutcome::err(e),
         };
         let Some(internal) = lease.internal_token else {
-            let _ = mgrs.completions.with_table(|t| t.release_op_lease(lease));
+            let rel_res = mgrs.completions.release_op_lease_or_defer(lease);
+            if let Err(_e) = rel_res {
+                // Primary error (ERR_STALE_COMPLETION) takes precedence; release is deferred.
+            }
             return SyscallOutcome::err(ERR_STALE_COMPLETION);
         };
         // Fast-path: if the completion is already terminal, avoid blocking.
         let polled = mgrs.ipc.poll_completion(internal);
-        let _ = mgrs.completions.with_table(|t| t.release_op_lease(lease));
+        let rel_res = mgrs.completions.release_op_lease_or_defer(lease);
         match polled {
-            Ok(Some(_)) => return SyscallOutcome::ok(1),
-            Ok(None) => {}
+            Ok(Some(_)) => {
+                if let Err(e) = rel_res {
+                    return SyscallOutcome::err(e);
+                }
+                return SyscallOutcome::ok(1);
+            }
+            Ok(None) => {
+                if let Err(e) = rel_res {
+                    return SyscallOutcome::err(e);
+                }
+            }
             Err(e) => return SyscallOutcome::err(map_ipc_err(e)),
         }
         (IPC_RIGHT_WRITE, tok.token_lo)

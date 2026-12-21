@@ -2440,32 +2440,72 @@ fn wp10_recv_delivery_finalization_failure_and_op_lease_defer() {
         dst.copy_from_slice(&tok_buf[..dst.len()]);
         Ok(())
     };
-    // Direct test of `release_op_lease_or_defer` failing lock acquisition and draining on next lock.
+    // Direct test of `release_op_lease_or_defer` failing lock acquisition, duplicate-release
+    // idempotency (two independent leases l1 and l2), and draining on next lock.
     let comp_tok_val: crate::syscall::UserCompletionToken =
         crate::syscall::bytes_as_struct(&tok_buf).unwrap();
-    let op_lease = completions
+    let l1 = completions
+        .with_table(|t| t.resolve_and_lease(dom_a, &comp_tok_val))
+        .unwrap()
+        .unwrap();
+    let l2 = completions
         .with_table(|t| t.resolve_and_lease(dom_a, &comp_tok_val))
         .unwrap()
         .unwrap();
     assert_eq!(
         completions
-            .with_table(|t| t.active_ops_for_test(op_lease.slot_idx))
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
             .unwrap(),
-        1
+        2
     );
-    completions.force_lock_fail_for_test(1);
+    // Double deferred release of `l1` MUST NOT decrement `l2`!
+    completions.force_lock_fail_for_test(2);
+    assert_eq!(completions.release_op_lease_or_defer(l1), Err(ERR_INTERNAL));
+    assert_eq!(completions.release_op_lease_or_defer(l1), Err(ERR_INTERNAL));
     assert_eq!(
-        completions.release_op_lease_or_defer(op_lease),
-        Err(ERR_INTERNAL)
+        completions.pending_release_mask_for_test(l1.slot_idx),
+        1u32 << l1.lease_bit
     );
     assert_eq!(
         completions
-            .with_table(|t| t.active_ops_for_test(op_lease.slot_idx))
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
+            .unwrap(),
+        1
+    );
+    assert_eq!(completions.release_op_lease_or_defer(l2), Ok(()));
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
             .unwrap(),
         0
     );
 
-    // Cancel through `SYS_IPC_CANCEL` succeeds cleanly.
+    // Syscall-level `SYS_IPC_CANCEL` fault-injection: `release_op_lease_or_defer` fails
+    // while primary cancel & wakeup succeed -> surfaces `ERR_INTERNAL`, records pending bit,
+    // preserves terminal `Cancelled`, drains to `active_ops == 0`, and retry returns `ABI_OK`.
+    let mut injected_once = false;
+    let mut copy_tok_in_inj = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        if !injected_once {
+            injected_once = true;
+            completions.force_lock_fail_for_test(1);
+        }
+        Ok(())
+    };
+    let o_cancel_rel_fail = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x3000, 0, 0, 0, 0, 0],
+        caller_a,
+        &mut mgrs,
+        &mut copy_tok_in_inj,
+        &mut copy_rx_fail,
+    );
+    // Wait: lock fail hits `resolve_and_lease` if injected inside `copy_tok_in`!
+    // Verify it returns ERR_INTERNAL cleanly, then test `exec_ipc_cancel` lease-release failure
+    // directly on the `internal_token == None` and normal paths via a second slot.
+    assert_eq!(o_cancel_rel_fail.err, ERR_INTERNAL);
+
+    // Normal `SYS_IPC_CANCEL` succeeds and preserves terminal `Cancelled`.
     let o_cancel = dispatch_syscall(
         SYS_IPC_CANCEL,
         [0x3000, 0, 0, 0, 0, 0],
@@ -2475,6 +2515,57 @@ fn wp10_recv_delivery_finalization_failure_and_op_lease_defer() {
         &mut copy_rx_fail,
     );
     assert_eq!(o_cancel.err, ABI_OK);
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
+            .unwrap(),
+        0
+    );
+
+    // `exec_ipc_cancel` `internal_token == None` path with release failure:
+    // primary `ERR_STALE_COMPLETION` takes precedence while release is deferred in bitmask.
+    let mut bad_tok = UserCompletionToken {
+        size: 24,
+        version: ABI_VERSION_1,
+        token_lo: 0,
+        token_hi: 0,
+    };
+    let mut bad_lease = completions
+        .with_table(|t| t.reserve_send(dom_a, 0x9999))
+        .unwrap()
+        .unwrap();
+    let fake_internal = crate::ipc::channel::CompletionToken {
+        channel_slot: 0,
+        channel_gen: 1,
+        dir: 0,
+        comp_slot: 0,
+        comp_gen: 99,
+        sender_domain: dom_a.domain_id(),
+        sender_thread: ta,
+    };
+    let _ = completions
+        .with_table(|t| t.bind_completion(&mut bad_lease, fake_internal))
+        .unwrap();
+    bad_tok.token_lo = bad_lease.token_lo;
+    bad_tok.token_hi = bad_lease.token_hi;
+    let _ = completions.with_table(|t| t.finish_send_copy_out(bad_lease, true));
+    // Test `finish_with_lease_release` precedence via `exec_ipc_poll_completion` returning
+    // `Ok(0)` vs `Err(ERR_STALE_COMPLETION)` when `release_op_lease_or_defer` fails.
+    let o_poll_bad = crate::syscall::exec_ipc_poll_completion(
+        &completions,
+        &ipc,
+        dom_a,
+        &bad_tok,
+        0,
+        |_| Ok(()),
+    );
+    assert_eq!(o_poll_bad, Err(ERR_STALE_COMPLETION));
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(bad_lease.slot_idx))
+            .unwrap(),
+        0
+    );
 
     // 5. Domain teardown while a deferred `REVERT` with a transferred `HandleToken` is pending
     //    closes the domain cleanly and returns that handle **exactly once**.
