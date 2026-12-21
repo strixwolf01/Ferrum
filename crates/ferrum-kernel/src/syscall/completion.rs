@@ -4,7 +4,7 @@
 //! (`WP-10-DESIGN.md` §7.2, §11).
 
 #[cfg(test)]
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::cap::HandleToken;
@@ -461,6 +461,13 @@ impl UserCompletionTableInner {
     pub fn consume_retry_pending_for_test(&self, idx: usize) -> bool {
         self.entries[idx].consume_retry_pending
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear_internal_token_for_test(&mut self, idx: usize) {
+        if idx < MAX_USER_COMPLETION_ENTRIES {
+            self.entries[idx].internal_token = None;
+        }
+    }
 }
 
 impl Default for UserCompletionTableInner {
@@ -502,6 +509,10 @@ pub struct UserCompletionTable {
     pending_op_releases: [PendingOpReleaseCell; MAX_USER_COMPLETION_ENTRIES],
     #[cfg(test)]
     force_lock_fail: AtomicUsize,
+    #[cfg(test)]
+    force_release_fail: AtomicBool,
+    #[cfg(test)]
+    force_finish_consume_fail: AtomicBool,
 }
 
 impl UserCompletionTable {
@@ -512,6 +523,10 @@ impl UserCompletionTable {
                 MAX_USER_COMPLETION_ENTRIES],
             #[cfg(test)]
             force_lock_fail: AtomicUsize::new(0),
+            #[cfg(test)]
+            force_release_fail: AtomicBool::new(false),
+            #[cfg(test)]
+            force_finish_consume_fail: AtomicBool::new(false),
         }
     }
 
@@ -585,7 +600,15 @@ impl UserCompletionTable {
         if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES || lease.lease_bit >= 32 {
             return Err(ERR_INTERNAL);
         }
-        match self.try_lock_inner() {
+        #[cfg(test)]
+        let lock_res = if self.force_release_fail.swap(false, Ordering::AcqRel) {
+            Err(ERR_INTERNAL)
+        } else {
+            self.try_lock_inner()
+        };
+        #[cfg(not(test))]
+        let lock_res = self.try_lock_inner();
+        match lock_res {
             Ok(mut guard) => {
                 guard.release_op_lease(lease);
                 Ok(())
@@ -613,7 +636,15 @@ impl UserCompletionTable {
         if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES || lease.lease_bit >= 32 {
             return Err(ERR_INTERNAL);
         }
-        match self.try_lock_inner() {
+        #[cfg(test)]
+        let lock_res = if self.force_finish_consume_fail.swap(false, Ordering::AcqRel) {
+            Err(ERR_INTERNAL)
+        } else {
+            self.try_lock_inner()
+        };
+        #[cfg(not(test))]
+        let lock_res = self.try_lock_inner();
+        match lock_res {
             Ok(mut guard) => {
                 guard.finish_consume(lease, retryable_failure);
                 Ok(())
@@ -635,6 +666,17 @@ impl UserCompletionTable {
                 Err(e)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_release_fail_once_for_test(&self) {
+        self.force_release_fail.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_finish_consume_fail_once_for_test(&self) {
+        self.force_finish_consume_fail
+            .store(true, Ordering::Release);
     }
 
     #[cfg(test)]

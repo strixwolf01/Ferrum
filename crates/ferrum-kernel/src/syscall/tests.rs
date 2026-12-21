@@ -2797,37 +2797,135 @@ fn wp10_completion_consume_finalization_and_wait_stale_token() {
         ABI_OK
     );
 
-    // 1. `SYS_IPC_POLL_COMPLETION` with `IPC_POLL_FLAG_CONSUME`: inject lock failure on
-    //    `finish_consume_or_defer` right after `write_outcome` succeeds -> surfaces `ERR_INTERNAL`,
-    //    records deferred `CONSUME_FIN_DONE`, and replays to `Empty` with `active_ops == 0`.
-    let mut injected = false;
-    let mut copy_out_inj = |_addr: u64, src: &[u8]| {
-        out_buf.copy_from_slice(src);
-        if !injected {
-            injected = true;
-            completions.force_lock_fail_for_test(1);
-        }
-        Ok(())
-    };
+    // 1. REAL SYSCALL-LEVEL `SYS_IPC_POLL_COMPLETION` (`IPC_POLL_FLAG_CONSUME`):
+    //    `resolve_and_lease`, `write_outcome`, `claim_consume`, AND `ipc.consume_completion`
+    //    ALL succeed, and ONLY `finish_consume_or_defer` fails its lock acquisition!
+    completions.force_finish_consume_fail_once_for_test();
     let o_poll = dispatch_syscall(
         SYS_IPC_POLL_COMPLETION,
         [0x3000, 0x4000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
         caller_a,
         &mut mgrs,
         &mut copy_tok_in,
-        &mut copy_out_inj,
+        &mut copy_out_ok,
     );
-    // Lock failure hits `claim_consume` first -> releases lease cleanly and returns ERR_INTERNAL.
     assert_eq!(o_poll.err, ERR_INTERNAL);
+    assert_ne!(completions.pending_release_mask_for_test(0), 0);
+    assert_eq!(completions.pending_consume_fin_for_test(0), 1); // CONSUME_FIN_DONE
+    // Next table lock acquisition replays `CONSUME_FIN_DONE` and retires slot 0 to Empty.
+    assert_eq!(
+        completions
+            .with_table(|t| t.entry_state_for_test(0))
+            .unwrap(),
+        CompletionEntryState::Empty
+    );
     assert_eq!(
         completions
             .with_table(|t| t.active_ops_for_test(0))
             .unwrap(),
         0
     );
+    assert_eq!(completions.pending_release_mask_for_test(0), 0);
+    assert_eq!(completions.pending_consume_fin_for_test(0), 0);
 
-    // Direct `finish_consume_or_defer` with `retryable = false` (DONE) AND `retryable = true` (RETRY):
-    let tok_val: UserCompletionToken = bytes_as_struct(&tok_buf).unwrap();
+    // 2. REAL SYSCALL-LEVEL `SYS_IPC_WAIT` (`cond = 2`, Completion) with `internal_token == None`
+    //    and forced `release_op_lease_or_defer` lock failure:
+    //    primary `ERR_STALE_COMPLETION` takes precedence, deferred release obligation is
+    //    recorded, and replay clears `active_ops` to 0 cleanly.
+    let mut stale_lease = completions
+        .with_table(|t| t.reserve_send(dom_a, 0x5555))
+        .unwrap()
+        .unwrap();
+    let dummy_internal = crate::ipc::channel::CompletionToken {
+        channel_slot: 0,
+        channel_gen: 1,
+        dir: 0,
+        comp_slot: 0,
+        comp_gen: 1,
+        sender_domain: dom_a.domain_id(),
+        sender_thread: ta,
+    };
+    let _ = completions
+        .with_table(|t| t.bind_completion(&mut stale_lease, dummy_internal))
+        .unwrap();
+    let _ = completions.with_table(|t| t.finish_send_copy_out(stale_lease, true));
+    let _ = completions.with_table(|t| t.clear_internal_token_for_test(stale_lease.slot_idx));
+    let stale_pub_tok = UserCompletionToken {
+        size: 24,
+        version: ABI_VERSION_1,
+        token_lo: stale_lease.token_lo,
+        token_hi: stale_lease.token_hi,
+    };
+    let stale_bytes = struct_as_bytes(&stale_pub_tok);
+    let mut copy_stale_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&stale_bytes[..dst.len()]);
+        Ok(())
+    };
+    completions.force_release_fail_once_for_test();
+    let o_wait_stale = dispatch_syscall(
+        crate::syscall::SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2, // Completion
+            0x3000,
+            0,
+            0,
+        ],
+        caller_a,
+        &mut mgrs,
+        &mut copy_stale_in,
+        &mut copy_out_ok,
+    );
+    assert_eq!(o_wait_stale.err, crate::syscall::ERR_STALE_COMPLETION);
+    assert_ne!(
+        completions.pending_release_mask_for_test(stale_lease.slot_idx),
+        0
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(stale_lease.slot_idx))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        completions.pending_release_mask_for_test(stale_lease.slot_idx),
+        0
+    );
+
+    // 3. Direct helper-level `finish_consume_or_defer` coverage for retryable (RETRY) vs terminal
+    //    (DONE) finalization, duplicate idempotency across concurrent leases l1/l2:
+    let mut req2 = req;
+    req2.request_cookie = 0x99;
+    let req2_bytes = struct_as_bytes(&req2);
+    let mut copy_req2_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req2_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut tok2_buf = [0u8; 24];
+    let o_send2 = {
+        let mut copy_tok2_out = |_addr: u64, src: &[u8]| {
+            tok2_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs,
+            &mut copy_req2_in,
+            &mut copy_tok2_out,
+        )
+    };
+    assert_eq!(o_send2.err, ABI_OK);
+    let tok_val: UserCompletionToken = bytes_as_struct(&tok2_buf).unwrap();
     let l1 = completions
         .with_table(|t| t.resolve_and_lease(dom_a, &tok_val))
         .unwrap()
@@ -2892,27 +2990,28 @@ fn wp10_completion_consume_finalization_and_wait_stale_token() {
 
     // 2. Slot reuse: stale deferred `PendingOpReleaseCell` with mismatched `(token_lo, token_hi)`
     //    MUST NOT decrement a new completion entry allocated in the same slot.
+    let reused_slot = l1.slot_idx;
     let new_lease = completions
         .with_table(|t| t.reserve_send(dom_a, 0x7777))
         .unwrap()
         .unwrap();
-    assert_eq!(new_lease.slot_idx, 0);
+    assert_eq!(new_lease.slot_idx, reused_slot);
     completions.inject_stale_pending_release_for_test(
-        0,
+        reused_slot,
         new_lease.token_lo.wrapping_add(100),
         new_lease.token_hi.wrapping_add(100),
         1u32 << new_lease.lease_bit,
     );
     assert_eq!(
         completions
-            .with_table(|t| t.active_ops_for_test(0))
+            .with_table(|t| t.active_ops_for_test(reused_slot))
             .unwrap(),
         1
     );
     assert_eq!(completions.release_op_lease_or_defer(new_lease), Ok(()));
     assert_eq!(
         completions
-            .with_table(|t| t.active_ops_for_test(0))
+            .with_table(|t| t.active_ops_for_test(reused_slot))
             .unwrap(),
         0
     );
