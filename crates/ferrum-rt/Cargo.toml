@@ -16,5 +16,12 @@ test = false
 bench = false
 required-features = ["user-bin"]
 
+[[bin]]
+name = "diag-service"
+path = "src/bin/diag_service.rs"
+test = false
+bench = false
+required-features = ["user-bin"]
+
 [lints]
 workspace = true

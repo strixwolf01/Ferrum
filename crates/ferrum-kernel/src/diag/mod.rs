@@ -4,3 +4,4 @@
 
 pub mod buffer;
 pub mod serial;
+pub mod service_proto;

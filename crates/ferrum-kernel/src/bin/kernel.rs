@@ -958,6 +958,59 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         kernel_virt_base: contract.kernel_image.virtual_base,
         hhdm_offset,
     };
+    // Stage `/boot/diag-service.elf` for normal production boot (WP-11) while Limine's
+    // initial CR3 (which maps BootModule pages in HHDM) is still active.
+    #[cfg(not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+        feature = "test-wp10-user",
+    )))]
+    let wp11_staged_elf: Option<(u64, usize)> = {
+        use ferrum_kernel::boot::MAX_BOOT_MODULES;
+        let mut found = None;
+        for i in 0..MAX_BOOT_MODULES {
+            if let Some(m) = contract.modules.get(i) {
+                let name = m.name.as_bytes();
+                if name.ends_with(b"diag-service.elf") || name == b"diag-service" {
+                    found = Some(m.phys_range);
+                    break;
+                }
+            }
+        }
+        let mod_range =
+            found.unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 module not found"));
+        let mod_len = mod_range.len() as usize;
+        if mod_len == 0 || mod_len > ferrum_kernel::loader::MAX_USER_ELF_SIZE {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 module size invalid");
+        }
+        let pages = mod_range.len().div_ceil(4096);
+        let ext = KERNEL_PMM
+            .with_allocator(|pmm| pmm.allocate_frames(pages, 1))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 stage alloc failed"));
+        let dst = (hhdm_offset.saturating_add(ext.start_phys())) as *mut u8;
+        let src = (hhdm_offset.saturating_add(mod_range.start())) as *const u8;
+        // SAFETY: Limine's active CR3 maps both BootModule `src` and PMM-owned `dst` in HHDM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst, mod_len);
+        }
+        Some((ext.start_phys(), mod_len))
+    };
+
     // Stage `/boot/ring3-integration-test.elf` into a PMM-owned Usable RAM extent while Limine's
     // initial CR3 (which maps BootModule pages in HHDM) is still active.
     #[cfg(feature = "test-wp10-user")]
@@ -2585,6 +2638,364 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 _ => unreachable!(),
             }
         }
+    }
+
+    // --- WP-11: Production Diagnostic Userspace Service automatic startup ---
+    #[cfg(not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+        feature = "test-wp10-user",
+    )))]
+    {
+        use ferrum_kernel::arch::x86_64::cpu::enable_syscall_msrs;
+        use ferrum_kernel::arch::x86_64::cpu_local::install_wp10_cpu_local;
+        use ferrum_kernel::arch::x86_64::gdt_tss::{KERNEL_TSS_SELECTOR, install_runtime_gdt};
+        use ferrum_kernel::boot::published_contract;
+        use ferrum_kernel::cap::{CapScope, RIGHT_USE, RIGHT_WRITE, ResourceKind, ResourceRights};
+        use ferrum_kernel::diag::service_proto::{
+            DIAG_OP_PROBE_DENIED, DIAG_OP_SHUTDOWN, DIAG_OP_WRITE, DIAG_PROTO_VERSION_1,
+            DIAG_REQ_FLAG_NONE, DIAG_RESP_FLAG_EFFECT_COMMITTED, DIAG_STATUS_DENIED,
+            DIAG_STATUS_OK, DIAG_STATUS_UNSUPPORTED, decode_diag_response, encode_diag_request,
+        };
+        use ferrum_kernel::domain::DomainKind;
+        use ferrum_kernel::ipc::{EndpointAuth, IpcMessage};
+        use ferrum_kernel::loader::{LoadUserParams, load_and_spawn_user_process};
+        use ferrum_kernel::syscall::{
+            ABI_VERSION_1, ERR_PERM_DENIED, MAX_ABI_INLINE_PAYLOAD, UserBootInfo,
+            diagnostic_sink_identity, pack_cap_token, pack_handle_token,
+        };
+        use ferrum_kernel::thread::{KernelStackDescriptor, ThreadPriority, ThreadState};
+
+        const SVC_KSTACK_SIZE: usize = 64 * 1024;
+        #[repr(align(16))]
+        struct SvcStack([u8; SVC_KSTACK_SIZE]);
+        static mut WP11_SVC_KSTACK: SvcStack = SvcStack([0u8; SVC_KSTACK_SIZE]);
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn svc_trampoline() -> ! {
+            core::arch::naked_asm!("mov rdi, r13", "call r12", "cli", "hlt",);
+        }
+
+        emit_info(b"Wp11ServiceStarting");
+
+        if install_runtime_gdt().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 runtime gdt failed");
+        }
+        let kstack_bottom = unsafe { core::ptr::addr_of!(WP11_SVC_KSTACK.0) as usize };
+        let kstack_top = kstack_bottom + SVC_KSTACK_SIZE;
+        if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, kstack_top as u64).is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 cpu local failed");
+        }
+        let lstar = _syscall_entry as *const () as usize as u64;
+        if enable_syscall_msrs(lstar).is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 syscall msrs failed");
+        }
+        if user_runtime::IPC.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 ipc init failed");
+        }
+        if user_runtime::SCHED.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 sched init failed");
+        }
+        let peer_dom = user_runtime::DOMAINS
+            .create_domain(DomainKind::KernelWorker, None)
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 peer domain failed"));
+        user_runtime::PEER_DOM_SLOT.store(peer_dom.slot_idx() as u64, Ordering::Release);
+        user_runtime::PEER_DOM_GEN.store(peer_dom.generation() as u64, Ordering::Release);
+
+        let (staged_phys, staged_len) = wp11_staged_elf
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 module not staged"));
+        let contract = published_contract()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 no boot contract"));
+        let hhdm = contract
+            .hhdm_offset
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 no hhdm"));
+        let elf_bytes = unsafe {
+            core::slice::from_raw_parts((hhdm.saturating_add(staged_phys)) as *const u8, staged_len)
+        };
+        let mut accessor = HhdmPageAccessor {
+            hhdm_offset: hhdm,
+            phys_limit: contract.phys_addr_width.exclusive_limit(),
+        };
+
+        let placeholder_binfo = UserBootInfo {
+            size: 64,
+            version: ABI_VERSION_1,
+            abi_version: ABI_VERSION_1,
+            flags: 0,
+            diag_handle: 0,
+            diag_cap: 0,
+            ipc_ep_handle: 0,
+            ipc_ep_cap: 0,
+            heap_base: 0,
+            reserved: 0,
+        };
+        let loaded = KERNEL_VMM
+            .with_vmm(|vmm| {
+                KERNEL_PMM.with_allocator(|pmm| {
+                    load_and_spawn_user_process(
+                        pmm,
+                        vmm,
+                        &mut accessor,
+                        &X86Tlb,
+                        &user_runtime::DOMAINS,
+                        &user_runtime::REVOCATION,
+                        &user_runtime::PROCS,
+                        &user_runtime::THREADS,
+                        &user_runtime::SCHED,
+                        LoadUserParams {
+                            service_tag: 0x1100,
+                            elf_bytes,
+                            hhdm_offset: hhdm,
+                            kstack: KernelStackDescriptor {
+                                bottom: kstack_bottom,
+                                top: kstack_top,
+                                backing: None,
+                            },
+                            trampoline: svc_trampoline,
+                            user_enter: _user_thread_enter as *const () as usize,
+                            priority: ThreadPriority::Normal,
+                            boot_info: placeholder_binfo,
+                        },
+                    )
+                })
+            })
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 staged load failed"));
+
+        // Grant only the explicitly required DiagnosticSink Capability (USE | WRITE).
+        let diag_rights =
+            ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE | RIGHT_WRITE)
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 diag rights failed"));
+        let (diag_h, diag_c) = user_runtime::DOMAINS
+            .grant_root(
+                &user_runtime::REVOCATION,
+                loaded.domain,
+                diagnostic_sink_identity(),
+                diag_rights,
+                CapScope::Full,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 grant diag failed"));
+
+        // Create explicit point-to-point IPC Channel connecting service and peer_dom.
+        let pair = user_runtime::IPC
+            .create_channel_pair(
+                &user_runtime::DOMAINS,
+                &user_runtime::REVOCATION,
+                loaded.domain,
+                peer_dom,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 channel pair failed"));
+        let peer_thread = user_runtime::THREADS
+            .allocate_thread(
+                &user_runtime::DOMAINS,
+                peer_dom,
+                None,
+                ThreadPriority::Normal,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 peer thread failed"));
+
+        let as_pin = KERNEL_VMM
+            .with_vmm(|vmm| vmm.pin_for_thread(&loaded.address_space))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 pin as failed"));
+        let binfo = UserBootInfo {
+            size: 64,
+            version: ABI_VERSION_1,
+            abi_version: ABI_VERSION_1,
+            flags: 0,
+            diag_handle: pack_handle_token(diag_h),
+            diag_cap: pack_cap_token(diag_c),
+            ipc_ep_handle: pack_handle_token(pair.handle_a),
+            ipc_ep_cap: pack_cap_token(pair.cap_a),
+            heap_base: 0,
+            reserved: 0,
+        };
+        let binfo_phys = KERNEL_VMM
+            .with_vmm(|vmm| {
+                vmm.translate_software(&accessor, as_pin.root_phys(), loaded.boot_info_va)
+            })
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|pte| pte.phys_addr())
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 translate bootinfo failed"));
+        unsafe {
+            core::ptr::write(
+                (hhdm.saturating_add(binfo_phys)) as *mut UserBootInfo,
+                binfo,
+            );
+        }
+        user_runtime::USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
+        user_runtime::PROC_SLOT.store(loaded.process.slot_idx() as u64, Ordering::Release);
+        user_runtime::PROC_GEN.store(loaded.process.generation() as u64, Ordering::Release);
+        user_runtime::ACTIVE.store(true, Ordering::Release);
+        let _ = KERNEL_VMM.with_vmm(|vmm| vmm.unpin_for_thread(as_pin));
+
+        // Initial dispatch: service starts in Ring 3, writes startup marker via SYS_DIAG_WRITE,
+        // and blocks inside SYS_IPC_WAIT(Readable) on the empty Channel.
+        let init_plan = user_runtime::SCHED
+            .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 switch plan failed"));
+        unsafe {
+            user_runtime::apply_switch_plan_and_switch(init_plan);
+        }
+        if user_runtime::THREADS.thread_state(loaded.thread) != Ok(ThreadState::Blocked) {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 service not blocked waiting");
+        }
+
+        let exchange = |req_ver: u16,
+                        req_op: u16,
+                        req_flags: u16,
+                        req_id: u32,
+                        payload: &[u8]|
+         -> ferrum_kernel::diag::service_proto::DiagResponseHeader {
+            let mut req_buf = [0u8; MAX_ABI_INLINE_PAYLOAD];
+            let req_len =
+                encode_diag_request(req_ver, req_op, req_flags, req_id, payload, &mut req_buf)
+                    .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 encode req failed"));
+
+            let lease = user_runtime::DOMAINS
+                .lookup_lease(peer_dom, pair.handle_b)
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 peer lease failed"));
+            let auth = EndpointAuth {
+                domain: peer_dom,
+                endpoint: pair.ep_b,
+                handle: pair.handle_b,
+                cap: pair.cap_b,
+                lease: &lease,
+            };
+            let msg = IpcMessage::from_slice(1, 0, req_id as u64, &req_buf[..req_len])
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 ipc msg failed"));
+            if user_runtime::IPC
+                .send_async_waking(
+                    &user_runtime::DOMAINS,
+                    &user_runtime::REVOCATION,
+                    &auth,
+                    peer_thread,
+                    msg,
+                    None,
+                    &user_runtime::THREADS,
+                    &user_runtime::SCHED,
+                )
+                .is_err()
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp11 send_waking failed");
+            }
+            let _ = user_runtime::DOMAINS.release_lease(&user_runtime::REVOCATION, peer_dom, lease);
+
+            let plan = user_runtime::SCHED
+                .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 resume plan failed"));
+            unsafe {
+                user_runtime::apply_switch_plan_and_switch(plan);
+            }
+
+            let lease2 = user_runtime::DOMAINS
+                .lookup_lease(peer_dom, pair.handle_b)
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp11 peer lease2 failed"));
+            let auth2 = EndpointAuth {
+                domain: peer_dom,
+                endpoint: pair.ep_b,
+                handle: pair.handle_b,
+                cap: pair.cap_b,
+                lease: &lease2,
+            };
+            let resp_msg = match user_runtime::IPC.receive(
+                &user_runtime::DOMAINS,
+                &user_runtime::REVOCATION,
+                &user_runtime::COORD,
+                &auth2,
+            ) {
+                Ok(Some(m)) => m,
+                _ => emit_fatal_and_halt(EVENT_STAGE, b"wp11 peer recv resp failed"),
+            };
+            let _ = user_runtime::IPC.wake_recv_completion_waiters(
+                pair.ep_b,
+                &user_runtime::THREADS,
+                &user_runtime::SCHED,
+            );
+            let _ =
+                user_runtime::DOMAINS.release_lease(&user_runtime::REVOCATION, peer_dom, lease2);
+            decode_diag_response(resp_msg.payload_bytes())
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 bad resp frame"))
+        };
+
+        // 1. Authorized Capability-protected diagnostic write.
+        let r1 = exchange(
+            DIAG_PROTO_VERSION_1,
+            DIAG_OP_WRITE,
+            DIAG_REQ_FLAG_NONE,
+            1,
+            b"wp11-diag-op-ok",
+        );
+        if r1.request_id != 1
+            || r1.status != DIAG_STATUS_OK
+            || (r1.flags & DIAG_RESP_FLAG_EFFECT_COMMITTED) == 0
+            || r1.detail_code != 15
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 diag write resp invalid");
+        }
+        emit_info(b"Wp11DiagWriteOk");
+
+        // 2. Negative authorization test: valid Handle with missing Capability (0) denied by Kernel.
+        let r2 = exchange(
+            DIAG_PROTO_VERSION_1,
+            DIAG_OP_PROBE_DENIED,
+            DIAG_REQ_FLAG_NONE,
+            2,
+            b"BAD",
+        );
+        if r2.request_id != 2
+            || r2.status != DIAG_STATUS_DENIED
+            || r2.detail_code != ERR_PERM_DENIED as u32
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 auth denied resp invalid");
+        }
+        emit_info(b"Wp11AuthDeniedOk");
+
+        // 3. Unsupported protocol version rejected deterministically with structured response.
+        let r3 = exchange(99, DIAG_OP_WRITE, DIAG_REQ_FLAG_NONE, 3, b"x");
+        if r3.request_id != 3 || r3.status != DIAG_STATUS_UNSUPPORTED {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 proto reject resp invalid");
+        }
+        emit_info(b"Wp11ProtocolRejectOk");
+
+        // 4. Clean shutdown request -> service replies OK, emits exiting marker, calls SYS_PROC_EXIT(0).
+        let r4 = exchange(
+            DIAG_PROTO_VERSION_1,
+            DIAG_OP_SHUTDOWN,
+            DIAG_REQ_FLAG_NONE,
+            4,
+            b"",
+        );
+        if r4.request_id != 4 || r4.status != DIAG_STATUS_OK {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 shutdown resp invalid");
+        }
+        if user_runtime::THREADS.thread_state(loaded.thread) != Ok(ThreadState::Exited)
+            || user_runtime::USER_EXIT_CODE.load(Ordering::Acquire) != 0
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp11 service did not exit cleanly");
+        }
+        emit_info(b"Wp11ServiceVerified");
     }
 
     #[allow(unreachable_code)]

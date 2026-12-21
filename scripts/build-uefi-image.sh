@@ -40,16 +40,18 @@ truncate -s 64M "$ESP_IMG"
 mformat -i "$ESP_IMG" -F ::
 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
 mcopy -i "$ESP_IMG" "$CACHE_EFI" ::/EFI/BOOT/BOOTX64.EFI
+USER_RUSTFLAGS="-C link-arg=-T${repo_root}/crates/ferrum-rt/user.ld -C relocation-model=static"
 if [[ "$FEATURES" == *"test-wp10-user"* ]]; then
-    USER_RUSTFLAGS="-C link-arg=-T${repo_root}/crates/ferrum-rt/user.ld -C relocation-model=static"
     RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ring3-integration-test --features user-bin --target x86_64-unknown-none --release --locked
     USER_ELF="$repo_root/target/x86_64-unknown-none/release/ring3-integration-test"
     mcopy -i "$ESP_IMG" "$USER_ELF" ::/boot/ring3-integration-test.elf
     LIMINE_TMP="$OUT_DIR/limine-wp10.conf"
-    cp "$repo_root/boot/limine.conf" "$LIMINE_TMP"
-    printf '\n    module_path: boot():/boot/ring3-integration-test.elf\n' >> "$LIMINE_TMP"
+    printf 'timeout: 0\n\n/Ferrum Kernel\n    protocol: limine\n    path: boot():/boot/kernel\n    module_path: boot():/boot/ring3-integration-test.elf\n' > "$LIMINE_TMP"
     mcopy -i "$ESP_IMG" "$LIMINE_TMP" ::/boot/limine/limine.conf
 else
+    RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin diag-service --features user-bin --target x86_64-unknown-none --release --locked
+    SVC_ELF="$repo_root/target/x86_64-unknown-none/release/diag-service"
+    mcopy -i "$ESP_IMG" "$SVC_ELF" ::/boot/diag-service.elf
     mcopy -i "$ESP_IMG" "$repo_root/boot/limine.conf" ::/boot/limine/limine.conf
 fi
 mcopy -i "$ESP_IMG" "$KERNEL_ELF" ::/boot/kernel

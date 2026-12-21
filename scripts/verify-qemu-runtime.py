@@ -256,7 +256,7 @@ def main() -> None:
     log_dir = REPO_ROOT / "target" / "uefi"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 -> WP-04 PmmReady -> WP-05 VmmReady + NMI on IST2
+    # 1. Normal UEFI boot -> ExceptionReady -> WP-03 -> WP-04 -> WP-05 VmmReady -> WP-11 Diag Service + NMI on IST2
     esp, syms = build_image("kernel-image")
     boot_log = log_dir / "boot-serial.log"
     boot_log.unlink(missing_ok=True)
@@ -264,7 +264,7 @@ def main() -> None:
         esp,
         ovmf,
         boot_log,
-        "[INFO] VmmReady",
+        "[INFO] Wp11ServiceVerified",
         syms,
         "__entry_stack_bottom",
         "__entry_stack_top",
@@ -287,6 +287,14 @@ def main() -> None:
         "[INFO] TimerProgressVerified",
         "[INFO] PmmReady frames=",
         "[INFO] VmmReady",
+        "[INFO] Wp11ServiceStarting",
+        "[INFO] wp11-diag-service-started",
+        "[INFO] wp11-diag-op-ok",
+        "[INFO] Wp11DiagWriteOk",
+        "[INFO] Wp11AuthDeniedOk",
+        "[INFO] Wp11ProtocolRejectOk",
+        "[INFO] wp11-diag-service-exiting",
+        "[INFO] Wp11ServiceVerified",
     ]
     pos = -1
     for marker in expected_markers:

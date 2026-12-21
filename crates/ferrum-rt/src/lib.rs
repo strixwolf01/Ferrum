@@ -11,6 +11,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod diag_proto;
+
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ABI_VERSION_1: u32 = 1;

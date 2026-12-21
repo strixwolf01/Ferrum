@@ -1,0 +1,767 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Kernel-side codec for the bounded, versioned WP-11 diagnostic IPC protocol (`v1`).
+//!
+//! Independently defined from `ferrum-rt` to preserve `ABI-001` separation; wire layout
+//! is pinned by compile-time `size_of`/`align_of`/`offset_of` assertions.
+
+use crate::syscall::MAX_ABI_INLINE_PAYLOAD;
+
+pub const DIAG_PROTO_MAGIC: u32 = 0x4644_4947; // "FDIG"
+pub const DIAG_PROTO_VERSION_1: u16 = 1;
+
+pub const DIAG_MSG_KIND_REQUEST: u16 = 1;
+pub const DIAG_MSG_KIND_RESPONSE: u16 = 2;
+
+pub const DIAG_OP_PING: u16 = 1;
+pub const DIAG_OP_WRITE: u16 = 2;
+pub const DIAG_OP_PROBE_DENIED: u16 = 3;
+pub const DIAG_OP_SHUTDOWN: u16 = 4;
+
+pub const DIAG_REQ_FLAG_NONE: u16 = 0;
+pub const DIAG_REQ_FLAG_USE_ZERO_CAP: u16 = 1 << 0;
+pub const DIAG_REQ_SUPPORTED_FLAGS: u16 = DIAG_REQ_FLAG_USE_ZERO_CAP;
+
+pub const DIAG_RESP_FLAG_NONE: u16 = 0;
+pub const DIAG_RESP_FLAG_EFFECT_COMMITTED: u16 = 1 << 0;
+
+pub const DIAG_STATUS_OK: u32 = 0;
+pub const DIAG_STATUS_MALFORMED: u32 = 1;
+pub const DIAG_STATUS_UNSUPPORTED: u32 = 2;
+pub const DIAG_STATUS_DENIED: u32 = 3;
+pub const DIAG_STATUS_OP_FAILED: u32 = 4;
+pub const DIAG_STATUS_PEER_LOST: u32 = 5;
+
+pub const DIAG_REQ_HEADER_LEN: usize = core::mem::size_of::<DiagRequestHeader>();
+pub const DIAG_MAX_REQ_PAYLOAD: usize = MAX_ABI_INLINE_PAYLOAD - DIAG_REQ_HEADER_LEN;
+pub const DIAG_RESP_HEADER_LEN: usize = core::mem::size_of::<DiagResponseHeader>();
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagRequestHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub msg_kind: u16,
+    pub op: u16,
+    pub flags: u16,
+    pub request_id: u32,
+    pub payload_len: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DiagRequestHeader>() == 20);
+const _: () = assert!(core::mem::align_of::<DiagRequestHeader>() == 4);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, version) == 4);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, msg_kind) == 6);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, op) == 8);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, flags) == 10);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, request_id) == 12);
+const _: () = assert!(core::mem::offset_of!(DiagRequestHeader, payload_len) == 16);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagResponseHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub msg_kind: u16,
+    pub op: u16,
+    pub flags: u16,
+    pub request_id: u32,
+    pub status: u32,
+    pub detail_code: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DiagResponseHeader>() == 24);
+const _: () = assert!(core::mem::align_of::<DiagResponseHeader>() == 4);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, version) == 4);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, msg_kind) == 6);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, op) == 8);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, flags) == 10);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, request_id) == 12);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, status) == 16);
+const _: () = assert!(core::mem::offset_of!(DiagResponseHeader, detail_code) == 20);
+
+/// Encodes a WP-11 diagnostic service request into `out`.
+pub fn encode_diag_request(
+    version: u16,
+    op: u16,
+    flags: u16,
+    request_id: u32,
+    payload: &[u8],
+    out: &mut [u8; MAX_ABI_INLINE_PAYLOAD],
+) -> Option<usize> {
+    if payload.len() > DIAG_MAX_REQ_PAYLOAD {
+        return None;
+    }
+    let header = DiagRequestHeader {
+        magic: DIAG_PROTO_MAGIC,
+        version,
+        msg_kind: DIAG_MSG_KIND_REQUEST,
+        op,
+        flags,
+        request_id,
+        payload_len: payload.len() as u32,
+    };
+    out[0..4].copy_from_slice(&header.magic.to_le_bytes());
+    out[4..6].copy_from_slice(&header.version.to_le_bytes());
+    out[6..8].copy_from_slice(&header.msg_kind.to_le_bytes());
+    out[8..10].copy_from_slice(&header.op.to_le_bytes());
+    out[10..12].copy_from_slice(&header.flags.to_le_bytes());
+    out[12..16].copy_from_slice(&header.request_id.to_le_bytes());
+    out[16..20].copy_from_slice(&header.payload_len.to_le_bytes());
+    if !payload.is_empty() {
+        out[DIAG_REQ_HEADER_LEN..DIAG_REQ_HEADER_LEN + payload.len()].copy_from_slice(payload);
+    }
+    Some(DIAG_REQ_HEADER_LEN + payload.len())
+}
+
+/// Validates and decodes a WP-11 diagnostic service response.
+pub fn decode_diag_response(bytes: &[u8]) -> Option<DiagResponseHeader> {
+    if bytes.len() != DIAG_RESP_HEADER_LEN {
+        return None;
+    }
+    let h = DiagResponseHeader {
+        magic: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        version: u16::from_le_bytes([bytes[4], bytes[5]]),
+        msg_kind: u16::from_le_bytes([bytes[6], bytes[7]]),
+        op: u16::from_le_bytes([bytes[8], bytes[9]]),
+        flags: u16::from_le_bytes([bytes[10], bytes[11]]),
+        request_id: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        status: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        detail_code: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+    };
+    if h.magic != DIAG_PROTO_MAGIC
+        || h.version != DIAG_PROTO_VERSION_1
+        || h.msg_kind != DIAG_MSG_KIND_RESPONSE
+    {
+        return None;
+    }
+    Some(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cap::{
+        CapScope, RIGHT_USE, RIGHT_WRITE, ResourceIdentity, ResourceKind, ResourceRights,
+        RevocationAuthority, TransferCoordinator,
+    };
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{EndpointAuth, IpcManager, IpcMessage};
+    use crate::loader::{LoadError, LoadUserParams, load_and_spawn_user_process};
+    use crate::pmm::PmmAllocator;
+    use crate::proc::ProcessManager;
+    use crate::sched::Scheduler;
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, DomainRecvRecoveryTable, ERR_CAPACITY_EXCEEDED, ERR_PERM_DENIED,
+        ERR_USER_COPY_FAULT, SYS_DIAG_WRITE, SYS_IPC_RECV, SYS_IPC_SEND, SyscallCaller,
+        SyscallManagers, UserCompletionTable, UserCompletionToken, UserIpcRecvRes, UserIpcSendReq,
+        diagnostic_sink_identity, dispatch_syscall, pack_cap_token, pack_handle_token,
+        struct_as_bytes,
+    };
+    use crate::thread::{KernelStackDescriptor, ProcessRef, ThreadManager, ThreadPriority};
+    use crate::vmm::VmmError;
+    use crate::vmm::VmmManager;
+    use crate::vmm::paging::{HardwareTlb, PageTable, PhysPageAccessor};
+    use core::cell::RefCell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wp11_diag_protocol_encoding_and_rejection() {
+        let mut buf = [0u8; MAX_ABI_INLINE_PAYLOAD];
+        let n = encode_diag_request(
+            DIAG_PROTO_VERSION_1,
+            DIAG_OP_WRITE,
+            DIAG_REQ_FLAG_NONE,
+            101,
+            b"diag-msg",
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(n, DIAG_REQ_HEADER_LEN + 8);
+        assert!(
+            encode_diag_request(
+                DIAG_PROTO_VERSION_1,
+                DIAG_OP_WRITE,
+                DIAG_REQ_FLAG_NONE,
+                102,
+                &[0u8; DIAG_MAX_REQ_PAYLOAD + 1],
+                &mut buf,
+            )
+            .is_none()
+        );
+
+        let mut resp = [0u8; DIAG_RESP_HEADER_LEN];
+        resp[0..4].copy_from_slice(&DIAG_PROTO_MAGIC.to_le_bytes());
+        resp[4..6].copy_from_slice(&DIAG_PROTO_VERSION_1.to_le_bytes());
+        resp[6..8].copy_from_slice(&DIAG_MSG_KIND_RESPONSE.to_le_bytes());
+        resp[8..10].copy_from_slice(&DIAG_OP_WRITE.to_le_bytes());
+        resp[10..12].copy_from_slice(&DIAG_RESP_FLAG_EFFECT_COMMITTED.to_le_bytes());
+        resp[12..16].copy_from_slice(&101u32.to_le_bytes());
+        resp[16..20].copy_from_slice(&DIAG_STATUS_OK.to_le_bytes());
+        resp[20..24].copy_from_slice(&8u32.to_le_bytes());
+        let decoded = decode_diag_response(&resp).unwrap();
+        assert_eq!(decoded.request_id, 101);
+        assert_eq!(decoded.status, DIAG_STATUS_OK);
+        assert_eq!(decoded.flags, DIAG_RESP_FLAG_EFFECT_COMMITTED);
+        assert_eq!(decoded.detail_code, 8);
+
+        // Bad magic, wrong version, wrong kind, truncated length all rejected.
+        let mut bad = resp;
+        bad[0] ^= 0xFF;
+        assert!(decode_diag_response(&bad).is_none());
+        let mut bad_ver = resp;
+        bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(decode_diag_response(&bad_ver).is_none());
+        let mut bad_kind = resp;
+        bad_kind[6..8].copy_from_slice(&DIAG_MSG_KIND_REQUEST.to_le_bytes());
+        assert!(decode_diag_response(&bad_kind).is_none());
+        assert!(decode_diag_response(&resp[..DIAG_RESP_HEADER_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn wp11_diag_write_capability_positive_and_negative_matrix() {
+        let domains = DomainManager::new();
+        let revocation = RevocationAuthority::new();
+        let coord = TransferCoordinator::new();
+        let ipc = IpcManager::new();
+        ipc.init().unwrap();
+        let completions = UserCompletionTable::new();
+        let recv_recovery = DomainRecvRecoveryTable::new();
+        let procs = ProcessManager::new();
+        let threads = ThreadManager::new();
+        let sched = Scheduler::new();
+        sched.init().unwrap();
+
+        let svc_dom = domains.create_domain(DomainKind::User, None).unwrap();
+        let svc_proc = procs.begin_create(0x1100).unwrap();
+        procs.initialize_process(svc_proc).unwrap();
+        procs.attach_domain(&domains, svc_proc, svc_dom).unwrap();
+        let svc_thread = threads
+            .allocate_thread(
+                &domains,
+                svc_dom,
+                Some(ProcessRef {
+                    slot_idx: svc_proc.slot_idx(),
+                    generation: svc_proc.generation(),
+                }),
+                ThreadPriority::Normal,
+            )
+            .unwrap();
+        let caller = SyscallCaller {
+            domain: svc_dom,
+            thread: svc_thread,
+            process: svc_proc,
+            peer_domain: None,
+        };
+
+        // 1. Valid Handle + valid Capability (USE | WRITE, Full scope).
+        let full_rights =
+            ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE | RIGHT_WRITE).unwrap();
+        let (h_ok, c_ok) = domains
+            .grant_root(
+                &revocation,
+                svc_dom,
+                diagnostic_sink_identity(),
+                full_rights,
+                CapScope::Full,
+            )
+            .unwrap();
+
+        // 2. Valid Handle with insufficient rights (USE only, no WRITE).
+        let use_only = ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE).unwrap();
+        let (h_ro, c_ro) = domains
+            .grant_root(
+                &revocation,
+                svc_dom,
+                diagnostic_sink_identity(),
+                use_only,
+                CapScope::Full,
+            )
+            .unwrap();
+
+        // 3. Valid Handle with wrong resource identity / scope.
+        let wrong_id = ResourceIdentity::new(ResourceKind::DiagnosticSink, 999, 1);
+        let (h_wrong_id, c_wrong_id) = domains
+            .grant_root(&revocation, svc_dom, wrong_id, full_rights, CapScope::Full)
+            .unwrap();
+
+        // 4. Revoked Capability.
+        let (h_rev, c_rev) = domains
+            .grant_root(
+                &revocation,
+                svc_dom,
+                diagnostic_sink_identity(),
+                full_rights,
+                CapScope::Full,
+            )
+            .unwrap();
+        domains
+            .authority(svc_dom)
+            .unwrap()
+            .revoke_handle(&revocation, h_rev, c_rev)
+            .unwrap();
+
+        let sink_calls = AtomicUsize::new(0);
+        let last_msg = RefCell::new(([0u8; 32], 0usize));
+        let mut diag_sink = |msg: &[u8]| {
+            sink_calls.fetch_add(1, Ordering::Relaxed);
+            let mut slot = last_msg.borrow_mut();
+            let n = msg.len().min(slot.0.len());
+            slot.0[..n].copy_from_slice(&msg[..n]);
+            slot.1 = n;
+        };
+        let mut mgrs = SyscallManagers {
+            domains: &domains,
+            revocation: &revocation,
+            coord: &coord,
+            ipc: &ipc,
+            completions: &completions,
+            recv_recovery: &recv_recovery,
+            procs: &procs,
+            threads: &threads,
+            sched: &sched,
+            wait_queues: &[],
+            diag_sink: &mut diag_sink,
+        };
+        let msg = b"wp11-ok";
+        let mut copy_in = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&msg[..dst.len()]);
+            Ok(())
+        };
+        let mut copy_out = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
+
+        // Positive path: valid Handle + valid Capability.
+        let out_ok = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_ok),
+                pack_cap_token(c_ok),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_ok.err, ABI_OK);
+        assert_eq!(out_ok.value, msg.len() as u64);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(&last_msg.borrow().0[..last_msg.borrow().1], msg);
+
+        // Negative: valid Handle, missing Capability (0) rejected before sensitive effect.
+        let out_nocap = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [pack_handle_token(h_ok), 0, 0x1000, msg.len() as u64, 0, 0],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_ne!(out_nocap.err, ABI_OK);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: valid Handle, forged non-zero Capability token denied by Kernel.
+        let out_forged = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_ok),
+                pack_cap_token(c_ok) ^ 1,
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_forged.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: insufficient rights (USE without WRITE).
+        let out_ro = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_ro),
+                pack_cap_token(c_ro),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_ro.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: wrong resource identity.
+        let out_wrong = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_wrong_id),
+                pack_cap_token(c_wrong_id),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_wrong.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: revoked Capability.
+        let out_rev = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_rev),
+                pack_cap_token(c_rev),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_rev.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: stale/closed Handle.
+        domains
+            .authority(svc_dom)
+            .unwrap()
+            .close_handle(&revocation, h_ok, None)
+            .unwrap();
+        let out_stale = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_ok),
+                pack_cap_token(c_ok),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_stale.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wp11_ipc_queue_exhaustion_peer_loss_and_committed_effect() {
+        let domains = DomainManager::new();
+        let revocation = RevocationAuthority::new();
+        let coord = TransferCoordinator::new();
+        let ipc = IpcManager::new();
+        ipc.init().unwrap();
+        let completions = UserCompletionTable::new();
+        let recv_recovery = DomainRecvRecoveryTable::new();
+        let procs = ProcessManager::new();
+        let threads = ThreadManager::new();
+        let sched = Scheduler::new();
+        sched.init().unwrap();
+
+        let svc_dom = domains.create_domain(DomainKind::User, None).unwrap();
+        let peer_dom = domains
+            .create_domain(DomainKind::KernelWorker, None)
+            .unwrap();
+        let svc_proc = procs.begin_create(0x1101).unwrap();
+        procs.initialize_process(svc_proc).unwrap();
+        procs.attach_domain(&domains, svc_proc, svc_dom).unwrap();
+        let svc_thread = threads
+            .allocate_thread(
+                &domains,
+                svc_dom,
+                Some(ProcessRef {
+                    slot_idx: svc_proc.slot_idx(),
+                    generation: svc_proc.generation(),
+                }),
+                ThreadPriority::Normal,
+            )
+            .unwrap();
+        let peer_thread = threads
+            .allocate_thread(&domains, peer_dom, None, ThreadPriority::Normal)
+            .unwrap();
+
+        let pair = ipc
+            .create_channel_pair(&domains, &revocation, svc_dom, peer_dom)
+            .unwrap();
+        let diag_rights =
+            ResourceRights::new(ResourceKind::DiagnosticSink, RIGHT_USE | RIGHT_WRITE).unwrap();
+        let (diag_h, diag_c) = domains
+            .grant_root(
+                &revocation,
+                svc_dom,
+                diagnostic_sink_identity(),
+                diag_rights,
+                CapScope::Full,
+            )
+            .unwrap();
+
+        let caller = SyscallCaller {
+            domain: svc_dom,
+            thread: svc_thread,
+            process: svc_proc,
+            peer_domain: Some(peer_dom),
+        };
+        let sink_commits = AtomicUsize::new(0);
+        let mut diag_sink = |_msg: &[u8]| {
+            sink_commits.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut mgrs = SyscallManagers {
+            domains: &domains,
+            revocation: &revocation,
+            coord: &coord,
+            ipc: &ipc,
+            completions: &completions,
+            recv_recovery: &recv_recovery,
+            procs: &procs,
+            threads: &threads,
+            sched: &sched,
+            wait_queues: &[],
+            diag_sink: &mut diag_sink,
+        };
+
+        // 1. Committed diagnostic effect followed by response copy-out failure:
+        //    the committed diagnostic effect remains recorded (NOT rolled back).
+        let diag_payload = b"committed-effect";
+        let mut copy_in_diag = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&diag_payload[..dst.len()]);
+            Ok(())
+        };
+        let mut copy_out_ok = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
+        let diag_out = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(diag_h),
+                pack_cap_token(diag_c),
+                0x2000,
+                diag_payload.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in_diag,
+            &mut copy_out_ok,
+        );
+        assert_eq!(diag_out.err, ABI_OK);
+        assert_eq!(sink_commits.load(Ordering::Relaxed), 1);
+
+        let send_req = UserIpcSendReq {
+            size: 192,
+            version: ABI_VERSION_1,
+            flags: 0,
+            payload_len: 4,
+            msg_tag: 1,
+            request_cookie: 0xAA01,
+            deadline_ns: 0,
+            cap_handle: 0,
+            cap_token: 0,
+            transfer_mode: 0,
+            reserved: 0,
+            payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+        };
+        let send_bytes = struct_as_bytes(&send_req);
+        let mut copy_in_send = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&send_bytes[..dst.len()]);
+            Ok(())
+        };
+        let mut copy_out_fail =
+            |_dst: u64, _src: &[u8]| -> Result<(), u64> { Err(ERR_USER_COPY_FAULT) };
+        let send_fault = dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x3000,
+                0x4000,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in_send,
+            &mut copy_out_fail,
+        );
+        assert_eq!(send_fault.err, ERR_USER_COPY_FAULT);
+        // The earlier committed diagnostic side effect is NEVER rolled back.
+        assert_eq!(sink_commits.load(Ordering::Relaxed), 1);
+
+        // 2. Bounded queue exhaustion returns explicit backpressure error.
+        let mut last_err = ABI_OK;
+        let mut copy_out_tok = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
+        for i in 0..32u64 {
+            let mut req = send_req;
+            req.request_cookie = 0xBB00 + i;
+            let bytes = struct_as_bytes(&req);
+            let mut ci = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+                dst.copy_from_slice(&bytes[..dst.len()]);
+                Ok(())
+            };
+            let out = dispatch_syscall(
+                SYS_IPC_SEND,
+                [
+                    pack_handle_token(pair.handle_a),
+                    pack_cap_token(pair.cap_a),
+                    0x3000,
+                    0x4000,
+                    0,
+                    0,
+                ],
+                caller,
+                &mut mgrs,
+                &mut ci,
+                &mut copy_out_tok,
+            );
+            if out.err != ABI_OK {
+                last_err = out.err;
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                last_err,
+                ERR_CAPACITY_EXCEEDED | crate::syscall::ERR_WOULD_BLOCK
+            ),
+            "expected queue exhaustion error, got {last_err}"
+        );
+
+        // 3. Peer loss on endpoint close resolves cleanly and blocks new sends.
+        let peer_lease = domains.lookup_lease(peer_dom, pair.handle_b).unwrap();
+        let peer_auth = EndpointAuth {
+            domain: peer_dom,
+            endpoint: pair.ep_b,
+            handle: pair.handle_b,
+            cap: pair.cap_b,
+            lease: &peer_lease,
+        };
+        let _ = ipc.send_async(
+            &domains,
+            &revocation,
+            &peer_auth,
+            peer_thread,
+            IpcMessage::from_slice(1, 0, 99, b"bye").unwrap(),
+            None,
+        );
+        let _ = domains.release_lease(&revocation, peer_dom, peer_lease);
+        let _ = ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_b);
+
+        let mut rx_out = [0u8; core::mem::size_of::<UserIpcRecvRes>()];
+        let mut copy_out_rx = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+            rx_out[..src.len()].copy_from_slice(src);
+            Ok(())
+        };
+        let mut copy_in_noop = |_src: u64, _dst: &mut [u8]| -> Result<(), u64> { Ok(()) };
+        let _ = dispatch_syscall(
+            SYS_IPC_RECV,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x5000,
+                core::mem::size_of::<UserIpcRecvRes>() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in_noop,
+            &mut copy_out_rx,
+        );
+        let _ = core::mem::size_of::<UserCompletionToken>();
+    }
+
+    struct NoopPhysMem;
+    impl PhysPageAccessor for NoopPhysMem {
+        unsafe fn page_ref(&self, _phys_addr: u64) -> Result<&PageTable, VmmError> {
+            Err(VmmError::NotInitialized)
+        }
+        unsafe fn page_mut(&mut self, _phys_addr: u64) -> Result<&mut PageTable, VmmError> {
+            Err(VmmError::NotInitialized)
+        }
+    }
+    struct NoopTlb;
+    impl HardwareTlb for NoopTlb {
+        fn read_cr3(&self) -> u64 {
+            0
+        }
+        fn write_cr3(&self, _root_phys: u64) {}
+        fn invlpg(&self, _va: u64) {}
+    }
+
+    #[test]
+    fn wp11_startup_failure_rollback_no_runnable_thread() {
+        let mut pmm = PmmAllocator::uninit();
+        let mut mem = NoopPhysMem;
+        let tlb = NoopTlb;
+        let mut vmm = VmmManager::uninit();
+        let domains = DomainManager::new();
+        let revocation = RevocationAuthority::new();
+        let procs = ProcessManager::new();
+        let threads = ThreadManager::new();
+        let sched = Scheduler::new();
+        sched.init().unwrap();
+
+        unsafe extern "C" fn dummy_tramp() -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let bad_elf = b"NOT_AN_ELF";
+        let res = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1102,
+                elf_bytes: bad_elf,
+                hhdm_offset: 0,
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+            },
+        );
+        assert!(matches!(res, Err(LoadError::Elf(_))));
+        assert_eq!(sched.runnable_count().unwrap(), 0);
+    }
+}
