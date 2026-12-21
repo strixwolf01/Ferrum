@@ -276,3 +276,26 @@ No frozen contract or accepted ADR is modified by this review. Before implementa
 - **`AC-06` (Execution / Thread / Exception boundaries):** Clarify Thread FP/SIMD save-area ownership, eager context-switch obligation, and `#NM`/`#MF`/`#XM` handling rules (currently hardware details remain open in `AC-06`).
 - **`AC-07` (Syscall entry/return / Userspace ABI):** Document whether Ring 3 may use x87/SSE/AVX freely across `SYSCALL`/`SYSRETQ`, and define initial `MXCSR` / `FCW` values for new Userspace Threads.
 - **New ADR (proposed):** Consider adding an ADR recording Ferrum's choice of (a) generic soft-float Kernel baseline + isolated runtime-dispatched units, (b) eager FP/SIMD context switching, and (c) dynamic `XSAVE` sizing with bounded cap and baseline fallback.
+
+
+---
+
+## 14. Deferred cross-cutting follow-ups tracked alongside WP-13
+
+The following items were identified during the independent WP-11 implementation review. They are transferred here for **tracking and future scheduling only**. They are not CPU-capability design topics, are not prerequisites for accepting the WP-13 CPU design, and do not authorize implementation of WP-13 or either follow-up. Their placement in this register must not be interpreted as expanding the technical scope of the CPU capability design.
+
+### 14.1 Preserve resource ownership across the legacy VMM destroy API
+
+- **Priority:** High — resolve before the legacy API is used by broader production callers.
+- **Finding:** The legacy `VmmManager::destroy()` wrapper delegates to `destroy_preserving()` but maps `Err((error, handle))` to `Err(error)`, discarding the returned `AddressSpaceHandle` on failure. The WP-11 production loader uses `destroy_preserving()`, so this was not a WP-11 acceptance blocker.
+- **Required follow-up:** Audit every `destroy()` call site and redesign or restrict the legacy API so a failed destroy cannot silently discard ownership of a still-live AddressSpace. Keep `destroy_preserving()` as the canonical ownership-preserving operation unless a stronger contract is established.
+- **Acceptance evidence:** Tests must exercise each failure class and prove that the caller retains a recoverable ownership token for every resource that remains live; successful destruction must preserve existing behavior. Document the final API contract and call-site audit.
+
+### 14.2 Fault-inject the PMM reclaim-failure preservation path
+
+- **Priority:** Medium — schedule with the next suitable VMM/PMM fault-injection test expansion.
+- **Finding:** WP-11's loader rollback retains `FrameExtentHandle` for `Quarantined` and `Failed` reclaim outcomes, but the dedicated test coverage directly exercises the quarantine path, not a deterministic `PreservedReclaim::Failed` outcome.
+- **Required follow-up:** Add deterministic fault injection that reaches the reclaim-failure branch and proves the resulting `ReclaimFailed` record retains its `FrameExtentHandle` and remains trackable/recoverable.
+- **Acceptance evidence:** Assert exact PMM accounting/counter conservation, retained handle identity and ownership, and that no live or unreclaimed frame extent is silently dropped. Verify recovery or continued quarantine behavior according to the final reclaim contract.
+
+These are independent VMM/PMM resource-ownership hardening tasks. They should be assigned to a dedicated future implementation package or explicitly scheduled work item when their implementation is authorized; they must not be pulled into WP-13's CPU design deliverables by implication.
