@@ -18,4 +18,5 @@ A change that alters a frozen contract must be proposed and reviewed in Document
 - [WP-02 — x86_64 Entry and Exception Base: Implementation Log](WP-02.md)
 - [WP-02 — x86_64 Entry and Exception Base: Accepted Design](WP-02-DESIGN.md)
 - [WP-02 — x86_64 Entry and Exception Base: Implementation Design](WP-02-IMPLEMENTATION-DESIGN.md)
+- [WP-10 — Syscall ABI & Userspace Runtime](WP-10.md) (owner-accepted; formal closure pending)
 - [WP-13 — CPU Capability Enablement Design](../architecture/CPU-CAPABILITY-ENABLEMENT.md) (proposed; design only)

@@ -23,8 +23,6 @@ The accepted architecture, ADRs, technical contracts, freeze records, reviews, a
 
 ## Branch policy
 
-- main is the stable repository baseline.
-- dev is the active integration branch.
+- `main` is the stable repository baseline and must remain untouched unless the owner explicitly authorizes a change there.
 - `dev` is the active integration branch and the target for authorized work-package changes.
-- Keep `main` untouched as the stable repository baseline unless the owner explicitly authorizes a change there.
 - Do not create a separate work branch or pull request unless explicitly requested or required to contain an exceptional risk.
