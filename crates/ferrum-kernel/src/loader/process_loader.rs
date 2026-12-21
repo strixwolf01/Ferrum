@@ -7,7 +7,9 @@
 use crate::arch::x86_64::gdt_tss::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::cap::RevocationAuthority;
 use crate::domain::{DomainKind, DomainManager, ManagedDomainId};
-use crate::pmm::{FrameExtentHandle, PmmAllocator, PreservedReclaim, ReclamationEvidence};
+use crate::pmm::{
+    FrameExtentHandle, PmmAllocator, PmmError, PreservedReclaim, ReclamationEvidence,
+};
 use crate::proc::{ProcessId, ProcessManager};
 use crate::sched::Scheduler;
 use crate::syscall::{SyscallFrame, UserBootInfo};
@@ -17,7 +19,9 @@ use crate::thread::{
 use crate::vmm::paging::{HardwareTlb, MapPermissions, PhysPageAccessor, VirtRange};
 use crate::vmm::{AddressSpaceHandle, VmmManager};
 
-use super::elf64::{ElfError, PAGE_SIZE, ValidatedElf64, validate_static_elf64};
+use super::elf64::{
+    ElfError, MAX_USER_LOAD_SEGMENTS, PAGE_SIZE, ValidatedElf64, validate_static_elf64,
+};
 
 pub const DEFAULT_USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
 pub const DEFAULT_USER_STACK_PAGES: u64 = 4;
@@ -39,28 +43,54 @@ pub enum LoadError {
     SchedulerEnqueueFailed,
 }
 
+/// Maximum number of `FrameExtentHandle`s a single loader transaction can allocate:
+/// up to `MAX_USER_LOAD_SEGMENTS` (4) `PT_LOAD` segments + 1 user stack + 1 `UserBootInfo`.
+pub const MAX_UNRESOLVED_EXTENTS: usize = MAX_USER_LOAD_SEGMENTS + 2;
+
 /// Bounded, allocation-free record of cleanup failures observed during startup rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupFailures {
     pub unpin_failed: bool,
     pub abort_failed: bool,
     pub destroy_failed: bool,
+    pub extent_quarantined: bool,
     pub reclaim_failed: bool,
 }
 
 impl CleanupFailures {
     pub const fn any(self) -> bool {
-        self.unpin_failed || self.abort_failed || self.destroy_failed || self.reclaim_failed
+        self.unpin_failed
+            || self.abort_failed
+            || self.destroy_failed
+            || self.extent_quarantined
+            || self.reclaim_failed
     }
 }
 
+/// Preserved move-only ownership state for a `FrameExtentHandle` whose rollback
+/// reclamation did not finish with `PreservedReclaim::Freed`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnresolvedExtent {
+    /// Explicitly quarantined in PMM; handle retained for recovery/audit.
+    Quarantined(FrameExtentHandle),
+    /// Reclamation itself failed; state remains unresolved and handle is retained.
+    ReclaimFailed {
+        error: PmmError,
+        handle: FrameExtentHandle,
+    },
+}
+
 /// Compound startup failure preserving the primary error, any rollback cleanup
-/// failures, and the aborted `ProcessId` (when allocated) for ownership inspection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// failures, the aborted `ProcessId` (when allocated), and all unresolved
+/// move-only `AddressSpaceHandle` / `FrameExtentHandle` ownership tokens.
+#[derive(Debug, PartialEq, Eq)]
 pub struct LoadFailure {
     pub primary: LoadError,
     pub cleanup: CleanupFailures,
     pub process: Option<ProcessId>,
+    pub unresolved_address_space: Option<AddressSpaceHandle>,
+    pub unresolved_extents: [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
+    pub unresolved_extent_count: usize,
 }
 
 impl LoadFailure {
@@ -71,9 +101,13 @@ impl LoadFailure {
                 unpin_failed: false,
                 abort_failed: false,
                 destroy_failed: false,
+                extent_quarantined: false,
                 reclaim_failed: false,
             },
             process: None,
+            unresolved_address_space: None,
+            unresolved_extents: [const { None }; MAX_UNRESOLVED_EXTENTS],
+            unresolved_extent_count: 0,
         }
     }
 }
@@ -105,7 +139,8 @@ pub struct LoadUserParams<'a> {
 /// Performs complete pre-validation, staged allocation, W^X mapping, `Process`/
 /// `Domain`/`Thread` creation, `ThreadManager::initialize_user_thread`, publication,
 /// and `Scheduler::enqueue_ready`, with rollback on any failure.
-#[allow(clippy::too_many_arguments)]
+// Allocation-free `no_std`: `LoadFailure` retains bounded move-only handles inline (no `Box`).
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub fn load_and_spawn_user_process(
     pmm: &mut PmmAllocator,
     vmm: &mut VmmManager,
@@ -127,14 +162,17 @@ pub fn load_and_spawn_user_process(
         .create_address_space(pmm, mem)
         .map_err(|_| LoadFailure::primary_only(LoadError::VmmCreateFailed))?;
 
-    // Helper for rolling back AddressSpace (and optional Process) without masking cleanup errors.
-    let fail = |pmm: &mut PmmAllocator,
-                vmm: &mut VmmManager,
-                mem: &mut dyn PhysPageAccessor,
-                h: AddressSpaceHandle,
-                primary: LoadError,
-                process: Option<ProcessId>,
-                mut cleanup: CleanupFailures|
+    // Helper for rolling back AddressSpace (and optional Process) without masking cleanup errors
+    // or dropping unresolved move-only ownership handles.
+    let fail_ext = |pmm: &mut PmmAllocator,
+                    vmm: &mut VmmManager,
+                    mem: &mut dyn PhysPageAccessor,
+                    h: AddressSpaceHandle,
+                    primary: LoadError,
+                    process: Option<ProcessId>,
+                    mut cleanup: CleanupFailures,
+                    unresolved_extents: [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
+                    unresolved_extent_count: usize|
      -> LoadFailure {
         if let Some(pid) = process
             && procs
@@ -143,26 +181,68 @@ pub fn load_and_spawn_user_process(
         {
             cleanup.abort_failed = true;
         }
-        if vmm.destroy(pmm, mem, h).is_err() {
-            cleanup.destroy_failed = true;
-        }
+        let unresolved_address_space = match vmm.destroy_preserving(pmm, mem, h) {
+            Ok(()) => None,
+            Err((_e, h_back)) => {
+                cleanup.destroy_failed = true;
+                Some(h_back)
+            }
+        };
         LoadFailure {
             primary,
             cleanup,
             process,
+            unresolved_address_space,
+            unresolved_extents,
+            unresolved_extent_count,
         }
     };
+    let fail = |pmm: &mut PmmAllocator,
+                vmm: &mut VmmManager,
+                mem: &mut dyn PhysPageAccessor,
+                h: AddressSpaceHandle,
+                primary: LoadError,
+                process: Option<ProcessId>,
+                cleanup: CleanupFailures|
+     -> LoadFailure {
+        fail_ext(
+            pmm,
+            vmm,
+            mem,
+            h,
+            primary,
+            process,
+            cleanup,
+            [const { None }; MAX_UNRESOLVED_EXTENTS],
+            0,
+        )
+    };
 
-    let record_reclaim =
-        |pmm: &mut PmmAllocator, ext: FrameExtentHandle, cleanup: &mut CleanupFailures| {
-            match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
-                PreservedReclaim::Freed => {}
-                PreservedReclaim::Quarantined(_h) | PreservedReclaim::Failed(_, _h) => {
-                    // Handle remains explicitly quarantined/allocated in PMM; surface cleanup status.
-                    cleanup.reclaim_failed = true;
-                }
+    let fail_with_reclaim = |pmm: &mut PmmAllocator,
+                             vmm: &mut VmmManager,
+                             mem: &mut dyn PhysPageAccessor,
+                             h: AddressSpaceHandle,
+                             ext: FrameExtentHandle,
+                             primary: LoadError|
+     -> LoadFailure {
+        let mut cleanup = CleanupFailures::default();
+        let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
+        let mut count = 0usize;
+        match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
+            PreservedReclaim::Freed => {}
+            PreservedReclaim::Quarantined(eh) => {
+                cleanup.extent_quarantined = true;
+                unresolved[0] = Some(UnresolvedExtent::Quarantined(eh));
+                count = 1;
             }
-        };
+            PreservedReclaim::Failed(error, eh) => {
+                cleanup.reclaim_failed = true;
+                unresolved[0] = Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
+                count = 1;
+            }
+        }
+        fail_ext(pmm, vmm, mem, h, primary, None, cleanup, unresolved, count)
+    };
 
     // 3. Allocate, populate (zero-filled BSS), and map all PT_LOAD segments with strict W^X.
     for &seg in elf.segments.iter().take(elf.segment_count) {
@@ -199,16 +279,13 @@ pub fn load_and_spawn_user_process(
         let vrange = match VirtRange::from_base_pages(seg.page_start, pages) {
             Ok(vr) => vr,
             Err(_) => {
-                let mut cleanup = CleanupFailures::default();
-                record_reclaim(pmm, extent, &mut cleanup);
-                return Err(fail(
+                return Err(fail_with_reclaim(
                     pmm,
                     vmm,
                     mem,
                     as_handle,
+                    extent,
                     LoadError::VmmMapFailed,
-                    None,
-                    cleanup,
                 ));
             }
         };
@@ -221,16 +298,13 @@ pub fn load_and_spawn_user_process(
             .map_user_range(pmm, mem, tlb, &as_handle, vrange, &extent, 0, perms)
             .is_err()
         {
-            let mut cleanup = CleanupFailures::default();
-            record_reclaim(pmm, extent, &mut cleanup);
-            return Err(fail(
+            return Err(fail_with_reclaim(
                 pmm,
                 vmm,
                 mem,
                 as_handle,
+                extent,
                 LoadError::VmmMapFailed,
-                None,
-                cleanup,
             ));
         }
     }
@@ -260,16 +334,13 @@ pub fn load_and_spawn_user_process(
         match VirtRange::from_base_pages(DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_PAGES) {
             Ok(vr) => vr,
             Err(_) => {
-                let mut cleanup = CleanupFailures::default();
-                record_reclaim(pmm, ustack_ext, &mut cleanup);
-                return Err(fail(
+                return Err(fail_with_reclaim(
                     pmm,
                     vmm,
                     mem,
                     as_handle,
+                    ustack_ext,
                     LoadError::VmmMapFailed,
-                    None,
-                    cleanup,
                 ));
             }
         };
@@ -290,16 +361,13 @@ pub fn load_and_spawn_user_process(
         )
         .is_err()
     {
-        let mut cleanup = CleanupFailures::default();
-        record_reclaim(pmm, ustack_ext, &mut cleanup);
-        return Err(fail(
+        return Err(fail_with_reclaim(
             pmm,
             vmm,
             mem,
             as_handle,
+            ustack_ext,
             LoadError::VmmMapFailed,
-            None,
-            cleanup,
         ));
     }
 
@@ -327,16 +395,13 @@ pub fn load_and_spawn_user_process(
     let binfo_vr = match VirtRange::from_base_pages(DEFAULT_USER_BOOT_INFO_VA, 1) {
         Ok(vr) => vr,
         Err(_) => {
-            let mut cleanup = CleanupFailures::default();
-            record_reclaim(pmm, binfo_ext, &mut cleanup);
-            return Err(fail(
+            return Err(fail_with_reclaim(
                 pmm,
                 vmm,
                 mem,
                 as_handle,
+                binfo_ext,
                 LoadError::VmmMapFailed,
-                None,
-                cleanup,
             ));
         }
     };
@@ -357,16 +422,13 @@ pub fn load_and_spawn_user_process(
         )
         .is_err()
     {
-        let mut cleanup = CleanupFailures::default();
-        record_reclaim(pmm, binfo_ext, &mut cleanup);
-        return Err(fail(
+        return Err(fail_with_reclaim(
             pmm,
             vmm,
             mem,
             as_handle,
+            binfo_ext,
             LoadError::VmmMapFailed,
-            None,
-            cleanup,
         ));
     }
 

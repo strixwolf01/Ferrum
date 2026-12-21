@@ -180,7 +180,7 @@ mod tests {
     };
     use crate::domain::{DomainKind, DomainManager};
     use crate::ipc::{EndpointAuth, IpcManager, IpcMessage};
-    use crate::loader::{LoadError, LoadUserParams, load_and_spawn_user_process};
+    use crate::loader::{LoadError, LoadUserParams, UnresolvedExtent, load_and_spawn_user_process};
     use crate::pmm::PmmAllocator;
     use crate::proc::ProcessManager;
     use crate::sched::Scheduler;
@@ -1151,42 +1151,39 @@ mod tests {
         );
         assert_eq!(after_partial.free_frames, after_kernel.free_frames - 6);
 
-        // 3. Deterministic cleanup-failure surfacing: fail page-table mutations after the
-        //    address space is published so `vmm.destroy` fails during rollback, and assert
-        //    BOTH the original `ThreadInitFailed` AND `cleanup.destroy_failed == true`.
-        struct FailAfterLoadPhysMem<'a> {
+        // 3. Deterministic post-allocation `vmm.destroy_preserving()` failure:
+        //    First count exact `page_mut` calls needed for a load that reaches
+        //    `initialize_user_thread` (AddressSpace + PT_LOAD + stack + bootinfo + publish).
+        struct CountingPhysMem<'a> {
             inner: &'a mut MockPhysMem,
-            fail_reads: bool,
-            ref_calls: usize,
-            fail_at_ref: usize,
+            mut_calls: Cell<usize>,
+            fail_at_mut: usize,
         }
-        impl PhysPageAccessor for FailAfterLoadPhysMem<'_> {
+        impl PhysPageAccessor for CountingPhysMem<'_> {
             unsafe fn page_ref(&self, phys_addr: u64) -> Result<&PageTable, VmmError> {
-                if self.fail_reads && self.ref_calls >= self.fail_at_ref {
+                if self.fail_at_mut > 0 && self.mut_calls.get() >= self.fail_at_mut {
                     return Err(VmmError::HardwareAccessFailed);
                 }
                 unsafe { self.inner.page_ref(phys_addr) }
             }
             unsafe fn page_mut(&mut self, phys_addr: u64) -> Result<&mut PageTable, VmmError> {
-                self.ref_calls += 1;
-                if self.fail_reads && self.ref_calls >= self.fail_at_ref {
+                let next = self.mut_calls.get() + 1;
+                self.mut_calls.set(next);
+                if self.fail_at_mut > 0 && next >= self.fail_at_mut {
                     return Err(VmmError::HardwareAccessFailed);
                 }
                 unsafe { self.inner.page_mut(phys_addr) }
             }
         }
-        // Trigger `vmm.destroy` failure deterministically by failing `page_mut` right after
-        // the `map_user_range` calls succeed (3 segments: PT_LOAD + stack + bootinfo).
-        let mut fail_mem = FailAfterLoadPhysMem {
+        let mut counting_mem = CountingPhysMem {
             inner: &mut mem,
-            fail_reads: true,
-            ref_calls: 0,
-            fail_at_ref: 1,
+            mut_calls: Cell::new(0),
+            fail_at_mut: 0,
         };
-        let cleanup_err = load_and_spawn_user_process(
+        let count_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
-            &mut fail_mem,
+            &mut counting_mem,
             &tlb,
             &domains,
             &revocation,
@@ -1220,27 +1217,23 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(cleanup_err.primary, LoadError::VmmCreateFailed);
-        assert_eq!(sched.runnable_count().unwrap(), 0);
-        let after_cleanup_fail = pmm.stats();
-        assert_eq!(
-            after_cleanup_fail.free_frames
-                + after_cleanup_fail.allocated_frames
-                + after_cleanup_fail.quarantined_frames,
-            after_kernel.total_admitted_frames
-        );
+        assert_eq!(count_err.primary, LoadError::ThreadInitFailed);
+        let total_muts_with_destroy = counting_mem.mut_calls.get();
+        assert!(total_muts_with_destroy > 1);
+        let before_destroy_fail = pmm.stats();
 
-        // Also force `vmm.destroy` specifically to fail on a post-allocation `VmmMapFailed`.
-        let mut fail_map_mem = FailAfterLoadPhysMem {
+        // Fail on the last `page_mut` call so AddressSpace creation, all 3 user extent
+        // mappings, and `publish` succeed, `initialize_user_thread` fails, AND
+        // `vmm.destroy_preserving()` itself fails during rollback!
+        let mut destroy_fail_mem = CountingPhysMem {
             inner: &mut mem,
-            fail_reads: true,
-            ref_calls: 0,
-            fail_at_ref: 5,
+            mut_calls: Cell::new(0),
+            fail_at_mut: total_muts_with_destroy,
         };
-        let compound_err = load_and_spawn_user_process(
+        let destroy_fail_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
-            &mut fail_map_mem,
+            &mut destroy_fail_mem,
             &tlb,
             &domains,
             &revocation,
@@ -1274,8 +1267,74 @@ mod tests {
             },
         )
         .unwrap_err();
+        assert_eq!(destroy_fail_err.primary, LoadError::ThreadInitFailed);
+        assert!(destroy_fail_err.cleanup.destroy_failed);
+        let retained_as = destroy_fail_err
+            .unresolved_address_space
+            .expect("failed vmm.destroy must retain AddressSpaceHandle");
+        assert_eq!(retained_as.root_phys().len(), 4096);
+        let failed_pid = destroy_fail_err.process.expect("process was allocated");
+        assert!(procs.discover_ready(failed_pid).is_err());
+        assert_eq!(sched.runnable_count().unwrap(), 0);
+        let after_destroy_fail = pmm.stats();
+        assert_eq!(
+            after_destroy_fail.free_frames
+                + after_destroy_fail.allocated_frames
+                + after_destroy_fail.quarantined_frames,
+            after_kernel.total_admitted_frames
+        );
+        assert!(after_destroy_fail.allocated_frames > before_destroy_fail.allocated_frames);
+
+        // 4. Deterministic quarantined `FrameExtentHandle` retention on `VmmMapFailed`.
+        let mut fail_map_mem = CountingPhysMem {
+            inner: &mut mem,
+            mut_calls: Cell::new(0),
+            fail_at_mut: 5,
+        };
+        let compound_err = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut fail_map_mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1106,
+                elf_bytes: &valid_elf,
+                hhdm_offset: 0,
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+            },
+        )
+        .unwrap_err();
         assert_eq!(compound_err.primary, LoadError::VmmMapFailed);
-        assert!(compound_err.cleanup.reclaim_failed);
+        assert!(compound_err.cleanup.extent_quarantined);
+        assert_eq!(compound_err.unresolved_extent_count, 1);
+        assert!(matches!(
+            compound_err.unresolved_extents[0],
+            Some(UnresolvedExtent::Quarantined(ref h)) if h.frame_count() >= 1
+        ));
         assert_eq!(sched.runnable_count().unwrap(), 0);
         let after_compound = pmm.stats();
         assert_eq!(
@@ -1285,6 +1344,6 @@ mod tests {
             after_kernel.total_admitted_frames
         );
         // The uncertain extent is explicitly quarantined, never silently lost or force-reclaimed.
-        assert!(after_compound.quarantined_frames > after_kernel.quarantined_frames);
+        assert!(after_compound.quarantined_frames > after_destroy_fail.quarantined_frames);
     }
 }

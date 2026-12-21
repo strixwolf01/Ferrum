@@ -12,5 +12,6 @@ pub use elf64::{
 };
 pub use process_loader::{
     CleanupFailures, DEFAULT_USER_BOOT_INFO_VA, DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_PAGES,
-    LoadError, LoadFailure, LoadUserParams, LoadedUserProcess, load_and_spawn_user_process,
+    LoadError, LoadFailure, LoadUserParams, LoadedUserProcess, MAX_UNRESOLVED_EXTENTS,
+    UnresolvedExtent, load_and_spawn_user_process,
 };

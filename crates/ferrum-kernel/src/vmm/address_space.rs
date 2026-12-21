@@ -1266,24 +1266,29 @@ impl VmmManager {
     /// Destroys an inactive Address Space, resolving mapping pins and verifying
     /// every PMM page-table reclamation result. Preserves unresolved handles in
     /// `Quarantined` rather than reusing the slot.
-    pub fn destroy(
+    /// Destroys a non-active, unpinned Address Space and reclaims/quarantines its frames,
+    /// returning the unresolved `AddressSpaceHandle` on failure so callers never drop ownership.
+    pub fn destroy_preserving(
         &mut self,
         pmm: &mut PmmAllocator,
         mem: &mut dyn PhysPageAccessor,
         handle: AddressSpaceHandle,
-    ) -> Result<(), VmmError> {
-        let idx = self.validate_handle(&handle)?;
+    ) -> Result<(), (VmmError, AddressSpaceHandle)> {
+        let idx = match self.validate_handle(&handle) {
+            Ok(i) => i,
+            Err(e) => return Err((e, handle)),
+        };
         if self.active_slot == Some(idx)
             || self.spaces[idx].thread_refs > 0
             || self.spaces[idx].total_copy_pins > 0
         {
-            return Err(VmmError::AddressSpaceActive);
+            return Err((VmmError::AddressSpaceActive, handle));
         }
         if !matches!(
             self.spaces[idx].state,
             AddressSpaceState::PrivateBuilding | AddressSpaceState::Published
         ) {
-            return Err(VmmError::InvalidLifecycleState);
+            return Err((VmmError::InvalidLifecycleState, handle));
         }
         self.spaces[idx].state = AddressSpaceState::Closing;
 
@@ -1303,7 +1308,7 @@ impl VmmManager {
                     .is_err()
                     {
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
-                        return Err(VmmError::HardwareAccessFailed);
+                        return Err((VmmError::HardwareAccessFailed, handle));
                     }
                 }
                 m.active = false;
@@ -1316,7 +1321,7 @@ impl VmmManager {
                     m.backing_generation,
                 ) {
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
-                    return Err(VmmError::PmmError(e));
+                    return Err((VmmError::PmmError(e), handle));
                 }
                 self.spaces[idx].mappings[i].pin_held = false;
             }
@@ -1330,12 +1335,12 @@ impl VmmManager {
                     PreservedReclaim::Quarantined(h_back) => {
                         *slot = Some(h_back);
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
-                        return Err(VmmError::InvalidLifecycleState);
+                        return Err((VmmError::InvalidLifecycleState, handle));
                     }
                     PreservedReclaim::Failed(e, h_back) => {
                         *slot = Some(h_back);
                         self.spaces[idx].state = AddressSpaceState::Quarantined;
-                        return Err(VmmError::PmmError(e));
+                        return Err((VmmError::PmmError(e), handle));
                     }
                 }
             }
@@ -1349,12 +1354,12 @@ impl VmmManager {
                 PreservedReclaim::Quarantined(root_back) => {
                     self.spaces[idx].root_frame = Some(root_back);
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
-                    return Err(VmmError::InvalidLifecycleState);
+                    return Err((VmmError::InvalidLifecycleState, handle));
                 }
                 PreservedReclaim::Failed(e, root_back) => {
                     self.spaces[idx].root_frame = Some(root_back);
                     self.spaces[idx].state = AddressSpaceState::Quarantined;
-                    return Err(VmmError::PmmError(e));
+                    return Err((VmmError::PmmError(e), handle));
                 }
             }
         }
@@ -1367,6 +1372,16 @@ impl VmmManager {
             self.spaces[idx].state = AddressSpaceState::Retired;
         }
         Ok(())
+    }
+
+    pub fn destroy(
+        &mut self,
+        pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        handle: AddressSpaceHandle,
+    ) -> Result<(), VmmError> {
+        self.destroy_preserving(pmm, mem, handle)
+            .map_err(|(e, _)| e)
     }
 
     pub fn space_state(&self, handle: &AddressSpaceHandle) -> Result<AddressSpaceState, VmmError> {
