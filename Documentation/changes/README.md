@@ -20,4 +20,5 @@ A change that alters a frozen contract must be proposed and reviewed in Document
 - [WP-02 — x86_64 Entry and Exception Base: Implementation Design](WP-02-IMPLEMENTATION-DESIGN.md)
 - [WP-10 — Syscall ABI & Userspace Runtime](WP-10.md) (owner-accepted and formally closed, 2026-12-21)
 - [WP-11 — Diagnostic Userspace Service](WP-11.md) (accepted and formally closed, 2026-12-21)
+- [WP-12 — First Vertical-Slice Verification Report](WP-12.md) (verification evidence ready; awaiting independent review and owner acceptance)
 - [WP-13 — CPU Capability Enablement Design](../architecture/CPU-CAPABILITY-ENABLEMENT.md) (proposed; design only)
