@@ -638,10 +638,10 @@ fn exec_sys_ipc_wait(
         };
         let Some(internal) = lease.internal_token else {
             let rel_res = mgrs.completions.release_op_lease_or_defer(lease);
-            if let Err(_e) = rel_res {
-                // Primary error (ERR_STALE_COMPLETION) takes precedence; release is deferred.
-            }
-            return SyscallOutcome::err(ERR_STALE_COMPLETION);
+            return match super::finish_with_lease_release(Err(ERR_STALE_COMPLETION), rel_res) {
+                Ok(v) => SyscallOutcome::ok(v),
+                Err(e) => SyscallOutcome::err(e),
+            };
         };
         // Fast-path: if the completion is already terminal, avoid blocking.
         let polled = mgrs.ipc.poll_completion(internal);

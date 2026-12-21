@@ -269,7 +269,10 @@ pub fn exec_diag_write(
 /// When `primary` is `Ok(v)` and `rel` is `Err(e)`, surfaces `Err(e)` so release failures
 /// are never silently discarded.
 #[inline]
-fn finish_with_lease_release<T>(primary: Result<T, u64>, rel: Result<(), u64>) -> Result<T, u64> {
+pub(crate) fn finish_with_lease_release<T>(
+    primary: Result<T, u64>,
+    rel: Result<(), u64>,
+) -> Result<T, u64> {
     match primary {
         Ok(v) => rel.map(|()| v),
         Err(e) => Err(e),
@@ -329,18 +332,18 @@ pub fn exec_ipc_poll_completion(
     };
     match ipc.consume_completion(claimed_internal) {
         Ok(_) => {
-            let _ = table.with_table(|t| t.finish_consume(lease, false));
-            Ok(1)
+            let fin_res = table.finish_consume_or_defer(lease, false);
+            finish_with_lease_release(Ok(1), fin_res)
         }
         Err(IpcError::AlreadyTerminal)
         | Err(IpcError::StaleCompletion)
         | Err(IpcError::NotFound) => {
-            let _ = table.with_table(|t| t.finish_consume(lease, false));
-            Err(ERR_STALE_COMPLETION)
+            let fin_res = table.finish_consume_or_defer(lease, false);
+            finish_with_lease_release(Err(ERR_STALE_COMPLETION), fin_res)
         }
         Err(e) => {
-            let _ = table.with_table(|t| t.finish_consume(lease, true));
-            Err(completion::map_ipc_err(e))
+            let fin_res = table.finish_consume_or_defer(lease, true);
+            finish_with_lease_release(Err(completion::map_ipc_err(e)), fin_res)
         }
     }
 }

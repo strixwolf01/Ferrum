@@ -469,14 +469,21 @@ impl Default for UserCompletionTableInner {
     }
 }
 
-/// Lock-free, identity-checked, exactly-once deferred operation-lease release cell.
-/// Keyed by `(token_lo, token_hi)` and per-lease bitmask `mask`, so:
-/// - Releasing the same logical `CompletionLeaseToken` twice ORs the same bit (idempotent).
-/// - A deferred release can never decrement an unrelated lease or survive slot reuse.
+const CONSUME_FIN_NONE: u8 = 0;
+const CONSUME_FIN_DONE: u8 = 1;
+const CONSUME_FIN_RETRY: u8 = 2;
+
+/// Lock-free, identity-checked, exactly-once deferred operation-lease release and
+/// consume-finalization cell. Keyed by `(token_lo, token_hi)` and per-lease bitmask
+/// `mask`, so:
+/// - Releasing/finalizing the same logical `CompletionLeaseToken` twice ORs the same
+///   bit (idempotent / exactly-once).
+/// - A deferred operation can never decrement an unrelated lease or affect a reused slot.
 struct PendingOpReleaseCell {
     token_lo: AtomicU64,
     token_hi: AtomicU64,
     mask: AtomicU32,
+    consume_fin: AtomicU8,
 }
 
 impl PendingOpReleaseCell {
@@ -485,6 +492,7 @@ impl PendingOpReleaseCell {
             token_lo: AtomicU64::new(0),
             token_hi: AtomicU64::new(0),
             mask: AtomicU32::new(0),
+            consume_fin: AtomicU8::new(CONSUME_FIN_NONE),
         }
     }
 }
@@ -511,13 +519,24 @@ impl UserCompletionTable {
         for idx in 0..MAX_USER_COMPLETION_ENTRIES {
             let cell = &self.pending_op_releases[idx];
             let mask = cell.mask.swap(0, Ordering::AcqRel);
-            if mask == 0 {
+            let fin = cell.consume_fin.swap(CONSUME_FIN_NONE, Ordering::AcqRel);
+            if mask == 0 && fin == CONSUME_FIN_NONE {
                 continue;
             }
             let p_lo = cell.token_lo.load(Ordering::Acquire);
             let p_hi = cell.token_hi.load(Ordering::Acquire);
             let e = &mut guard.entries[idx];
             if e.token_lo == p_lo && e.token_hi == p_hi {
+                match fin {
+                    CONSUME_FIN_DONE => {
+                        e.consume_retry_pending = false;
+                        e.internal_token = None;
+                    }
+                    CONSUME_FIN_RETRY => {
+                        e.consume_retry_pending = true;
+                    }
+                    _ => {}
+                }
                 e.active_lease_mask &= !mask;
                 e.active_ops = e.active_lease_mask.count_ones() as u16;
                 if e.state == CompletionEntryState::Retiring
@@ -582,9 +601,66 @@ impl UserCompletionTable {
         }
     }
 
+    /// Finalizes a consume operation immediately under lock; if `try_lock()` fails,
+    /// durably records `(token_lo, token_hi, lease_bit, consume_fin)` in the slot's
+    /// lock-free `PendingOpReleaseCell` (replayed before reuse/retirement) and returns
+    /// `Err(ERR_INTERNAL)`.
+    pub fn finish_consume_or_defer(
+        &self,
+        lease: CompletionLeaseToken,
+        retryable_failure: bool,
+    ) -> Result<(), u64> {
+        if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES || lease.lease_bit >= 32 {
+            return Err(ERR_INTERNAL);
+        }
+        match self.try_lock_inner() {
+            Ok(mut guard) => {
+                guard.finish_consume(lease, retryable_failure);
+                Ok(())
+            }
+            Err(e) => {
+                let cell = &self.pending_op_releases[lease.slot_idx];
+                cell.token_lo.store(lease.token_lo, Ordering::Release);
+                cell.token_hi.store(lease.token_hi, Ordering::Release);
+                cell.consume_fin.store(
+                    if retryable_failure {
+                        CONSUME_FIN_RETRY
+                    } else {
+                        CONSUME_FIN_DONE
+                    },
+                    Ordering::Release,
+                );
+                cell.mask
+                    .fetch_or(1u32 << lease.lease_bit, Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_release_mask_for_test(&self, idx: usize) -> u32 {
         self.pending_op_releases[idx].mask.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_consume_fin_for_test(&self, idx: usize) -> u8 {
+        self.pending_op_releases[idx]
+            .consume_fin
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_stale_pending_release_for_test(
+        &self,
+        idx: usize,
+        token_lo: u64,
+        token_hi: u64,
+        mask: u32,
+    ) {
+        let cell = &self.pending_op_releases[idx];
+        cell.token_lo.store(token_lo, Ordering::Release);
+        cell.token_hi.store(token_hi, Ordering::Release);
+        cell.mask.store(mask, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -618,7 +694,7 @@ impl UserCompletionTable {
             } else {
                 false
             };
-            self.with_table(|t| t.finish_consume(lease, retryable))?;
+            self.finish_consume_or_defer(lease, retryable)?;
         }
         Ok(still_pending)
     }

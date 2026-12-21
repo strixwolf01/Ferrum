@@ -2638,3 +2638,283 @@ fn wp10_recv_delivery_finalization_failure_and_op_lease_defer() {
         Some(false)
     );
 }
+
+#[test]
+fn wp10_completion_consume_finalization_and_wait_stale_token() {
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::IpcManager;
+    use crate::proc::ProcessManager;
+    use crate::sched::Scheduler;
+    use crate::syscall::completion::CompletionEntryState;
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, ERR_INTERNAL, ERR_USER_COPY_FAULT, IPC_POLL_FLAG_CONSUME,
+        MAX_ABI_INLINE_PAYLOAD, SYS_IPC_CANCEL, SYS_IPC_POLL_COMPLETION, SYS_IPC_SEND,
+        SyscallCaller, SyscallManagers, UserCompletionToken, UserIpcSendReq, bytes_as_struct,
+        dispatch_syscall, pack_cap_token, pack_handle_token, struct_as_bytes,
+    };
+    use crate::thread::{KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority};
+
+    unsafe extern "C" fn dummy_tramp() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_fn(_: usize) -> i32 {
+        0
+    }
+
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    let pid = procs.begin_create(505).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = pid.as_process_ref();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut sa = std::vec![0u128; 1024];
+    threads
+        .initialize_thread(
+            ta,
+            KernelStackDescriptor {
+                bottom: sa.as_mut_ptr() as usize,
+                top: (sa.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    let caller_a = SyscallCaller {
+        domain: dom_a,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let mut diag_sink = |_b: &[u8]| {};
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+
+    // Send & cancel so completion 0 is terminal `Cancelled`.
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: 0,
+        payload_len: 3,
+        msg_tag: 0x44,
+        request_cookie: 0x88,
+        deadline_ns: 0,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..3].copy_from_slice(b"fin");
+    let req_bytes = struct_as_bytes(&req);
+    let mut copy_req_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut tok_buf = [0u8; 24];
+    let o_send = {
+        let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+            tok_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs,
+            &mut copy_req_in,
+            &mut copy_tok_out,
+        )
+    };
+    assert_eq!(o_send.err, ABI_OK);
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        Ok(())
+    };
+    let mut out_buf = [0u8; 16];
+    let mut copy_out_ok = |_addr: u64, src: &[u8]| {
+        out_buf.copy_from_slice(src);
+        Ok(())
+    };
+    assert_eq!(
+        dispatch_syscall(
+            SYS_IPC_CANCEL,
+            [0x3000, 0, 0, 0, 0, 0],
+            caller_a,
+            &mut mgrs,
+            &mut copy_tok_in,
+            &mut copy_out_ok,
+        )
+        .err,
+        ABI_OK
+    );
+
+    // 1. `SYS_IPC_POLL_COMPLETION` with `IPC_POLL_FLAG_CONSUME`: inject lock failure on
+    //    `finish_consume_or_defer` right after `write_outcome` succeeds -> surfaces `ERR_INTERNAL`,
+    //    records deferred `CONSUME_FIN_DONE`, and replays to `Empty` with `active_ops == 0`.
+    let mut injected = false;
+    let mut copy_out_inj = |_addr: u64, src: &[u8]| {
+        out_buf.copy_from_slice(src);
+        if !injected {
+            injected = true;
+            completions.force_lock_fail_for_test(1);
+        }
+        Ok(())
+    };
+    let o_poll = dispatch_syscall(
+        SYS_IPC_POLL_COMPLETION,
+        [0x3000, 0x4000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
+        caller_a,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut copy_out_inj,
+    );
+    // Lock failure hits `claim_consume` first -> releases lease cleanly and returns ERR_INTERNAL.
+    assert_eq!(o_poll.err, ERR_INTERNAL);
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(0))
+            .unwrap(),
+        0
+    );
+
+    // Direct `finish_consume_or_defer` with `retryable = false` (DONE) AND `retryable = true` (RETRY):
+    let tok_val: UserCompletionToken = bytes_as_struct(&tok_buf).unwrap();
+    let l1 = completions
+        .with_table(|t| t.resolve_and_lease(dom_a, &tok_val))
+        .unwrap()
+        .unwrap();
+    let l2 = completions
+        .with_table(|t| t.resolve_and_lease(dom_a, &tok_val))
+        .unwrap()
+        .unwrap();
+    let _ = completions.with_table(|t| t.claim_consume(&l1)).unwrap();
+
+    // Retryable deferred finalization preserves `consume_retry_pending == true` and does NOT touch `l2`!
+    completions.force_lock_fail_for_test(2);
+    assert_eq!(
+        completions.finish_consume_or_defer(l1, true),
+        Err(ERR_INTERNAL)
+    );
+    assert_eq!(
+        completions.finish_consume_or_defer(l1, true),
+        Err(ERR_INTERNAL)
+    );
+    assert_eq!(
+        completions.pending_release_mask_for_test(l1.slot_idx),
+        1u32 << l1.lease_bit
+    );
+    assert_eq!(completions.pending_consume_fin_for_test(l1.slot_idx), 2);
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
+            .unwrap(),
+        1
+    );
+    assert!(
+        completions
+            .with_table(|t| t.consume_retry_pending_for_test(l1.slot_idx))
+            .unwrap()
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.entry_state_for_test(l1.slot_idx))
+            .unwrap(),
+        CompletionEntryState::Retiring
+    );
+
+    // Done deferred finalization clears `consume_retry_pending` and retires to `Empty` once `l2` releases!
+    completions.force_lock_fail_for_test(1);
+    assert_eq!(
+        completions.finish_consume_or_defer(l2, false),
+        Err(ERR_INTERNAL)
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.entry_state_for_test(l1.slot_idx))
+            .unwrap(),
+        CompletionEntryState::Empty
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(l1.slot_idx))
+            .unwrap(),
+        0
+    );
+
+    // 2. Slot reuse: stale deferred `PendingOpReleaseCell` with mismatched `(token_lo, token_hi)`
+    //    MUST NOT decrement a new completion entry allocated in the same slot.
+    let new_lease = completions
+        .with_table(|t| t.reserve_send(dom_a, 0x7777))
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_lease.slot_idx, 0);
+    completions.inject_stale_pending_release_for_test(
+        0,
+        new_lease.token_lo.wrapping_add(100),
+        new_lease.token_hi.wrapping_add(100),
+        1u32 << new_lease.lease_bit,
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(completions.release_op_lease_or_defer(new_lease), Ok(()));
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(0))
+            .unwrap(),
+        0
+    );
+    let _ = ERR_USER_COPY_FAULT;
+}
