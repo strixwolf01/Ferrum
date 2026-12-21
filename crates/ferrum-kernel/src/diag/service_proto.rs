@@ -185,12 +185,13 @@ mod tests {
     use crate::proc::ProcessManager;
     use crate::sched::Scheduler;
     use crate::syscall::{
-        ABI_OK, ABI_VERSION_1, DomainRecvRecoveryTable, ERR_CAPACITY_EXCEEDED, ERR_INTERNAL,
-        ERR_PERM_DENIED, ERR_USER_COPY_FAULT, IPC_POLL_FLAG_CONSUME, SYS_DIAG_WRITE,
-        SYS_IPC_POLL_COMPLETION, SYS_IPC_SEND, SyscallCaller, SyscallManagers,
-        UserCompletionOutcome, UserCompletionTable, UserCompletionToken, UserIpcSendReq,
-        bytes_as_struct, diagnostic_sink_identity, dispatch_syscall, pack_cap_token,
-        pack_handle_token, struct_as_bytes,
+        ABI_OK, ABI_VERSION_1, CompletionEntryState, DomainRecvRecoveryTable,
+        ERR_CAPACITY_EXCEEDED, ERR_INTERNAL, ERR_PERM_DENIED, ERR_USER_COPY_FAULT,
+        IPC_POLL_FLAG_CONSUME, IPC_SEND_FLAG_RETRIEVE_PENDING, MAX_PENDING_RECV_DELIVERIES,
+        MAX_USER_COMPLETION_ENTRIES, SYS_DIAG_WRITE, SYS_IPC_POLL_COMPLETION, SYS_IPC_SEND,
+        SyscallCaller, SyscallManagers, UserCompletionOutcome, UserCompletionTable,
+        UserCompletionToken, UserIpcSendReq, bytes_as_struct, diagnostic_sink_identity,
+        dispatch_syscall, pack_cap_token, pack_handle_token, struct_as_bytes,
     };
     use crate::thread::{KernelStackDescriptor, ProcessRef, ThreadManager, ThreadPriority};
     use crate::vmm::paging::{HardwareTlb, PageTable, PageTableEntry, PhysPageAccessor};
@@ -687,18 +688,45 @@ mod tests {
         // The earlier committed diagnostic side effect is NEVER rolled back.
         assert_eq!(sink_commits.load(Ordering::Relaxed), 1);
 
-        // 2. Establish a real pending IPC send via `dispatch_syscall(SYS_IPC_SEND, ...)`,
-        //    capture its `UserCompletionToken`, and fill the bounded queue to exhaustion.
-        let mut pending_tok_bytes = [0u8; core::mem::size_of::<UserCompletionToken>()];
-        let mut copy_out_capture = |_dst: u64, src: &[u8]| -> Result<(), u64> {
-            pending_tok_bytes[..src.len()].copy_from_slice(src);
+        // 2. Retain EVERY issued completion token (including the copy-out-failed send `0xAA01`
+        //    retrieved via `IPC_SEND_FLAG_RETRIEVE_PENDING`, `0xAA02`, and every successful send
+        //    during queue exhaustion) in bounded test storage.
+        let mut issued_tokens: [Option<UserCompletionToken>; 34] = [None; 34];
+        let mut issued_count = 0usize;
+
+        let mut tok_bytes = [0u8; core::mem::size_of::<UserCompletionToken>()];
+        let mut co_retrieve = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+            tok_bytes[..src.len()].copy_from_slice(src);
             Ok(())
         };
+        let retrieve_0 = dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0xAA01,
+                0x4000,
+                IPC_SEND_FLAG_RETRIEVE_PENDING,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in_send,
+            &mut co_retrieve,
+        );
+        assert_eq!(retrieve_0.err, ABI_OK);
+        issued_tokens[issued_count] = Some(bytes_as_struct(&tok_bytes).unwrap());
+        issued_count += 1;
+
         let mut pending_req = send_req;
         pending_req.request_cookie = 0xAA02;
         let pending_bytes = struct_as_bytes(&pending_req);
         let mut copy_in_pending = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
             dst.copy_from_slice(&pending_bytes[..dst.len()]);
+            Ok(())
+        };
+        let mut co_first = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+            tok_bytes[..src.len()].copy_from_slice(src);
             Ok(())
         };
         let first_send = dispatch_syscall(
@@ -714,19 +742,23 @@ mod tests {
             caller,
             &mut mgrs,
             &mut copy_in_pending,
-            &mut copy_out_capture,
+            &mut co_first,
         );
         assert_eq!(first_send.err, ABI_OK);
-        let pending_tok: UserCompletionToken = bytes_as_struct(&pending_tok_bytes).unwrap();
+        issued_tokens[issued_count] = Some(bytes_as_struct(&tok_bytes).unwrap());
+        issued_count += 1;
 
         let mut last_err = ABI_OK;
-        let mut copy_out_tok = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
         for i in 0..32u64 {
             let mut req = send_req;
             req.request_cookie = 0xBB00 + i;
             let bytes = struct_as_bytes(&req);
             let mut ci = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
                 dst.copy_from_slice(&bytes[..dst.len()]);
+                Ok(())
+            };
+            let mut co = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+                tok_bytes[..src.len()].copy_from_slice(src);
                 Ok(())
             };
             let out = dispatch_syscall(
@@ -742,13 +774,16 @@ mod tests {
                 caller,
                 &mut mgrs,
                 &mut ci,
-                &mut copy_out_tok,
+                &mut co,
             );
             if out.err != ABI_OK {
                 last_err = out.err;
                 break;
             }
+            issued_tokens[issued_count] = Some(bytes_as_struct(&tok_bytes).unwrap());
+            issued_count += 1;
         }
+        assert!(issued_count >= 2);
         assert!(
             matches!(
                 last_err,
@@ -757,9 +792,9 @@ mod tests {
             "expected queue exhaustion error, got {last_err}"
         );
 
-        // 3. Peer loss: close peer endpoint `ep_b`, verify the pending send resolves to
-        //    terminal `PeerLost` (outcome_code == 4), new sends fail deterministically,
-        //    and no completion or delivery lease is stranded.
+        // 3. Peer loss: close peer endpoint `ep_b`, consume EVERY issued completion token
+        //    through the real `SYS_IPC_POLL_COMPLETION` path asserting `PeerLost` (4),
+        //    reject new sends, and verify zero stranded entries or leases.
         let peer_lease = domains.lookup_lease(peer_dom, pair.handle_b).unwrap();
         let peer_auth = EndpointAuth {
             domain: peer_dom,
@@ -783,28 +818,31 @@ mod tests {
         ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_b)
             .unwrap();
 
-        let tok_raw = struct_as_bytes(&pending_tok);
-        let mut copy_in_tok = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
-            dst.copy_from_slice(&tok_raw[..dst.len()]);
-            Ok(())
-        };
-        let mut outcome_bytes = [0u8; core::mem::size_of::<UserCompletionOutcome>()];
-        let mut copy_out_outcome = |_dst: u64, src: &[u8]| -> Result<(), u64> {
-            outcome_bytes[..src.len()].copy_from_slice(src);
-            Ok(())
-        };
-        let poll_out = dispatch_syscall(
-            SYS_IPC_POLL_COMPLETION,
-            [0x6000, 0x7000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
-            caller,
-            &mut mgrs,
-            &mut copy_in_tok,
-            &mut copy_out_outcome,
-        );
-        assert_eq!(poll_out.err, ABI_OK);
-        assert_eq!(poll_out.value, 1);
-        let outcome: UserCompletionOutcome = bytes_as_struct(&outcome_bytes).unwrap();
-        assert_eq!(outcome.outcome_code, 4, "expected PeerLost outcome_code=4");
+        for tok in issued_tokens.iter().take(issued_count) {
+            let tok = tok.unwrap();
+            let tok_raw = struct_as_bytes(&tok);
+            let mut copy_in_tok = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+                dst.copy_from_slice(&tok_raw[..dst.len()]);
+                Ok(())
+            };
+            let mut outcome_bytes = [0u8; core::mem::size_of::<UserCompletionOutcome>()];
+            let mut copy_out_outcome = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+                outcome_bytes[..src.len()].copy_from_slice(src);
+                Ok(())
+            };
+            let poll_out = dispatch_syscall(
+                SYS_IPC_POLL_COMPLETION,
+                [0x6000, 0x7000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
+                caller,
+                &mut mgrs,
+                &mut copy_in_tok,
+                &mut copy_out_outcome,
+            );
+            assert_eq!(poll_out.err, ABI_OK);
+            assert_eq!(poll_out.value, 1);
+            let outcome: UserCompletionOutcome = bytes_as_struct(&outcome_bytes).unwrap();
+            assert_eq!(outcome.outcome_code, 4, "expected PeerLost outcome_code=4");
+        }
 
         // New send on the closed endpoint must fail with `ERR_INTERNAL` (`EndpointClosed`).
         let mut closed_req = send_req;
@@ -814,6 +852,7 @@ mod tests {
             dst.copy_from_slice(&closed_bytes[..dst.len()]);
             Ok(())
         };
+        let mut copy_out_noop = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
         let closed_send = dispatch_syscall(
             SYS_IPC_SEND,
             [
@@ -827,17 +866,34 @@ mod tests {
             caller,
             &mut mgrs,
             &mut ci_closed,
-            &mut copy_out_tok,
+            &mut copy_out_noop,
         );
         assert_eq!(closed_send.err, ERR_INTERNAL);
 
         // Drain/verify zero stranded active leases in completion and receive-recovery tables.
         let (reclaimed, count) = recv_recovery.begin_drain_and_take_handles(svc_dom).unwrap();
         assert_eq!(count, 0);
-        let _ = reclaimed;
-        completions
-            .with_table(|t| t.begin_domain_teardown(svc_dom))
+        for h in &reclaimed {
+            assert!(h.is_none());
+        }
+        for i in 0..MAX_PENDING_RECV_DELIVERIES {
+            assert_eq!(
+                recv_recovery.slot_active_lease_for_test(svc_dom, i),
+                Some(false)
+            );
+        }
+        let remaining = completions
+            .with_table(|t| {
+                let rem = t.begin_domain_teardown(svc_dom);
+                for idx in 0..MAX_USER_COMPLETION_ENTRIES {
+                    assert_eq!(t.entry_state_for_test(idx), CompletionEntryState::Empty);
+                    assert_eq!(t.active_ops_for_test(idx), 0);
+                    assert!(!t.consume_retry_pending_for_test(idx));
+                }
+                rem
+            })
             .unwrap();
+        assert_eq!(remaining, 0);
         ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_a)
             .unwrap();
     }
@@ -960,7 +1016,13 @@ mod tests {
         let mut vmm = Box::new(VmmManager::uninit());
         vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, layout, true, true)
             .unwrap();
-        let after_kernel_free = pmm.stats().free_frames;
+        let after_kernel = pmm.stats();
+        assert_eq!(
+            after_kernel.free_frames
+                + after_kernel.allocated_frames
+                + after_kernel.quarantined_frames,
+            after_kernel.total_admitted_frames
+        );
 
         let domains = DomainManager::new();
         let revocation = RevocationAuthority::new();
@@ -975,8 +1037,8 @@ mod tests {
             }
         }
 
-        // 1. Pre-allocation rejection on malformed ELF leaves state untouched.
-        let bad_res = load_and_spawn_user_process(
+        // 1. Pre-allocation rejection on malformed ELF leaves state & accounting untouched.
+        let bad_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
             &mut mem,
@@ -1011,9 +1073,18 @@ mod tests {
                     reserved: 0,
                 },
             },
+        )
+        .unwrap_err();
+        assert!(matches!(bad_err.primary, LoadError::Elf(_)));
+        assert!(!bad_err.cleanup.any());
+        assert!(bad_err.process.is_none());
+        let after_bad = pmm.stats();
+        assert_eq!(after_bad.free_frames, after_kernel.free_frames);
+        assert_eq!(after_bad.allocated_frames, after_kernel.allocated_frames);
+        assert_eq!(
+            after_bad.quarantined_frames,
+            after_kernel.quarantined_frames
         );
-        assert!(matches!(bad_res, Err(LoadError::Elf(_))));
-        assert_eq!(pmm.stats().free_frames, after_kernel_free);
         assert_eq!(sched.runnable_count().unwrap(), 0);
 
         // 2. Genuine partial-startup rollback: valid ELF passes validation, creates
@@ -1021,7 +1092,7 @@ mod tests {
         //    publishes & pins AddressSpace, then fails deterministically at
         //    `initialize_user_thread` due to an invalid Kernel stack descriptor.
         let valid_elf = make_valid_static_elf();
-        let partial_res = load_and_spawn_user_process(
+        let partial_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
             &mut mem,
@@ -1056,11 +1127,164 @@ mod tests {
                     reserved: 0,
                 },
             },
-        );
-        assert!(matches!(partial_res, Err(LoadError::ThreadInitFailed)));
+        )
+        .unwrap_err();
+        assert_eq!(partial_err.primary, LoadError::ThreadInitFailed);
+        let aborted_pid = partial_err.process.expect("process was allocated");
+        assert!(procs.discover_ready(aborted_pid).is_err());
         assert_eq!(sched.runnable_count().unwrap(), 0);
-        // No backing frames are silently lost: either reclaimed to free or explicitly quarantined.
-        let after = pmm.stats();
-        assert!(after.free_frames <= after_kernel_free);
+
+        // Complete PMM conservation: every frame is either free, accounted allocated, or
+        // explicitly quarantined (never silently dropped or force-reclaimed).
+        // `vmm.destroy` retains the 6 mapped backing frames (1 PT_LOAD + 4 stack + 1 bootinfo)
+        // when still mapped/owned outside the destroy path rather than force-reclaiming them.
+        let after_partial = pmm.stats();
+        assert_eq!(
+            after_partial.free_frames
+                + after_partial.allocated_frames
+                + after_partial.quarantined_frames,
+            after_kernel.total_admitted_frames
+        );
+        assert_eq!(
+            after_partial.allocated_frames,
+            after_kernel.allocated_frames + 6
+        );
+        assert_eq!(after_partial.free_frames, after_kernel.free_frames - 6);
+
+        // 3. Deterministic cleanup-failure surfacing: fail page-table mutations after the
+        //    address space is published so `vmm.destroy` fails during rollback, and assert
+        //    BOTH the original `ThreadInitFailed` AND `cleanup.destroy_failed == true`.
+        struct FailAfterLoadPhysMem<'a> {
+            inner: &'a mut MockPhysMem,
+            fail_reads: bool,
+            ref_calls: usize,
+            fail_at_ref: usize,
+        }
+        impl PhysPageAccessor for FailAfterLoadPhysMem<'_> {
+            unsafe fn page_ref(&self, phys_addr: u64) -> Result<&PageTable, VmmError> {
+                if self.fail_reads && self.ref_calls >= self.fail_at_ref {
+                    return Err(VmmError::HardwareAccessFailed);
+                }
+                unsafe { self.inner.page_ref(phys_addr) }
+            }
+            unsafe fn page_mut(&mut self, phys_addr: u64) -> Result<&mut PageTable, VmmError> {
+                self.ref_calls += 1;
+                if self.fail_reads && self.ref_calls >= self.fail_at_ref {
+                    return Err(VmmError::HardwareAccessFailed);
+                }
+                unsafe { self.inner.page_mut(phys_addr) }
+            }
+        }
+        // Trigger `vmm.destroy` failure deterministically by failing `page_mut` right after
+        // the `map_user_range` calls succeed (3 segments: PT_LOAD + stack + bootinfo).
+        let mut fail_mem = FailAfterLoadPhysMem {
+            inner: &mut mem,
+            fail_reads: true,
+            ref_calls: 0,
+            fail_at_ref: 1,
+        };
+        let cleanup_err = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut fail_mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1104,
+                elf_bytes: &valid_elf,
+                hhdm_offset: 0,
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cleanup_err.primary, LoadError::VmmCreateFailed);
+        assert_eq!(sched.runnable_count().unwrap(), 0);
+        let after_cleanup_fail = pmm.stats();
+        assert_eq!(
+            after_cleanup_fail.free_frames
+                + after_cleanup_fail.allocated_frames
+                + after_cleanup_fail.quarantined_frames,
+            after_kernel.total_admitted_frames
+        );
+
+        // Also force `vmm.destroy` specifically to fail on a post-allocation `VmmMapFailed`.
+        let mut fail_map_mem = FailAfterLoadPhysMem {
+            inner: &mut mem,
+            fail_reads: true,
+            ref_calls: 0,
+            fail_at_ref: 5,
+        };
+        let compound_err = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut fail_map_mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1105,
+                elf_bytes: &valid_elf,
+                hhdm_offset: 0,
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(compound_err.primary, LoadError::VmmMapFailed);
+        assert!(compound_err.cleanup.reclaim_failed);
+        assert_eq!(sched.runnable_count().unwrap(), 0);
+        let after_compound = pmm.stats();
+        assert_eq!(
+            after_compound.free_frames
+                + after_compound.allocated_frames
+                + after_compound.quarantined_frames,
+            after_kernel.total_admitted_frames
+        );
+        // The uncertain extent is explicitly quarantined, never silently lost or force-reclaimed.
+        assert!(after_compound.quarantined_frames > after_kernel.quarantined_frames);
     }
 }

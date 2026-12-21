@@ -11,6 +11,6 @@ pub use elf64::{
     validate_static_elf64,
 };
 pub use process_loader::{
-    DEFAULT_USER_BOOT_INFO_VA, DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_PAGES, LoadError,
-    LoadUserParams, LoadedUserProcess, load_and_spawn_user_process,
+    CleanupFailures, DEFAULT_USER_BOOT_INFO_VA, DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_PAGES,
+    LoadError, LoadFailure, LoadUserParams, LoadedUserProcess, load_and_spawn_user_process,
 };

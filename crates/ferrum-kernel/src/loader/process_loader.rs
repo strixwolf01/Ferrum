@@ -7,7 +7,7 @@
 use crate::arch::x86_64::gdt_tss::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::cap::RevocationAuthority;
 use crate::domain::{DomainKind, DomainManager, ManagedDomainId};
-use crate::pmm::{FrameExtentHandle, PmmAllocator, ReclamationEvidence};
+use crate::pmm::{FrameExtentHandle, PmmAllocator, PreservedReclaim, ReclamationEvidence};
 use crate::proc::{ProcessId, ProcessManager};
 use crate::sched::Scheduler;
 use crate::syscall::{SyscallFrame, UserBootInfo};
@@ -37,6 +37,45 @@ pub enum LoadError {
     ThreadCreateFailed,
     ThreadInitFailed,
     SchedulerEnqueueFailed,
+}
+
+/// Bounded, allocation-free record of cleanup failures observed during startup rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CleanupFailures {
+    pub unpin_failed: bool,
+    pub abort_failed: bool,
+    pub destroy_failed: bool,
+    pub reclaim_failed: bool,
+}
+
+impl CleanupFailures {
+    pub const fn any(self) -> bool {
+        self.unpin_failed || self.abort_failed || self.destroy_failed || self.reclaim_failed
+    }
+}
+
+/// Compound startup failure preserving the primary error, any rollback cleanup
+/// failures, and the aborted `ProcessId` (when allocated) for ownership inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadFailure {
+    pub primary: LoadError,
+    pub cleanup: CleanupFailures,
+    pub process: Option<ProcessId>,
+}
+
+impl LoadFailure {
+    const fn primary_only(primary: LoadError) -> Self {
+        Self {
+            primary,
+            cleanup: CleanupFailures {
+                unpin_failed: false,
+                abort_failed: false,
+                destroy_failed: false,
+                reclaim_failed: false,
+            },
+            process: None,
+        }
+    }
 }
 
 /// Result of a committed, enqueued User Process load.
@@ -78,22 +117,52 @@ pub fn load_and_spawn_user_process(
     threads: &ThreadManager,
     sched: &Scheduler,
     params: LoadUserParams<'_>,
-) -> Result<LoadedUserProcess, LoadError> {
+) -> Result<LoadedUserProcess, LoadFailure> {
     // 1. Validate the entire ELF64 image BEFORE allocating any resource.
-    let elf: ValidatedElf64 = validate_static_elf64(params.elf_bytes).map_err(LoadError::Elf)?;
+    let elf: ValidatedElf64 = validate_static_elf64(params.elf_bytes)
+        .map_err(|e| LoadFailure::primary_only(LoadError::Elf(e)))?;
 
     // 2. Create User AddressSpace.
     let as_handle = vmm
         .create_address_space(pmm, mem)
-        .map_err(|_| LoadError::VmmCreateFailed)?;
+        .map_err(|_| LoadFailure::primary_only(LoadError::VmmCreateFailed))?;
 
-    // Helper for rolling back AddressSpace on failure before Process commit.
-    let rollback_as = |pmm: &mut PmmAllocator,
-                       vmm: &mut VmmManager,
-                       mem: &mut dyn PhysPageAccessor,
-                       h: AddressSpaceHandle| {
-        let _ = vmm.destroy(pmm, mem, h);
+    // Helper for rolling back AddressSpace (and optional Process) without masking cleanup errors.
+    let fail = |pmm: &mut PmmAllocator,
+                vmm: &mut VmmManager,
+                mem: &mut dyn PhysPageAccessor,
+                h: AddressSpaceHandle,
+                primary: LoadError,
+                process: Option<ProcessId>,
+                mut cleanup: CleanupFailures|
+     -> LoadFailure {
+        if let Some(pid) = process
+            && procs
+                .abort_creation(domains, threads, revocation, pid, false)
+                .is_err()
+        {
+            cleanup.abort_failed = true;
+        }
+        if vmm.destroy(pmm, mem, h).is_err() {
+            cleanup.destroy_failed = true;
+        }
+        LoadFailure {
+            primary,
+            cleanup,
+            process,
+        }
     };
+
+    let record_reclaim =
+        |pmm: &mut PmmAllocator, ext: FrameExtentHandle, cleanup: &mut CleanupFailures| {
+            match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
+                PreservedReclaim::Freed => {}
+                PreservedReclaim::Quarantined(_h) | PreservedReclaim::Failed(_, _h) => {
+                    // Handle remains explicitly quarantined/allocated in PMM; surface cleanup status.
+                    cleanup.reclaim_failed = true;
+                }
+            }
+        };
 
     // 3. Allocate, populate (zero-filled BSS), and map all PT_LOAD segments with strict W^X.
     for &seg in elf.segments.iter().take(elf.segment_count) {
@@ -101,8 +170,15 @@ pub fn load_and_spawn_user_process(
         let extent: FrameExtentHandle = match pmm.allocate_frames(pages, 1) {
             Ok(e) => e,
             Err(_) => {
-                rollback_as(pmm, vmm, mem, as_handle);
-                return Err(LoadError::PmmAllocFailed);
+                return Err(fail(
+                    pmm,
+                    vmm,
+                    mem,
+                    as_handle,
+                    LoadError::PmmAllocFailed,
+                    None,
+                    CleanupFailures::default(),
+                ));
             }
         };
         if params.hhdm_offset != 0 {
@@ -123,10 +199,17 @@ pub fn load_and_spawn_user_process(
         let vrange = match VirtRange::from_base_pages(seg.page_start, pages) {
             Ok(vr) => vr,
             Err(_) => {
-                let _ =
-                    pmm.reclaim_or_quarantine_preserving(extent, ReclamationEvidence::uncertain());
-                rollback_as(pmm, vmm, mem, as_handle);
-                return Err(LoadError::VmmMapFailed);
+                let mut cleanup = CleanupFailures::default();
+                record_reclaim(pmm, extent, &mut cleanup);
+                return Err(fail(
+                    pmm,
+                    vmm,
+                    mem,
+                    as_handle,
+                    LoadError::VmmMapFailed,
+                    None,
+                    cleanup,
+                ));
             }
         };
         let perms = MapPermissions {
@@ -138,9 +221,17 @@ pub fn load_and_spawn_user_process(
             .map_user_range(pmm, mem, tlb, &as_handle, vrange, &extent, 0, perms)
             .is_err()
         {
-            let _ = pmm.reclaim_or_quarantine_preserving(extent, ReclamationEvidence::uncertain());
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::VmmMapFailed);
+            let mut cleanup = CleanupFailures::default();
+            record_reclaim(pmm, extent, &mut cleanup);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::VmmMapFailed,
+                None,
+                cleanup,
+            ));
         }
     }
 
@@ -148,8 +239,15 @@ pub fn load_and_spawn_user_process(
     let ustack_ext = match pmm.allocate_frames(DEFAULT_USER_STACK_PAGES, 1) {
         Ok(e) => e,
         Err(_) => {
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::PmmAllocFailed);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::PmmAllocFailed,
+                None,
+                CleanupFailures::default(),
+            ));
         }
     };
     if params.hhdm_offset != 0 {
@@ -162,10 +260,17 @@ pub fn load_and_spawn_user_process(
         match VirtRange::from_base_pages(DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_PAGES) {
             Ok(vr) => vr,
             Err(_) => {
-                let _ = pmm
-                    .reclaim_or_quarantine_preserving(ustack_ext, ReclamationEvidence::uncertain());
-                rollback_as(pmm, vmm, mem, as_handle);
-                return Err(LoadError::VmmMapFailed);
+                let mut cleanup = CleanupFailures::default();
+                record_reclaim(pmm, ustack_ext, &mut cleanup);
+                return Err(fail(
+                    pmm,
+                    vmm,
+                    mem,
+                    as_handle,
+                    LoadError::VmmMapFailed,
+                    None,
+                    cleanup,
+                ));
             }
         };
     if vmm
@@ -185,16 +290,31 @@ pub fn load_and_spawn_user_process(
         )
         .is_err()
     {
-        let _ = pmm.reclaim_or_quarantine_preserving(ustack_ext, ReclamationEvidence::uncertain());
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::VmmMapFailed);
+        let mut cleanup = CleanupFailures::default();
+        record_reclaim(pmm, ustack_ext, &mut cleanup);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::VmmMapFailed,
+            None,
+            cleanup,
+        ));
     }
 
     let binfo_ext = match pmm.allocate_frames(1, 1) {
         Ok(e) => e,
         Err(_) => {
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::PmmAllocFailed);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::PmmAllocFailed,
+                None,
+                CleanupFailures::default(),
+            ));
         }
     };
     if params.hhdm_offset != 0 {
@@ -207,10 +327,17 @@ pub fn load_and_spawn_user_process(
     let binfo_vr = match VirtRange::from_base_pages(DEFAULT_USER_BOOT_INFO_VA, 1) {
         Ok(vr) => vr,
         Err(_) => {
-            let _ =
-                pmm.reclaim_or_quarantine_preserving(binfo_ext, ReclamationEvidence::uncertain());
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::VmmMapFailed);
+            let mut cleanup = CleanupFailures::default();
+            record_reclaim(pmm, binfo_ext, &mut cleanup);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::VmmMapFailed,
+                None,
+                cleanup,
+            ));
         }
     };
     if vmm
@@ -230,23 +357,44 @@ pub fn load_and_spawn_user_process(
         )
         .is_err()
     {
-        let _ = pmm.reclaim_or_quarantine_preserving(binfo_ext, ReclamationEvidence::uncertain());
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::VmmMapFailed);
+        let mut cleanup = CleanupFailures::default();
+        record_reclaim(pmm, binfo_ext, &mut cleanup);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::VmmMapFailed,
+            None,
+            cleanup,
+        ));
     }
 
     // 5. Create real Process and Domain.
     let proc_id = match procs.begin_create(params.service_tag) {
         Ok(p) => p,
         Err(_) => {
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::ProcessCreateFailed);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::ProcessCreateFailed,
+                None,
+                CleanupFailures::default(),
+            ));
         }
     };
     if procs.initialize_process(proc_id).is_err() {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::ProcessCreateFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::ProcessCreateFailed,
+            Some(proc_id),
+            CleanupFailures::default(),
+        ));
     }
     let proc_ref = ProcessRef {
         slot_idx: proc_id.slot_idx,
@@ -255,39 +403,72 @@ pub fn load_and_spawn_user_process(
     let domain = match domains.create_domain(DomainKind::User, None) {
         Ok(d) => d,
         Err(_) => {
-            let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::DomainCreateFailed);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::DomainCreateFailed,
+                Some(proc_id),
+                CleanupFailures::default(),
+            ));
         }
     };
     if procs.attach_domain(domains, proc_id, domain).is_err() {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::DomainCreateFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::DomainCreateFailed,
+            Some(proc_id),
+            CleanupFailures::default(),
+        ));
     }
 
     // 6. Publish AddressSpace, then pin it for the User Thread and initialize_user_thread.
     if vmm.publish(mem, &as_handle).is_err() {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::VmmPublishFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::VmmPublishFailed,
+            Some(proc_id),
+            CleanupFailures::default(),
+        ));
     }
     let as_pin = match vmm.pin_for_thread(&as_handle) {
         Ok(p) => p,
         Err(_) => {
-            let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::VmmPinFailed);
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::VmmPinFailed,
+                Some(proc_id),
+                CleanupFailures::default(),
+            ));
         }
     };
     let thread_id = match threads.allocate_thread(domains, domain, Some(proc_ref), params.priority)
     {
         Ok(t) => t,
         Err(_) => {
-            let _ = vmm.unpin_for_thread(as_pin);
-            let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-            rollback_as(pmm, vmm, mem, as_handle);
-            return Err(LoadError::ThreadCreateFailed);
+            let mut cleanup = CleanupFailures::default();
+            if vmm.unpin_for_thread(as_pin).is_err() {
+                cleanup.unpin_failed = true;
+            }
+            return Err(fail(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                LoadError::ThreadCreateFailed,
+                Some(proc_id),
+                cleanup,
+            ));
         }
     };
     let user_rsp = DEFAULT_USER_STACK_BASE + DEFAULT_USER_STACK_PAGES * PAGE_SIZE - 16;
@@ -319,27 +500,48 @@ pub fn load_and_spawn_user_process(
         init_frame,
         ThreadAddressSpace::User(as_pin),
     ) {
-        if let ThreadAddressSpace::User(pin) = err.address_space {
-            let _ = vmm.unpin_for_thread(pin);
+        let mut cleanup = CleanupFailures::default();
+        if let ThreadAddressSpace::User(pin) = err.address_space
+            && vmm.unpin_for_thread(pin).is_err()
+        {
+            cleanup.unpin_failed = true;
         }
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::ThreadInitFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::ThreadInitFailed,
+            Some(proc_id),
+            cleanup,
+        ));
     }
 
     // 7. Attach Thread to Process and commit Process.
     if procs.attach_thread(threads, proc_id, thread_id).is_err() {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::ThreadCreateFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::ThreadCreateFailed,
+            Some(proc_id),
+            CleanupFailures::default(),
+        ));
     }
     if procs
         .commit_process(domains, threads, sched, proc_id)
         .is_err()
     {
-        let _ = procs.abort_creation(domains, threads, revocation, proc_id, false);
-        rollback_as(pmm, vmm, mem, as_handle);
-        return Err(LoadError::ProcessCreateFailed);
+        return Err(fail(
+            pmm,
+            vmm,
+            mem,
+            as_handle,
+            LoadError::ProcessCreateFailed,
+            Some(proc_id),
+            CleanupFailures::default(),
+        ));
     }
 
     Ok(LoadedUserProcess {
