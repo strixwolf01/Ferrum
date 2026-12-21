@@ -2625,7 +2625,7 @@ impl IpcManager {
             let ch = match slot.lock.try_lock() {
                 Ok(g) => g,
                 Err(e) => {
-                    let _ = wq.cancel_and_retire(tok);
+                    wq.retire_unbound(tok)?;
                     return Err(e.into());
                 }
             };
@@ -2644,27 +2644,32 @@ impl IpcManager {
                 }
                 Err(e) => {
                     drop(ch);
-                    let _ = wq.cancel_and_retire(tok);
+                    wq.retire_unbound(tok)?;
                     return Err(e);
                 }
             }
         };
 
         if satisfied {
-            let _ = wq.cancel_and_retire(tok);
+            wq.retire_unbound(tok)?;
             return Ok(IpcWaitResult::ConditionReady);
         }
 
-        match sched.prepare_block_on_wait(threads, wq, tok, cookie)? {
-            WaitBlockResult::SwitchRequired { plan } => {
+        match sched.prepare_block_on_wait(threads, wq, tok, cookie) {
+            Ok(WaitBlockResult::SwitchRequired { plan }) => {
                 Ok(IpcWaitResult::Blocked { token: tok, plan })
             }
-            WaitBlockResult::Immediate(outcome) => Ok(IpcWaitResult::AlreadyWoken(outcome)),
+            Ok(WaitBlockResult::Immediate(outcome)) => Ok(IpcWaitResult::AlreadyWoken(outcome)),
+            Err(e) => {
+                wq.retire_unbound(tok)?;
+                Err(e.into())
+            }
         }
     }
 
     /// Wakes any Scheduler-bound `Blocked` waiters on the Completion and Writable
     /// WaitQueues corresponding to `token` (and retires their WaitQueue slots safely).
+    /// Attempts both queues even if the first fails, returning the first error observed.
     pub fn wake_completion_waiters(
         &self,
         token: crate::ipc::channel::CompletionToken,
@@ -2677,13 +2682,25 @@ impl IpcManager {
         if dir >= 2 {
             return Err(IpcError::StaleCompletion);
         }
-        let mut woken = sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?;
-        woken += sched.wake_all_waiters(threads, &slot.waiters.writable[dir])?;
-        Ok(woken)
+        let mut woken = 0usize;
+        let mut first_err: Option<IpcError> = None;
+        for wq in [&slot.waiters.completion[dir], &slot.waiters.writable[dir]] {
+            match sched.wake_all_waiters(threads, wq) {
+                Ok(n) => woken += n,
+                Err(e) if first_err.is_none() => first_err = Some(e.into()),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(woken)
+        }
     }
 
     /// Wakes Scheduler-bound `Blocked` waiters on a Channel's Writable and Completion
     /// queues for the peer's receive direction (called after `receive` completes).
+    /// Attempts both queues even if the first fails, returning the first error observed.
     pub fn wake_recv_completion_waiters(
         &self,
         ep: EndpointId,
@@ -2693,13 +2710,27 @@ impl IpcManager {
         self.require_init()?;
         let slot = self.channel_slot(ep.channel_slot)?;
         let dir = ep.side.recv_dir();
-        let mut woken = sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?;
-        woken += sched.wake_all_waiters(threads, &slot.waiters.writable[dir])?;
-        Ok(woken)
+        let mut woken = 0usize;
+        let mut first_err: Option<IpcError> = None;
+        for wq in [&slot.waiters.completion[dir], &slot.waiters.writable[dir]] {
+            match sched.wake_all_waiters(threads, wq) {
+                Ok(n) => woken += n,
+                Err(e) if first_err.is_none() => first_err = Some(e.into()),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(woken)
+        }
     }
 
     /// Expires queued messages whose monotonic `deadline_ns <= now_ns` as `TimedOut`
-    /// and wakes all Scheduler-bound `Blocked` waiters on affected directions.
+    /// and unconditionally attempts Scheduler wakeup across `writable` and `completion`
+    /// queues (so a retry after partial wakeup failure drains remaining waiters even
+    /// when `expired == 0`). Returns the first Scheduler error observed without
+    /// discarding terminal `TimedOut` state.
     #[allow(clippy::too_many_arguments)]
     pub fn expire_deadlines_waking(
         &self,
@@ -2712,18 +2743,28 @@ impl IpcManager {
         sched: &Scheduler,
     ) -> Result<usize, IpcError> {
         let expired = self.expire_deadlines(domains, coord, revocation, channel_id, now_ns)?;
-        if expired > 0 {
-            let slot = self.channel_slot(channel_id.slot_idx)?;
-            for dir in 0..2 {
-                let _ = sched.wake_all_waiters(threads, &slot.waiters.writable[dir]);
-                let _ = sched.wake_all_waiters(threads, &slot.waiters.completion[dir]);
+        let slot = self.channel_slot(channel_id.slot_idx)?;
+        let mut first_err: Option<IpcError> = None;
+        for dir in 0..2 {
+            for wq in [&slot.waiters.writable[dir], &slot.waiters.completion[dir]] {
+                if let Err(e) = sched.wake_all_waiters(threads, wq)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e.into());
+                }
             }
         }
-        Ok(expired)
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(expired)
+        }
     }
 
     /// Closes an Endpoint and wakes all Scheduler-bound `Blocked` waiters on every
-    /// direction queue (`Readable`, `Writable`, `Completion`) so no Thread is stranded.
+    /// direction queue (`Readable`, `Writable`, `Completion`). Propagates the first
+    /// Scheduler error observed without suppressing `channel_slot` errors or altering
+    /// the already-committed Channel lifecycle state, making retries safe.
     pub fn close_endpoint_waking(
         &self,
         domains: Option<&DomainManager>,
@@ -2734,14 +2775,26 @@ impl IpcManager {
         sched: &Scheduler,
     ) -> Result<ChannelLifecycleState, IpcError> {
         let state = self.close_endpoint(domains, coord, revocation, ep)?;
-        if let Ok(slot) = self.channel_slot(ep.channel_slot) {
-            for dir in 0..2 {
-                let _ = sched.wake_all_waiters(threads, &slot.waiters.readable[dir]);
-                let _ = sched.wake_all_waiters(threads, &slot.waiters.writable[dir]);
-                let _ = sched.wake_all_waiters(threads, &slot.waiters.completion[dir]);
+        let slot = self.channel_slot(ep.channel_slot)?;
+        let mut first_err: Option<IpcError> = None;
+        for dir in 0..2 {
+            for wq in [
+                &slot.waiters.readable[dir],
+                &slot.waiters.writable[dir],
+                &slot.waiters.completion[dir],
+            ] {
+                if let Err(e) = sched.wake_all_waiters(threads, wq)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e.into());
+                }
             }
         }
-        Ok(state)
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(state)
+        }
     }
 
     /// Closes an Endpoint idempotently, transitioning the Channel to `Closing` -> `Closed`

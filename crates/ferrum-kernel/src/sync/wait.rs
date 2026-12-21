@@ -240,6 +240,31 @@ impl WaitQueue {
         Ok(woken)
     }
 
+    /// Retires an **unbound** waiter slot exactly once across any state
+    /// (`Waiting`, `Woken`, `Cancelled`, or `TimedOut`), decrementing
+    /// `active_waiters` only when the slot was still `Waiting`, advancing
+    /// generation (or retiring permanently at `u32::MAX`), and refusing to
+    /// retire any slot already bound to a `Blocked` Thread.
+    pub fn retire_unbound(&self, token: WaitToken) -> Result<(), SyncError> {
+        let mut guard = self.inner.try_lock()?;
+        let idx = guard.validate_slot(token)?;
+        if guard.slots[idx].waiter_thread.is_some() {
+            return Err(SyncError::InvalidWaitTransition);
+        }
+        match guard.slots[idx].state {
+            WaitState::Waiting => {
+                guard.active_waiters -= 1;
+                guard.retire_slot(idx);
+                Ok(())
+            }
+            WaitState::Woken | WaitState::Cancelled | WaitState::TimedOut => {
+                guard.retire_slot(idx);
+                Ok(())
+            }
+            WaitState::Empty | WaitState::Retired => Err(SyncError::StaleWaitToken),
+        }
+    }
+
     /// Cancels a `Waiting` waiter (`Waiting -> Cancelled`) and immediately retires its
     /// slot (advancing generation, or permanently retiring at `u32::MAX`) so no
     /// capacity is leaked on `ConditionReady` or aborted pre-block waits.

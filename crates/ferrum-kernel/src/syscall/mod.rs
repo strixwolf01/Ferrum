@@ -355,11 +355,16 @@ pub fn exec_ipc_cancel(
     let res = ipc
         .cancel_submission(Some(domains), Some(coord), Some(revocation), internal)
         .map_err(completion::map_ipc_err);
-    if res.is_ok() {
-        let _ = ipc.wake_completion_waiters(internal, threads, sched);
-    }
+    let wake_res = if res.is_ok() {
+        ipc.wake_completion_waiters(internal, threads, sched)
+            .map_err(completion::map_ipc_err)
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
     let _ = table.with_table(|t| t.release_op_lease(lease));
-    res.map(|_| ())
+    res?;
+    wake_res
 }
 
 /// Helper to build a WP-09 `EndpointAuth` from unpacked user Handle+Cap scalars.

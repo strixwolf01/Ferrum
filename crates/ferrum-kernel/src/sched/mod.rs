@@ -924,13 +924,17 @@ impl Scheduler {
                 Err(e) => return Err(SchedError::Thread(e)),
             };
             if slots[idx].state == ThreadState::Blocked {
+                let prev_binding = slots[idx].wait_binding;
                 slots[idx].last_wait_outcome = Some(outcome);
                 slots[idx].wait_binding = None;
                 slots[idx].state = ThreadState::Ready;
                 if let Err(e) = self.enqueue_ready_with_slots(slots, idx) {
-                    // Roll back Thread state on Scheduler failure so `Blocked` and `WaitSlot` stay consistent!
+                    // Roll back ALL modified Thread fields on Scheduler failure so
+                    // `Blocked`, `last_wait_outcome`, and `wait_binding` stay consistent
+                    // with the still-active `WaitSlot` for safe retry or teardown.
                     slots[idx].state = ThreadState::Blocked;
                     slots[idx].last_wait_outcome = None;
+                    slots[idx].wait_binding = prev_binding;
                     return Err(e);
                 }
             }

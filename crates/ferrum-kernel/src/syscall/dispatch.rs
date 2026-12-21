@@ -479,6 +479,13 @@ fn exec_sys_ipc_recv(
             Ok(None) => return SyscallOutcome::err(ERR_STALE_COMPLETION),
             Err(e) => return SyscallOutcome::err(e),
         };
+        if let Err(e) = mgrs
+            .ipc
+            .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched)
+        {
+            let _ = mgrs.recv_recovery.finish_delivery(lease, false);
+            return SyscallOutcome::err(map_ipc_err(e));
+        }
         let encoded: UserIpcRecvRes = encode_ipc_recv_res(&delivered);
         let copy_res = copy_out(out_res_ptr, struct_as_bytes(&encoded));
         let closed = mgrs
@@ -515,12 +522,7 @@ fn exec_sys_ipc_recv(
     };
 
     let delivered = match recv_res {
-        Ok(Some(d)) => {
-            let _ = mgrs
-                .ipc
-                .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched);
-            d
-        }
+        Ok(Some(d)) => d,
         Ok(None) => {
             mgrs.recv_recovery.abort_recv_reservation(lease);
             return SyscallOutcome::err(ERR_WOULD_BLOCK);
@@ -537,6 +539,17 @@ fn exec_sys_ipc_recv(
         }
         mgrs.recv_recovery.abort_recv_reservation(lease);
         return SyscallOutcome::err(ERR_INTERNAL);
+    }
+
+    // Wake Scheduler-bound Completion/Writable waiters AFTER persisting the received
+    // message in `recv_recovery`. If wakeup fails, leave the delivery in `Ready` state
+    // for `IPC_RECV_FLAG_RETRY_PENDING` and report the wakeup error explicitly.
+    if let Err(e) = mgrs
+        .ipc
+        .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched)
+    {
+        let _ = mgrs.recv_recovery.finish_delivery(lease, false);
+        return SyscallOutcome::err(map_ipc_err(e));
     }
 
     let encoded: UserIpcRecvRes = encode_ipc_recv_res(&delivered);

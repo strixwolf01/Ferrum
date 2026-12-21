@@ -638,6 +638,16 @@ impl ThreadManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn wait_binding_for_test(&self, id: ThreadId) -> Option<WaitBinding> {
+        self.with_slots(|slots| {
+            let idx = Self::validate_slot(slots, id).ok()?;
+            slots[idx].wait_binding
+        })
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(test)]
     pub(crate) fn force_max_generation_for_test(&self, slot_idx: usize) {
         let _ = self.with_slots(|slots| {
             if slot_idx < MAX_THREADS && slots[slot_idx].state == ThreadState::Empty {

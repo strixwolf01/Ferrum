@@ -1401,8 +1401,9 @@ fn wp10_wait_queue_reuse_immediate_outcomes_and_completion_wakes() {
         &mut copy_tok_out,
     );
     assert_eq!(o_send.err, ABI_OK);
+    let tok_copy = tok_buf;
     let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
-        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        dst.copy_from_slice(&tok_copy[..dst.len()]);
         Ok(())
     };
     let o_wait_to = dispatch_syscall(
@@ -1479,4 +1480,637 @@ fn wp10_wait_queue_reuse_immediate_outcomes_and_completion_wakes() {
         token_lo: 0,
         token_hi: 0,
     };
+}
+
+#[test]
+fn wp10_wakeup_failure_rollback_retry_and_unbound_cleanup() {
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{IpcError, IpcManager, IpcWaitCondition};
+    use crate::proc::ProcessManager;
+    use crate::sched::{SchedError, Scheduler, WaitBlockResult};
+    use crate::sync::{MAX_WAITERS, SyncError, WaitOutcome, WaitQueue};
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, ERR_USER_COPY_FAULT, IPC_RECV_FLAG_RETRY_PENDING,
+        IPC_REQ_FLAG_HAS_DEADLINE, MAX_ABI_INLINE_PAYLOAD, SYS_IPC_CANCEL, SYS_IPC_RECV,
+        SYS_IPC_SEND, SYS_IPC_WAIT, SyscallCaller, SyscallFlow, SyscallManagers, UserIpcSendReq,
+        dispatch_syscall, pack_cap_token, pack_handle_token, struct_as_bytes,
+    };
+    use crate::thread::{
+        KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority, ThreadState,
+    };
+
+    unsafe extern "C" fn dummy_tramp() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_fn(_: usize) -> i32 {
+        0
+    }
+
+    // 1. Scheduler enqueue failure restores `wait_binding`, `Blocked`, and `last_wait_outcome = None`.
+    let wq = WaitQueue::new();
+    let domains_r = DomainManager::new();
+    let kw = domains_r.create_kernel_worker_context().unwrap();
+    let threads_r = ThreadManager::new();
+    let sched_ok = Scheduler::new();
+    sched_ok.init().unwrap();
+    let sched_uninit = Scheduler::new();
+    let t = threads_r
+        .allocate_thread(&domains_r, kw.domain_id, None, ThreadPriority::Normal)
+        .unwrap();
+    let mut stack = std::vec![0u128; 1024];
+    threads_r
+        .initialize_thread(
+            t,
+            KernelStackDescriptor {
+                bottom: stack.as_mut_ptr() as usize,
+                top: (stack.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads_r.mark_ready(t).unwrap();
+    sched_ok.enqueue_ready(&threads_r, t).unwrap();
+    let _ = sched_ok
+        .prepare_switch_plan(&threads_r, false, ThreadState::Ready)
+        .unwrap();
+
+    let tok = wq.register_waiter().unwrap();
+    assert!(matches!(
+        sched_ok
+            .prepare_block_on_wait(&threads_r, &wq, tok, 0)
+            .unwrap(),
+        WaitBlockResult::SwitchRequired { .. }
+    ));
+    let saved_binding = threads_r.wait_binding_for_test(t);
+    assert!(saved_binding.is_some());
+
+    // Bound slot cannot be retired through `retire_unbound`.
+    assert_eq!(
+        wq.retire_unbound(tok),
+        Err(SyncError::InvalidWaitTransition)
+    );
+
+    // Failed wakeup preserves `Blocked`, `last_wait_outcome = None`, AND `wait_binding`!
+    assert_eq!(
+        sched_uninit.wake_all_waiters(&threads_r, &wq),
+        Err(SchedError::NotInitialized)
+    );
+    assert_eq!(threads_r.thread_state(t), Ok(ThreadState::Blocked));
+    assert_eq!(threads_r.last_wait_outcome(t), Ok(None));
+    assert_eq!(threads_r.wait_binding_for_test(t), saved_binding);
+    assert_eq!(wq.active_waiting_count(), Ok(1));
+
+    // Retry succeeds cleanly with exactly one Ready enqueue and one slot retirement.
+    assert_eq!(sched_ok.wake_all_waiters(&threads_r, &wq), Ok(1));
+    assert_eq!(threads_r.thread_state(t), Ok(ThreadState::Ready));
+    assert_eq!(threads_r.last_wait_outcome(t), Ok(Some(WaitOutcome::Woken)));
+    assert_eq!(threads_r.wait_binding_for_test(t), None);
+    assert_eq!(wq.active_waiting_count(), Ok(0));
+    assert_eq!(wq.consume_outcome(tok), Err(SyncError::StaleWaitToken));
+
+    // 2. Unbound waiter cleanup across all 4 states without double-decrementing active_waiters.
+    for state in 0..4 {
+        let u_tok = wq.register_waiter().unwrap();
+        match state {
+            0 => {} // Waiting
+            1 => assert_eq!(wq.wake_one(), Ok(true)),
+            2 => assert_eq!(wq.cancel(u_tok), Ok(())),
+            _ => assert_eq!(wq.expire_timeouts(0), Ok(0)),
+        }
+        assert_eq!(wq.retire_unbound(u_tok), Ok(()));
+        assert_eq!(wq.active_waiting_count(), Ok(0));
+        assert_eq!(wq.retire_unbound(u_tok), Err(SyncError::StaleWaitToken));
+    }
+
+    // 3. Production `SYS_IPC_CANCEL`, `SYS_IPC_RECV`, `expire_deadlines_waking`, and
+    //    `close_endpoint_waking` propagate Scheduler errors and remain safely retryable.
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched_live = Scheduler::new();
+    sched_live.init().unwrap();
+    let sched_fail = Scheduler::new();
+
+    let pid = procs.begin_create(303).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = pid.as_process_ref();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut sa = std::vec![0u128; 1024];
+    threads
+        .initialize_thread(
+            ta,
+            KernelStackDescriptor {
+                bottom: sa.as_mut_ptr() as usize,
+                top: (sa.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched_live, pid)
+        .unwrap();
+
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    // `register_waiter` cleans up on endpoint validation failure across > MAX_WAITERS cycles.
+    let mut bad_ep = pair.ep_a;
+    bad_ep.endpoint_gen = bad_ep.endpoint_gen.wrapping_add(1);
+    for _ in 0..(MAX_WAITERS + 4) {
+        assert_eq!(
+            ipc.register_waiter(
+                &threads,
+                &sched_live,
+                bad_ep,
+                IpcWaitCondition::Readable,
+                0,
+                None,
+            ),
+            Err(IpcError::StaleEndpoint)
+        );
+    }
+
+    // `register_waiter` cleans up on Scheduler preparation failure.
+    for _ in 0..(MAX_WAITERS + 4) {
+        assert!(matches!(
+            ipc.register_waiter(
+                &threads,
+                &sched_fail,
+                pair.ep_a,
+                IpcWaitCondition::Readable,
+                0,
+                None,
+            ),
+            Err(IpcError::Sched(SchedError::NotInitialized))
+        ));
+    }
+
+    let caller_a = SyscallCaller {
+        domain: dom_a,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let mut diag_sink = |_b: &[u8]| {};
+    let mut no_in = |_addr: u64, _dst: &mut [u8]| Err(ERR_USER_COPY_FAULT);
+    let mut no_out = |_addr: u64, _src: &[u8]| Err(ERR_USER_COPY_FAULT);
+
+    // 3a. `SYS_IPC_CANCEL` wakeup failure preserves Cancelled and retries cleanly.
+    let _ = sched_live
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: 0,
+        payload_len: 3,
+        msg_tag: 0x11,
+        request_cookie: 0x22,
+        deadline_ns: 0,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..3].copy_from_slice(b"can");
+    let req_bytes = struct_as_bytes(&req);
+    let mut copy_req_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut mgrs_live = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched_live,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+    let mut tok_buf = [0u8; 24];
+    let o_send = {
+        let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+            tok_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_live,
+            &mut copy_req_in,
+            &mut copy_tok_out,
+        )
+    };
+    assert_eq!(o_send.err, ABI_OK);
+    let tok_copy = tok_buf;
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_copy[..dst.len()]);
+        Ok(())
+    };
+    assert!(matches!(
+        dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                2,
+                0x3000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_live,
+            &mut copy_tok_in,
+            &mut no_out,
+        )
+        .flow,
+        SyscallFlow::BlockSwitch { .. }
+    ));
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Blocked));
+
+    // Cancel with uninitialized Scheduler fails explicitly and leaves `ta` Blocked.
+    let mut mgrs_fail = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched_fail,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+    let o_cancel_fail = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x3000, 0, 0, 0, 0, 0],
+        caller_a,
+        &mut mgrs_fail,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert_ne!(o_cancel_fail.err, ABI_OK);
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Blocked));
+
+    // Retry cancel with initialized Scheduler succeeds and wakes `ta` to Ready.
+    let mut diag_sink2 = |_b: &[u8]| {};
+    let mut mgrs_retry = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched_live,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink2,
+    };
+    let o_cancel_ok = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x3000, 0, 0, 0, 0, 0],
+        caller_a,
+        &mut mgrs_retry,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert_eq!(o_cancel_ok.err, ABI_OK);
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Ready));
+    // Consume the Cancelled completion so 3b's `Completion` wait blocks on the new send.
+    let mut out_c = [0u8; 16];
+    let mut copy_out_c = |_addr: u64, src: &[u8]| {
+        out_c.copy_from_slice(src);
+        Ok(())
+    };
+    let o_poll_c = dispatch_syscall(
+        crate::syscall::SYS_IPC_POLL_COMPLETION,
+        [
+            0x3000,
+            0x4000,
+            crate::syscall::IPC_POLL_FLAG_CONSUME,
+            0,
+            0,
+            0,
+        ],
+        caller_a,
+        &mut mgrs_retry,
+        &mut copy_tok_in,
+        &mut copy_out_c,
+    );
+    assert_eq!(o_poll_c.err, ABI_OK);
+    assert_eq!(o_poll_c.value, 1);
+
+    // 3b. `expire_deadlines_waking` retries wakeup even when `expired == 0`.
+    let _ = sched_live
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    req.flags = IPC_REQ_FLAG_HAS_DEADLINE;
+    req.deadline_ns = 100;
+    req.request_cookie = 0x55;
+    let req_bytes_to = struct_as_bytes(&req);
+    let mut copy_req_to = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes_to[..dst.len()]);
+        Ok(())
+    };
+    let o_send_to = {
+        let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+            tok_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_retry,
+            &mut copy_req_to,
+            &mut copy_tok_out,
+        )
+    };
+    assert_eq!(o_send_to.err, ABI_OK);
+    let tok_copy_to = tok_buf;
+    let mut copy_tok_to_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_copy_to[..dst.len()]);
+        Ok(())
+    };
+    assert!(matches!(
+        dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                2,
+                0x3000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_retry,
+            &mut copy_tok_to_in,
+            &mut no_out,
+        )
+        .flow,
+        SyscallFlow::BlockSwitch { .. }
+    ));
+    assert!(
+        ipc.expire_deadlines_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.channel,
+            200,
+            &threads,
+            &sched_fail,
+        )
+        .is_err()
+    );
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Blocked));
+    // Retry observes `expired == 0` yet STILL wakes `ta`!
+    assert_eq!(
+        ipc.expire_deadlines_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.channel,
+            200,
+            &threads,
+            &sched_live,
+        ),
+        Ok(0)
+    );
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Ready));
+    // Consume the TimedOut completion so 3c's `Completion` wait blocks on the new send.
+    let o_poll_to = dispatch_syscall(
+        crate::syscall::SYS_IPC_POLL_COMPLETION,
+        [
+            0x3000,
+            0x4000,
+            crate::syscall::IPC_POLL_FLAG_CONSUME,
+            0,
+            0,
+            0,
+        ],
+        caller_a,
+        &mut mgrs_retry,
+        &mut copy_tok_to_in,
+        &mut copy_out_c,
+    );
+    assert_eq!(o_poll_to.err, ABI_OK);
+    assert_eq!(o_poll_to.value, 1);
+
+    // 3c. `SYS_IPC_RECV` wakeup failure preserves message in `recv_recovery` for retry.
+    let _ = sched_live
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    req.flags = 0;
+    req.deadline_ns = 0;
+    req.request_cookie = 0x66;
+    let req_bytes_rx = struct_as_bytes(&req);
+    let mut copy_req_rx = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes_rx[..dst.len()]);
+        Ok(())
+    };
+    let o_send_rx = {
+        let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+            tok_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_retry,
+            &mut copy_req_rx,
+            &mut copy_tok_out,
+        )
+    };
+    assert_eq!(o_send_rx.err, ABI_OK);
+    let tok_copy_rx = tok_buf;
+    let mut copy_tok_rx_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_copy_rx[..dst.len()]);
+        Ok(())
+    };
+    assert!(matches!(
+        dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                2,
+                0x3000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_retry,
+            &mut copy_tok_rx_in,
+            &mut no_out,
+        )
+        .flow,
+        SyscallFlow::BlockSwitch { .. }
+    ));
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Blocked));
+    let caller_b = SyscallCaller {
+        domain: dom_b,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_a),
+    };
+    let mut rx_buf = [0u8; 192];
+    let mut copy_rx_out = |_addr: u64, src: &[u8]| {
+        rx_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let mut diag_sink3 = |_b: &[u8]| {};
+    let mut mgrs_rx_fail = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched_fail,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink3,
+    };
+    assert_ne!(
+        dispatch_syscall(
+            SYS_IPC_RECV,
+            [
+                pack_handle_token(pair.handle_b),
+                pack_cap_token(pair.cap_b),
+                0x6000,
+                0,
+                0,
+                0,
+            ],
+            caller_b,
+            &mut mgrs_rx_fail,
+            &mut no_in,
+            &mut copy_rx_out,
+        )
+        .err,
+        ABI_OK
+    );
+    // Retry via `IPC_RECV_FLAG_RETRY_PENDING` retrieves the preserved message cleanly!
+    let o_rx_retry = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            IPC_RECV_FLAG_RETRY_PENDING,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs_retry,
+        &mut no_in,
+        &mut copy_rx_out,
+    );
+    assert_eq!(o_rx_retry.err, ABI_OK);
+
+    // 3d. `close_endpoint_waking` propagates wakeup error and retries safely.
+    let _ = sched_live
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    assert!(matches!(
+        dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0,
+                0,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs_retry,
+            &mut no_in,
+            &mut no_out,
+        )
+        .flow,
+        SyscallFlow::BlockSwitch { .. }
+    ));
+    assert!(
+        ipc.close_endpoint_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.ep_b,
+            &threads,
+            &sched_fail,
+        )
+        .is_err()
+    );
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Blocked));
+    assert!(
+        ipc.close_endpoint_waking(
+            Some(&domains),
+            Some(&coord),
+            Some(&rev),
+            pair.ep_b,
+            &threads,
+            &sched_live,
+        )
+        .is_ok()
+    );
+    assert_eq!(threads.thread_state(ta), Ok(ThreadState::Ready));
 }

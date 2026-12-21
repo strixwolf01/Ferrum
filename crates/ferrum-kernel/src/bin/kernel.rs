@@ -2512,11 +2512,16 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     Ok(Some(msg)) if msg.payload_bytes() == b"from-ring3" => {}
                     _ => emit_fatal_and_halt(EVENT_STAGE, b"wp10 peer recv failed"),
                 }
-                let _ = user_runtime::IPC.wake_recv_completion_waiters(
-                    ep_b,
-                    &user_runtime::THREADS,
-                    &user_runtime::SCHED,
-                );
+                if user_runtime::IPC
+                    .wake_recv_completion_waiters(
+                        ep_b,
+                        &user_runtime::THREADS,
+                        &user_runtime::SCHED,
+                    )
+                    .is_err()
+                {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp10 comp wake failed");
+                }
                 let _ = user_runtime::DOMAINS.release_lease(
                     &user_runtime::REVOCATION,
                     peer_dom,
