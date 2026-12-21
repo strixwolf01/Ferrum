@@ -9,13 +9,14 @@
 
 // The early Kernel must not execute instructions that require initialized
 // floating-point or SIMD state. The pinned x86_64-unknown-none target is
-// soft-float and keeps SSE/AVX disabled; keep this compile-time guard so a
+// soft-float and keeps x87/SSE/AVX disabled; keep this compile-time guard so a
 // future target-feature override cannot silently invalidate the entry path.
 // Note: on rustc 1.100.1 for x86_64-unknown-none, `mmx` is an LLVM codegen
 // feature only (not exposed in rustc `target_feature` cfg, and
 // `-C target-feature=-mmx` is deprecated/phased out per rust-lang/rust#162235),
 // so it cannot be guarded via `cfg(target_feature = "mmx")` here.
 #[cfg(any(
+    target_feature = "x87",
     target_feature = "sse",
     target_feature = "sse2",
     target_feature = "sse3",
@@ -26,7 +27,7 @@
     target_feature = "avx2",
 ))]
 compile_error!(
-    "Ferrum early Kernel code must not enable SSE/AVX before FP/SIMD state initialization"
+    "Ferrum early Kernel code must not enable x87/SSE/AVX before FP/SIMD state initialization"
 );
 
 #[cfg(not(all(
