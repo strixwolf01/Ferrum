@@ -107,9 +107,13 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(11);
     }
 
-    // 5. Verify `SYS_IPC_WAIT` (cond=0 `Readable`) returns exact `Ok(1)` with seeded message.
-    if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x1001, 0) != Ok(1) {
+    // 5. Verify `SYS_IPC_WAIT` (cond=0 `Readable`) blocks on empty channel,
+    //    resumes after `peer_dom` calls `send_async_waking`, and returns exact `Ok(1)`.
+    if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x2222, 0) != Ok(1) {
         sys_proc_exit(20);
+    }
+    if sys_diag_write(boot.diag_handle, boot.diag_cap, b"Wp10WaitResumed").is_err() {
+        sys_proc_exit(22);
     }
 
     // 6. Cross-Domain `SYS_IPC_RECV` of the message seeded by peer_dom.

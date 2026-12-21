@@ -11,7 +11,7 @@ use crate::cap::{CapScope, RevocationAuthority, TransferCoordinator, TransferMod
 use crate::domain::{DomainManager, ManagedDomainId};
 use crate::ipc::{IpcManager, IpcWaitResult};
 use crate::proc::{ProcessId, ProcessManager};
-use crate::sched::Scheduler;
+use crate::sched::{Scheduler, SwitchPlan};
 use crate::sync::WaitQueue;
 use crate::thread::{ThreadId, ThreadManager};
 
@@ -64,10 +64,7 @@ pub enum SyscallFlow {
     Continue,
     ThreadExit(i32),
     ProcessExit(i32),
-    BlockSwitch {
-        prev_rsp_ptr: *mut u64,
-        next_rsp: u64,
-    },
+    BlockSwitch { plan: SwitchPlan },
 }
 
 /// Raw syscall outcome `(return_value, error_code, flow)`.
@@ -630,17 +627,10 @@ fn exec_sys_ipc_wait(
         Ok(IpcWaitResult::ConditionReady) | Ok(IpcWaitResult::AlreadyWoken(_)) => {
             SyscallOutcome::ok(1)
         }
-        Ok(IpcWaitResult::Blocked {
-            prev_rsp_ptr,
-            next_rsp,
-            ..
-        }) => SyscallOutcome {
+        Ok(IpcWaitResult::Blocked { plan, .. }) => SyscallOutcome {
             value: 0,
             err: ABI_OK,
-            flow: SyscallFlow::BlockSwitch {
-                prev_rsp_ptr,
-                next_rsp,
-            },
+            flow: SyscallFlow::BlockSwitch { plan },
         },
         Err(e) => SyscallOutcome::err(e),
     }

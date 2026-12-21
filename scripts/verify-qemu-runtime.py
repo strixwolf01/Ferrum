@@ -435,6 +435,9 @@ def main() -> None:
         if feat == "test-wp10-user":
             for req_marker in (
                 "[INFO] wp10-ring3-ok",
+                "[INFO] Wp10WaitBlocked",
+                "[INFO] Wp10WaitWoken",
+                "[INFO] Wp10WaitResumed",
                 "[INFO] Wp10ThreadExitContinued",
                 "[INFO] UserFaultContained vec=6 err=0",
                 "[INFO] Wp10UserFaultContinued",

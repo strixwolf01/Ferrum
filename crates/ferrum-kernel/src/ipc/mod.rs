@@ -143,8 +143,7 @@ pub enum IpcWaitResult {
     ConditionReady,
     Blocked {
         token: crate::sync::WaitToken,
-        prev_rsp_ptr: *mut u64,
-        next_rsp: u64,
+        plan: crate::sched::SwitchPlan,
     },
     AlreadyWoken(WaitOutcome),
 }
@@ -2657,16 +2656,28 @@ impl IpcManager {
         }
 
         match sched.prepare_block_on_wait(threads, wq, tok, cookie)? {
-            WaitBlockResult::SwitchRequired {
-                prev_rsp_ptr,
-                next_rsp,
-            } => Ok(IpcWaitResult::Blocked {
-                token: tok,
-                prev_rsp_ptr,
-                next_rsp,
-            }),
+            WaitBlockResult::SwitchRequired { plan } => {
+                Ok(IpcWaitResult::Blocked { token: tok, plan })
+            }
             WaitBlockResult::Immediate(outcome) => Ok(IpcWaitResult::AlreadyWoken(outcome)),
         }
+    }
+
+    /// Wakes any Scheduler-bound `Blocked` waiters on the Completion WaitQueue
+    /// corresponding to `token`.
+    pub fn wake_completion_waiters(
+        &self,
+        token: crate::ipc::channel::CompletionToken,
+        threads: &ThreadManager,
+        sched: &Scheduler,
+    ) -> Result<usize, IpcError> {
+        self.require_init()?;
+        let slot = self.channel_slot(token.channel_slot)?;
+        let dir = token.dir as usize;
+        if dir >= 2 {
+            return Err(IpcError::StaleCompletion);
+        }
+        Ok(sched.wake_all_waiters(threads, &slot.waiters.completion[dir])?)
     }
 
     /// Closes an Endpoint idempotently, transitioning the Channel to `Closing` -> `Closed`

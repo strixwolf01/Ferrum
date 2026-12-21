@@ -878,3 +878,275 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
     assert_eq!(diag_log.as_slice(), b"hello-diag");
     let _ = ProcessState::Exited;
 }
+
+#[test]
+fn wp10_sys_ipc_wait_block_wake_and_switch_plan() {
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::IpcManager;
+    use crate::proc::ProcessManager;
+    use crate::sched::Scheduler;
+    use crate::sync::WaitOutcome;
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, ERR_USER_COPY_FAULT, MAX_ABI_INLINE_PAYLOAD, SYS_IPC_SEND,
+        SYS_IPC_WAIT, SyscallCaller, SyscallFlow, SyscallManagers, UserCompletionToken,
+        UserIpcSendReq, bytes_as_struct, dispatch_syscall, pack_cap_token, pack_handle_token,
+        struct_as_bytes,
+    };
+    use crate::thread::{
+        KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority, ThreadState,
+    };
+
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    // Process A with two User Threads `ta1` and `ta2`.
+    let pid = procs.begin_create(102).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = pid.as_process_ref();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+
+    let ta1 = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let ta2 = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut stack1 = std::vec![0u128; 1024];
+    let mut stack2 = std::vec![0u128; 1024];
+    let top2 = (stack2.as_mut_ptr() as usize) + 16384;
+    unsafe extern "C" fn dummy_trampoline() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_entry(_: usize) -> i32 {
+        0
+    }
+    threads
+        .initialize_thread(
+            ta1,
+            KernelStackDescriptor {
+                bottom: stack1.as_mut_ptr() as usize,
+                top: (stack1.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    threads
+        .initialize_thread(
+            ta2,
+            KernelStackDescriptor {
+                bottom: stack2.as_mut_ptr() as usize,
+                top: top2,
+                backing: None,
+            },
+            dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta1).unwrap();
+    procs.attach_thread(&threads, pid, ta2).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    // Verify per-thread caller info derived from ThreadManager.
+    let (info_dom, info_proc, info_cr3) = threads.thread_caller_info(ta2).unwrap();
+    assert_eq!(info_dom, dom_a);
+    assert_eq!(info_proc, Some(pref));
+    assert_eq!(info_cr3, None);
+
+    // Schedule `ta1` as the currently running Thread (`ta2` remains Ready on run queue).
+    let start_plan = sched
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap()
+        .expect("plan for ta1");
+    assert_eq!(start_plan.next_thread, Some(ta1));
+    assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Running);
+    assert_eq!(threads.thread_state(ta2).unwrap(), ThreadState::Ready);
+
+    let caller_a1 = SyscallCaller {
+        domain: dom_a,
+        thread: ta1,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let mut diag_sink = |_b: &[u8]| {};
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+
+    // Send a pending message so `ta1` receives a valid `UserCompletionToken`.
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: 0,
+        payload_len: 4,
+        msg_tag: 0x77,
+        request_cookie: 0x99,
+        deadline_ns: 0,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..4].copy_from_slice(b"wait");
+    let req_bytes = struct_as_bytes(&req);
+    let mut copy_req_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut tok_buf = [0u8; 24];
+    let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+        tok_buf.copy_from_slice(src);
+        Ok(())
+    };
+    let o_send = dispatch_syscall(
+        SYS_IPC_SEND,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x3000,
+            0x4000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_req_in,
+        &mut copy_tok_out,
+    );
+    assert_eq!(o_send.err, ABI_OK);
+    let comp_tok: UserCompletionToken = bytes_as_struct(&tok_buf).unwrap();
+
+    // Wait on the pending Completion: MUST return `BlockSwitch` with `next_thread == Some(ta2)`.
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        Ok(())
+    };
+    let mut no_out = |_addr: u64, _src: &[u8]| Err(ERR_USER_COPY_FAULT);
+    let o_wait = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2, // Completion
+            0x5000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    match o_wait.flow {
+        SyscallFlow::BlockSwitch { plan } => {
+            assert_eq!(plan.next_thread, Some(ta2));
+            assert_eq!(plan.next_kernel_rsp, top2 as u64);
+            assert_eq!(plan.next_cr3, None);
+        }
+        other => panic!("expected BlockSwitch, got {other:?}"),
+    }
+    assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Blocked);
+    assert_eq!(threads.thread_state(ta2).unwrap(), ThreadState::Running);
+
+    // Resolve the internal completion token and wake blocked Completion waiters.
+    let lease = completions
+        .with_table(|t| t.resolve_and_lease(dom_a, &comp_tok))
+        .unwrap()
+        .unwrap();
+    let internal = lease.internal_token.unwrap();
+    let _ = completions.with_table(|t| t.release_op_lease(lease));
+    let _ = ipc
+        .cancel_submission(Some(&domains), Some(&coord), Some(&rev), internal)
+        .unwrap();
+    let woken = ipc
+        .wake_completion_waiters(internal, &threads, &sched)
+        .unwrap();
+    assert_eq!(woken, 1);
+    assert_eq!(threads.thread_state(ta1).unwrap(), ThreadState::Ready);
+    assert_eq!(
+        threads.last_wait_outcome(ta1).unwrap(),
+        Some(WaitOutcome::Woken)
+    );
+
+    // Stale/foreign Domain token is rejected cleanly.
+    let foreign_caller = SyscallCaller {
+        domain: dom_b,
+        thread: ta2,
+        process: pid,
+        peer_domain: Some(dom_a),
+    };
+    let o_foreign = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            2,
+            0x5000,
+            0,
+            0,
+        ],
+        foreign_caller,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert_ne!(o_foreign.err, ABI_OK);
+
+    // Once terminal, `SYS_IPC_WAIT` returns `Ok(1)` immediately without blocking.
+    let o_wait_done = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2,
+            0x5000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut no_out,
+    );
+    assert_eq!(o_wait_done.err, ABI_OK);
+    assert_eq!(o_wait_done.value, 1);
+    assert_eq!(o_wait_done.flow, SyscallFlow::Continue);
+}

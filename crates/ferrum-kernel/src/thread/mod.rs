@@ -487,6 +487,22 @@ impl ThreadManager {
         })?
     }
 
+    /// Returns `(domain, process, user_cr3)` for a live Thread so syscall dispatch
+    /// derives caller identity directly from the currently scheduled Thread.
+    pub fn thread_caller_info(
+        &self,
+        id: ThreadId,
+    ) -> Result<(ManagedDomainId, Option<ProcessRef>, Option<u64>), ThreadError> {
+        self.with_slots(|slots| {
+            let idx = Self::validate_slot(slots, id)?;
+            let cr3 = match &slots[idx].address_space {
+                ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
+                ThreadAddressSpace::KernelOnly => None,
+            };
+            Ok((slots[idx].domain, slots[idx].process, cr3))
+        })?
+    }
+
     /// Records `Exiting` and `exit_code` without reclaiming stack or external resources.
     pub fn request_exit(&self, id: ThreadId, exit_code: i32) -> Result<(), ThreadError> {
         self.with_slots(|slots| {

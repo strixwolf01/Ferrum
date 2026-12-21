@@ -624,26 +624,42 @@ impl Scheduler {
                         }
                     }
                 }
-                let next_rsp = if let Some(n_idx) = next_idx {
-                    t_slots[n_idx].state = ThreadState::Running;
-                    t_slots[n_idx].switches_in += 1;
-                    t_slots[n_idx].wait_ticks = 0;
-                    sched.current = Some(ThreadId {
-                        slot_idx: n_idx as u16,
-                        generation: t_slots[n_idx].generation,
-                    });
-                    sched.current_slice_remaining = DEFAULT_TIME_SLICE_TICKS;
-                    t_slots[n_idx].ctx.rsp
-                } else {
-                    sched.current = None;
-                    sched.stats.idle_entries += 1;
-                    sched.idle_ctx.rsp
-                };
+                let (next_rsp, next_thread, next_kernel_rsp, next_cr3) =
+                    if let Some(n_idx) = next_idx {
+                        t_slots[n_idx].state = ThreadState::Running;
+                        t_slots[n_idx].switches_in += 1;
+                        t_slots[n_idx].wait_ticks = 0;
+                        let tid = ThreadId {
+                            slot_idx: n_idx as u16,
+                            generation: t_slots[n_idx].generation,
+                        };
+                        sched.current = Some(tid);
+                        sched.current_slice_remaining = DEFAULT_TIME_SLICE_TICKS;
+                        let ktop = t_slots[n_idx]
+                            .stack
+                            .as_ref()
+                            .map(|s| s.top as u64)
+                            .unwrap_or(0);
+                        let cr3 = match &t_slots[n_idx].address_space {
+                            crate::thread::ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
+                            crate::thread::ThreadAddressSpace::KernelOnly => None,
+                        };
+                        (t_slots[n_idx].ctx.rsp, Some(tid), ktop, cr3)
+                    } else {
+                        sched.current = None;
+                        sched.stats.idle_entries += 1;
+                        (sched.idle_ctx.rsp, None, 0, None)
+                    };
                 sched.stats.context_switches += 1;
                 let prev_rsp_ptr = &mut t_slots[c_idx].ctx.rsp as *mut u64;
                 Ok(WaitBlockResult::SwitchRequired {
-                    prev_rsp_ptr,
-                    next_rsp,
+                    plan: SwitchPlan {
+                        prev_rsp_ptr,
+                        next_rsp,
+                        next_thread,
+                        next_kernel_rsp,
+                        next_cr3,
+                    },
                 })
             })?
         })?
@@ -683,6 +699,54 @@ impl Scheduler {
             wq.slots[w_idx].state = WaitState::Woken;
             wq.active_waiters -= 1;
             Ok(true)
+        })?
+    }
+
+    /// Wakes all `Waiting` waiters on `queue` (`WAIT_QUEUE -> THREAD -> SCHEDULER`),
+    /// transitioning any bound `Blocked` Thread to `Ready` before committing the `WaitSlot`.
+    /// Also wakes any bound `Blocked` Thread whose `WaitSlot` was previously transitioned
+    /// to `Woken` by lock-only `WaitQueue::wake_all()` (clearing `waiter_thread`).
+    pub fn wake_all_waiters(
+        &self,
+        threads: &ThreadManager,
+        queue: &WaitQueue,
+    ) -> Result<usize, SchedError> {
+        queue.with_locked_inner(|wq| {
+            let mut woken = 0usize;
+            for idx in 0..wq.slots.len() {
+                match wq.slots[idx].state {
+                    WaitState::Waiting => {
+                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread.take() {
+                            self.wake_bound_thread_locked(
+                                threads,
+                                ThreadId {
+                                    slot_idx,
+                                    generation,
+                                },
+                                WaitOutcome::Woken,
+                            )?;
+                        }
+                        wq.slots[idx].state = WaitState::Woken;
+                        wq.active_waiters -= 1;
+                        woken += 1;
+                    }
+                    WaitState::Woken => {
+                        if let Some((slot_idx, generation)) = wq.slots[idx].waiter_thread.take() {
+                            self.wake_bound_thread_locked(
+                                threads,
+                                ThreadId {
+                                    slot_idx,
+                                    generation,
+                                },
+                                WaitOutcome::Woken,
+                            )?;
+                            woken += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(woken)
         })?
     }
 
@@ -867,10 +931,7 @@ impl Default for Scheduler {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitBlockResult {
     Immediate(WaitOutcome),
-    SwitchRequired {
-        prev_rsp_ptr: *mut u64,
-        next_rsp: u64,
-    },
+    SwitchRequired { plan: SwitchPlan },
 }
 
 /// Global Kernel ThreadManager and Scheduler instances used by freestanding runtime.
