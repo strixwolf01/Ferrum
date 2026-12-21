@@ -19,13 +19,15 @@ pub const DIAG_OP_PROBE_DENIED: u16 = 3;
 pub const DIAG_OP_SHUTDOWN: u16 = 4;
 
 pub const DIAG_REQ_FLAG_NONE: u16 = 0;
-pub const DIAG_REQ_FLAG_USE_ZERO_CAP: u16 = 1 << 0;
-pub const DIAG_REQ_SUPPORTED_FLAGS: u16 = DIAG_REQ_FLAG_USE_ZERO_CAP;
+/// Exercises the Kernel authorization denial path using a forged non-zero Capability token.
+pub const DIAG_REQ_FLAG_USE_FORGED_CAP: u16 = 1 << 0;
+pub const DIAG_REQ_SUPPORTED_FLAGS: u16 = DIAG_REQ_FLAG_USE_FORGED_CAP;
 
 pub const DIAG_RESP_FLAG_NONE: u16 = 0;
 /// Set when the requested diagnostic side effect committed in the Kernel,
 /// even if a subsequent step (such as response delivery) fails.
 pub const DIAG_RESP_FLAG_EFFECT_COMMITTED: u16 = 1 << 0;
+pub const DIAG_RESP_SUPPORTED_FLAGS: u16 = DIAG_RESP_FLAG_EFFECT_COMMITTED;
 
 pub const DIAG_STATUS_OK: u32 = 0;
 pub const DIAG_STATUS_MALFORMED: u32 = 1;
@@ -225,6 +227,17 @@ pub fn encode_response(
     DIAG_RESP_HEADER_LEN
 }
 
+pub const fn is_supported_op(op: u16) -> bool {
+    matches!(
+        op,
+        DIAG_OP_PING | DIAG_OP_WRITE | DIAG_OP_PROBE_DENIED | DIAG_OP_SHUTDOWN
+    )
+}
+
+pub const fn is_supported_status(status: u32) -> bool {
+    status <= DIAG_STATUS_PEER_LOST
+}
+
 /// Validates and decodes an incoming response frame.
 pub fn decode_response(bytes: &[u8]) -> Option<DiagResponseHeader> {
     if bytes.len() != DIAG_RESP_HEADER_LEN {
@@ -234,7 +247,31 @@ pub fn decode_response(bytes: &[u8]) -> Option<DiagResponseHeader> {
     if header.magic != DIAG_PROTO_MAGIC
         || header.version != DIAG_PROTO_VERSION_1
         || header.msg_kind != DIAG_MSG_KIND_RESPONSE
+        || (header.flags & !DIAG_RESP_SUPPORTED_FLAGS) != 0
+        || !is_supported_status(header.status)
     {
+        return None;
+    }
+    let valid_op = is_supported_op(header.op)
+        || (header.op == 0
+            && matches!(
+                header.status,
+                DIAG_STATUS_MALFORMED | DIAG_STATUS_UNSUPPORTED
+            ));
+    if !valid_op {
+        return None;
+    }
+    Some(header)
+}
+
+/// Decodes a response and verifies its operation and request ID match the request.
+pub fn decode_response_for_request(
+    bytes: &[u8],
+    expected_op: u16,
+    expected_request_id: u32,
+) -> Option<DiagResponseHeader> {
+    let header = decode_response(bytes)?;
+    if header.op != expected_op || header.request_id != expected_request_id {
         return None;
     }
     Some(header)
@@ -357,10 +394,43 @@ mod tests {
             5,
             &mut buf,
         );
-        let resp = decode_response(&buf[..rn]).unwrap();
+        let resp = decode_response_for_request(&buf[..rn], DIAG_OP_WRITE, 42).unwrap();
         assert_eq!(resp.status, DIAG_STATUS_OK);
         assert_eq!(resp.flags, DIAG_RESP_FLAG_EFFECT_COMMITTED);
         assert_eq!(resp.detail_code, 5);
         assert_eq!(resp.request_id, 42);
+
+        // Negative response checks: unknown flag, unsupported status, unsupported op,
+        // mismatched op, mismatched request_id, truncated frame.
+        let mut bad_rflag = buf;
+        bad_rflag[10..12].copy_from_slice(&0x0002u16.to_le_bytes());
+        assert!(decode_response(&bad_rflag[..rn]).is_none());
+
+        let mut bad_status = buf;
+        bad_status[16..20].copy_from_slice(&99u32.to_le_bytes());
+        assert!(decode_response(&bad_status[..rn]).is_none());
+
+        let mut bad_rop = buf;
+        bad_rop[8..10].copy_from_slice(&77u16.to_le_bytes());
+        assert!(decode_response(&bad_rop[..rn]).is_none());
+
+        let mut zero_op_ok = buf;
+        zero_op_ok[8..10].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode_response(&zero_op_ok[..rn]).is_none());
+
+        assert!(decode_response_for_request(&buf[..rn], DIAG_OP_PING, 42).is_none());
+        assert!(decode_response_for_request(&buf[..rn], DIAG_OP_WRITE, 99).is_none());
+        assert!(decode_response(&buf[..rn - 1]).is_none());
+
+        // `op == 0` permitted only for MALFORMED / UNSUPPORTED error responses.
+        let rn_err = encode_response(
+            0,
+            DIAG_RESP_FLAG_NONE,
+            1,
+            DIAG_STATUS_UNSUPPORTED,
+            0,
+            &mut buf,
+        );
+        assert!(decode_response(&buf[..rn_err]).is_some());
     }
 }

@@ -2668,7 +2668,8 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         use ferrum_kernel::diag::service_proto::{
             DIAG_OP_PROBE_DENIED, DIAG_OP_SHUTDOWN, DIAG_OP_WRITE, DIAG_PROTO_VERSION_1,
             DIAG_REQ_FLAG_NONE, DIAG_RESP_FLAG_EFFECT_COMMITTED, DIAG_STATUS_DENIED,
-            DIAG_STATUS_OK, DIAG_STATUS_UNSUPPORTED, decode_diag_response, encode_diag_request,
+            DIAG_STATUS_OK, DIAG_STATUS_UNSUPPORTED, decode_diag_response_for_request,
+            encode_diag_request,
         };
         use ferrum_kernel::domain::DomainKind;
         use ferrum_kernel::ipc::{EndpointAuth, IpcMessage};
@@ -2935,7 +2936,11 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             );
             let _ =
                 user_runtime::DOMAINS.release_lease(&user_runtime::REVOCATION, peer_dom, lease2);
-            decode_diag_response(resp_msg.payload_bytes())
+            let expected_tag = (req_id as u64) | (1u64 << 32);
+            if resp_msg.header.correlation_id != expected_tag {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp11 resp msg_tag mismatch");
+            }
+            decode_diag_response_for_request(resp_msg.payload_bytes(), req_op, req_id)
                 .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 bad resp frame"))
         };
 

@@ -14,9 +14,9 @@ use core::panic::PanicInfo;
 
 use ferrum_rt::diag_proto::{
     DIAG_OP_PING, DIAG_OP_PROBE_DENIED, DIAG_OP_SHUTDOWN, DIAG_OP_WRITE,
-    DIAG_REQ_FLAG_USE_ZERO_CAP, DIAG_RESP_FLAG_EFFECT_COMMITTED, DIAG_RESP_FLAG_NONE,
+    DIAG_REQ_FLAG_USE_FORGED_CAP, DIAG_RESP_FLAG_EFFECT_COMMITTED, DIAG_RESP_FLAG_NONE,
     DIAG_STATUS_DENIED, DIAG_STATUS_MALFORMED, DIAG_STATUS_OK, DIAG_STATUS_OP_FAILED,
-    decode_request, encode_response,
+    decode_request, encode_response, is_supported_op,
 };
 use ferrum_rt::{
     ABI_VERSION_1, ERR_DOMAIN_MISMATCH, ERR_PERM_DENIED, ERR_WOULD_BLOCK, MAX_ABI_INLINE_PAYLOAD,
@@ -121,7 +121,11 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         let (resp_op, resp_flags, resp_req_id, resp_status, resp_detail) =
             match decode_request(msg_slice) {
                 Err(dec_err) => (
-                    dec_err.op(),
+                    if is_supported_op(dec_err.op()) {
+                        dec_err.op()
+                    } else {
+                        0
+                    },
                     DIAG_RESP_FLAG_NONE,
                     dec_err.request_id(),
                     dec_err.status(),
@@ -136,7 +140,7 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
                         0,
                     ),
                     DIAG_OP_WRITE => {
-                        let cap_to_use = if (req.header.flags & DIAG_REQ_FLAG_USE_ZERO_CAP) != 0 {
+                        let cap_to_use = if (req.header.flags & DIAG_REQ_FLAG_USE_FORGED_CAP) != 0 {
                             boot.diag_cap ^ 1
                         } else {
                             boot.diag_cap

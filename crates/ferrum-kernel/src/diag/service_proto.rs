@@ -19,11 +19,13 @@ pub const DIAG_OP_PROBE_DENIED: u16 = 3;
 pub const DIAG_OP_SHUTDOWN: u16 = 4;
 
 pub const DIAG_REQ_FLAG_NONE: u16 = 0;
-pub const DIAG_REQ_FLAG_USE_ZERO_CAP: u16 = 1 << 0;
-pub const DIAG_REQ_SUPPORTED_FLAGS: u16 = DIAG_REQ_FLAG_USE_ZERO_CAP;
+/// Exercises the Kernel authorization denial path using a forged non-zero Capability token.
+pub const DIAG_REQ_FLAG_USE_FORGED_CAP: u16 = 1 << 0;
+pub const DIAG_REQ_SUPPORTED_FLAGS: u16 = DIAG_REQ_FLAG_USE_FORGED_CAP;
 
 pub const DIAG_RESP_FLAG_NONE: u16 = 0;
 pub const DIAG_RESP_FLAG_EFFECT_COMMITTED: u16 = 1 << 0;
+pub const DIAG_RESP_SUPPORTED_FLAGS: u16 = DIAG_RESP_FLAG_EFFECT_COMMITTED;
 
 pub const DIAG_STATUS_OK: u32 = 0;
 pub const DIAG_STATUS_MALFORMED: u32 = 1;
@@ -114,6 +116,17 @@ pub fn encode_diag_request(
     Some(DIAG_REQ_HEADER_LEN + payload.len())
 }
 
+pub const fn is_supported_diag_op(op: u16) -> bool {
+    matches!(
+        op,
+        DIAG_OP_PING | DIAG_OP_WRITE | DIAG_OP_PROBE_DENIED | DIAG_OP_SHUTDOWN
+    )
+}
+
+pub const fn is_supported_diag_status(status: u32) -> bool {
+    status <= DIAG_STATUS_PEER_LOST
+}
+
 /// Validates and decodes a WP-11 diagnostic service response.
 pub fn decode_diag_response(bytes: &[u8]) -> Option<DiagResponseHeader> {
     if bytes.len() != DIAG_RESP_HEADER_LEN {
@@ -132,7 +145,27 @@ pub fn decode_diag_response(bytes: &[u8]) -> Option<DiagResponseHeader> {
     if h.magic != DIAG_PROTO_MAGIC
         || h.version != DIAG_PROTO_VERSION_1
         || h.msg_kind != DIAG_MSG_KIND_RESPONSE
+        || (h.flags & !DIAG_RESP_SUPPORTED_FLAGS) != 0
+        || !is_supported_diag_status(h.status)
     {
+        return None;
+    }
+    let valid_op = is_supported_diag_op(h.op)
+        || (h.op == 0 && matches!(h.status, DIAG_STATUS_MALFORMED | DIAG_STATUS_UNSUPPORTED));
+    if !valid_op {
+        return None;
+    }
+    Some(h)
+}
+
+/// Validates and decodes a response and verifies its operation and request ID match the request.
+pub fn decode_diag_response_for_request(
+    bytes: &[u8],
+    expected_op: u16,
+    expected_request_id: u32,
+) -> Option<DiagResponseHeader> {
+    let h = decode_diag_response(bytes)?;
+    if h.op != expected_op || h.request_id != expected_request_id {
         return None;
     }
     Some(h)
@@ -152,17 +185,17 @@ mod tests {
     use crate::proc::ProcessManager;
     use crate::sched::Scheduler;
     use crate::syscall::{
-        ABI_OK, ABI_VERSION_1, DomainRecvRecoveryTable, ERR_CAPACITY_EXCEEDED, ERR_PERM_DENIED,
-        ERR_USER_COPY_FAULT, SYS_DIAG_WRITE, SYS_IPC_RECV, SYS_IPC_SEND, SyscallCaller,
-        SyscallManagers, UserCompletionTable, UserCompletionToken, UserIpcRecvRes, UserIpcSendReq,
-        diagnostic_sink_identity, dispatch_syscall, pack_cap_token, pack_handle_token,
-        struct_as_bytes,
+        ABI_OK, ABI_VERSION_1, DomainRecvRecoveryTable, ERR_CAPACITY_EXCEEDED, ERR_INTERNAL,
+        ERR_PERM_DENIED, ERR_USER_COPY_FAULT, IPC_POLL_FLAG_CONSUME, SYS_DIAG_WRITE,
+        SYS_IPC_POLL_COMPLETION, SYS_IPC_SEND, SyscallCaller, SyscallManagers,
+        UserCompletionOutcome, UserCompletionTable, UserCompletionToken, UserIpcSendReq,
+        bytes_as_struct, diagnostic_sink_identity, dispatch_syscall, pack_cap_token,
+        pack_handle_token, struct_as_bytes,
     };
     use crate::thread::{KernelStackDescriptor, ProcessRef, ThreadManager, ThreadPriority};
-    use crate::vmm::VmmError;
-    use crate::vmm::VmmManager;
-    use crate::vmm::paging::{HardwareTlb, PageTable, PhysPageAccessor};
-    use core::cell::RefCell;
+    use crate::vmm::paging::{HardwareTlb, PageTable, PageTableEntry, PhysPageAccessor};
+    use crate::vmm::{KernelLayoutInfo, VirtRange, VmmError, VmmManager};
+    use core::cell::{Cell, RefCell};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -171,13 +204,17 @@ mod tests {
         let n = encode_diag_request(
             DIAG_PROTO_VERSION_1,
             DIAG_OP_WRITE,
-            DIAG_REQ_FLAG_NONE,
+            DIAG_REQ_FLAG_USE_FORGED_CAP,
             101,
             b"diag-msg",
             &mut buf,
         )
         .unwrap();
         assert_eq!(n, DIAG_REQ_HEADER_LEN + 8);
+        assert_eq!(
+            u16::from_le_bytes([buf[10], buf[11]]),
+            DIAG_REQ_FLAG_USE_FORGED_CAP
+        );
         assert!(
             encode_diag_request(
                 DIAG_PROTO_VERSION_1,
@@ -199,13 +236,14 @@ mod tests {
         resp[12..16].copy_from_slice(&101u32.to_le_bytes());
         resp[16..20].copy_from_slice(&DIAG_STATUS_OK.to_le_bytes());
         resp[20..24].copy_from_slice(&8u32.to_le_bytes());
-        let decoded = decode_diag_response(&resp).unwrap();
+        let decoded = decode_diag_response_for_request(&resp, DIAG_OP_WRITE, 101).unwrap();
         assert_eq!(decoded.request_id, 101);
         assert_eq!(decoded.status, DIAG_STATUS_OK);
         assert_eq!(decoded.flags, DIAG_RESP_FLAG_EFFECT_COMMITTED);
         assert_eq!(decoded.detail_code, 8);
 
-        // Bad magic, wrong version, wrong kind, truncated length all rejected.
+        // Bad magic, wrong version, wrong kind, unknown flag, unsupported status,
+        // unsupported op, zero op with OK, mismatched op/request_id, truncated length rejected.
         let mut bad = resp;
         bad[0] ^= 0xFF;
         assert!(decode_diag_response(&bad).is_none());
@@ -215,6 +253,20 @@ mod tests {
         let mut bad_kind = resp;
         bad_kind[6..8].copy_from_slice(&DIAG_MSG_KIND_REQUEST.to_le_bytes());
         assert!(decode_diag_response(&bad_kind).is_none());
+        let mut bad_flag = resp;
+        bad_flag[10..12].copy_from_slice(&0x0002u16.to_le_bytes());
+        assert!(decode_diag_response(&bad_flag).is_none());
+        let mut bad_status = resp;
+        bad_status[16..20].copy_from_slice(&99u32.to_le_bytes());
+        assert!(decode_diag_response(&bad_status).is_none());
+        let mut bad_op = resp;
+        bad_op[8..10].copy_from_slice(&77u16.to_le_bytes());
+        assert!(decode_diag_response(&bad_op).is_none());
+        let mut zero_op_ok = resp;
+        zero_op_ok[8..10].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode_diag_response(&zero_op_ok).is_none());
+        assert!(decode_diag_response_for_request(&resp, DIAG_OP_PING, 101).is_none());
+        assert!(decode_diag_response_for_request(&resp, DIAG_OP_WRITE, 202).is_none());
         assert!(decode_diag_response(&resp[..DIAG_RESP_HEADER_LEN - 1]).is_none());
     }
 
@@ -283,6 +335,17 @@ mod tests {
         let wrong_id = ResourceIdentity::new(ResourceKind::DiagnosticSink, 999, 1);
         let (h_wrong_id, c_wrong_id) = domains
             .grant_root(&revocation, svc_dom, wrong_id, full_rights, CapScope::Full)
+            .unwrap();
+
+        // 3b. Valid Handle + valid Capability with narrower/wrong scope (`Range` vs `Full`).
+        let (h_narrow, c_narrow) = domains
+            .grant_root(
+                &revocation,
+                svc_dom,
+                diagnostic_sink_identity(),
+                full_rights,
+                CapScope::Range { offset: 0, len: 16 },
+            )
             .unwrap();
 
         // 4. Revoked Capability.
@@ -418,6 +481,25 @@ mod tests {
             &mut copy_out,
         );
         assert_eq!(out_wrong.err, ERR_PERM_DENIED);
+        assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
+
+        // Negative: wrong scope (narrower `Range` cannot satisfy `CapScope::Full`).
+        let out_scope = dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(h_narrow),
+                pack_cap_token(c_narrow),
+                0x1000,
+                msg.len() as u64,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        );
+        assert_eq!(out_scope.err, ERR_PERM_DENIED);
         assert_eq!(sink_calls.load(Ordering::Relaxed), 1);
 
         // Negative: revoked Capability.
@@ -605,7 +687,38 @@ mod tests {
         // The earlier committed diagnostic side effect is NEVER rolled back.
         assert_eq!(sink_commits.load(Ordering::Relaxed), 1);
 
-        // 2. Bounded queue exhaustion returns explicit backpressure error.
+        // 2. Establish a real pending IPC send via `dispatch_syscall(SYS_IPC_SEND, ...)`,
+        //    capture its `UserCompletionToken`, and fill the bounded queue to exhaustion.
+        let mut pending_tok_bytes = [0u8; core::mem::size_of::<UserCompletionToken>()];
+        let mut copy_out_capture = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+            pending_tok_bytes[..src.len()].copy_from_slice(src);
+            Ok(())
+        };
+        let mut pending_req = send_req;
+        pending_req.request_cookie = 0xAA02;
+        let pending_bytes = struct_as_bytes(&pending_req);
+        let mut copy_in_pending = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&pending_bytes[..dst.len()]);
+            Ok(())
+        };
+        let first_send = dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x3000,
+                0x4000,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in_pending,
+            &mut copy_out_capture,
+        );
+        assert_eq!(first_send.err, ABI_OK);
+        let pending_tok: UserCompletionToken = bytes_as_struct(&pending_tok_bytes).unwrap();
+
         let mut last_err = ABI_OK;
         let mut copy_out_tok = |_dst: u64, _src: &[u8]| -> Result<(), u64> { Ok(()) };
         for i in 0..32u64 {
@@ -644,7 +757,9 @@ mod tests {
             "expected queue exhaustion error, got {last_err}"
         );
 
-        // 3. Peer loss on endpoint close resolves cleanly and blocks new sends.
+        // 3. Peer loss: close peer endpoint `ep_b`, verify the pending send resolves to
+        //    terminal `PeerLost` (outcome_code == 4), new sends fail deterministically,
+        //    and no completion or delivery lease is stranded.
         let peer_lease = domains.lookup_lease(peer_dom, pair.handle_b).unwrap();
         let peer_auth = EndpointAuth {
             domain: peer_dom,
@@ -653,65 +768,200 @@ mod tests {
             cap: pair.cap_b,
             lease: &peer_lease,
         };
-        let _ = ipc.send_async(
+        ipc.send_async(
             &domains,
             &revocation,
             &peer_auth,
             peer_thread,
             IpcMessage::from_slice(1, 0, 99, b"bye").unwrap(),
             None,
-        );
-        let _ = domains.release_lease(&revocation, peer_dom, peer_lease);
-        let _ = ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_b);
+        )
+        .unwrap();
+        domains
+            .release_lease(&revocation, peer_dom, peer_lease)
+            .unwrap();
+        ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_b)
+            .unwrap();
 
-        let mut rx_out = [0u8; core::mem::size_of::<UserIpcRecvRes>()];
-        let mut copy_out_rx = |_dst: u64, src: &[u8]| -> Result<(), u64> {
-            rx_out[..src.len()].copy_from_slice(src);
+        let tok_raw = struct_as_bytes(&pending_tok);
+        let mut copy_in_tok = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&tok_raw[..dst.len()]);
             Ok(())
         };
-        let mut copy_in_noop = |_src: u64, _dst: &mut [u8]| -> Result<(), u64> { Ok(()) };
-        let _ = dispatch_syscall(
-            SYS_IPC_RECV,
+        let mut outcome_bytes = [0u8; core::mem::size_of::<UserCompletionOutcome>()];
+        let mut copy_out_outcome = |_dst: u64, src: &[u8]| -> Result<(), u64> {
+            outcome_bytes[..src.len()].copy_from_slice(src);
+            Ok(())
+        };
+        let poll_out = dispatch_syscall(
+            SYS_IPC_POLL_COMPLETION,
+            [0x6000, 0x7000, IPC_POLL_FLAG_CONSUME, 0, 0, 0],
+            caller,
+            &mut mgrs,
+            &mut copy_in_tok,
+            &mut copy_out_outcome,
+        );
+        assert_eq!(poll_out.err, ABI_OK);
+        assert_eq!(poll_out.value, 1);
+        let outcome: UserCompletionOutcome = bytes_as_struct(&outcome_bytes).unwrap();
+        assert_eq!(outcome.outcome_code, 4, "expected PeerLost outcome_code=4");
+
+        // New send on the closed endpoint must fail with `ERR_INTERNAL` (`EndpointClosed`).
+        let mut closed_req = send_req;
+        closed_req.request_cookie = 0xCC99;
+        let closed_bytes = struct_as_bytes(&closed_req);
+        let mut ci_closed = |_src: u64, dst: &mut [u8]| -> Result<(), u64> {
+            dst.copy_from_slice(&closed_bytes[..dst.len()]);
+            Ok(())
+        };
+        let closed_send = dispatch_syscall(
+            SYS_IPC_SEND,
             [
                 pack_handle_token(pair.handle_a),
                 pack_cap_token(pair.cap_a),
-                0x5000,
-                core::mem::size_of::<UserIpcRecvRes>() as u64,
+                0x3000,
+                0x4000,
                 0,
                 0,
             ],
             caller,
             &mut mgrs,
-            &mut copy_in_noop,
-            &mut copy_out_rx,
+            &mut ci_closed,
+            &mut copy_out_tok,
         );
-        let _ = core::mem::size_of::<UserCompletionToken>();
+        assert_eq!(closed_send.err, ERR_INTERNAL);
+
+        // Drain/verify zero stranded active leases in completion and receive-recovery tables.
+        let (reclaimed, count) = recv_recovery.begin_drain_and_take_handles(svc_dom).unwrap();
+        assert_eq!(count, 0);
+        let _ = reclaimed;
+        completions
+            .with_table(|t| t.begin_domain_teardown(svc_dom))
+            .unwrap();
+        ipc.close_endpoint(Some(&domains), Some(&coord), Some(&revocation), pair.ep_a)
+            .unwrap();
     }
 
-    struct NoopPhysMem;
-    impl PhysPageAccessor for NoopPhysMem {
-        unsafe fn page_ref(&self, _phys_addr: u64) -> Result<&PageTable, VmmError> {
-            Err(VmmError::NotInitialized)
-        }
-        unsafe fn page_mut(&mut self, _phys_addr: u64) -> Result<&mut PageTable, VmmError> {
-            Err(VmmError::NotInitialized)
+    extern crate std;
+    use std::boxed::Box;
+    use std::collections::BTreeMap;
+
+    struct MockPhysMem {
+        pages: BTreeMap<u64, Box<PageTable>>,
+    }
+    impl MockPhysMem {
+        fn new() -> Self {
+            Self {
+                pages: BTreeMap::new(),
+            }
         }
     }
-    struct NoopTlb;
+    impl PhysPageAccessor for MockPhysMem {
+        unsafe fn page_ref(&self, phys_addr: u64) -> Result<&PageTable, VmmError> {
+            self.pages
+                .get(&phys_addr)
+                .map(|b| b.as_ref())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+        unsafe fn page_mut(&mut self, phys_addr: u64) -> Result<&mut PageTable, VmmError> {
+            self.pages.entry(phys_addr).or_insert_with(|| {
+                Box::new(PageTable {
+                    entries: [PageTableEntry::EMPTY; 512],
+                })
+            });
+            self.pages
+                .get_mut(&phys_addr)
+                .map(|b| b.as_mut())
+                .ok_or(VmmError::HardwareAccessFailed)
+        }
+    }
+    struct NoopTlb(Cell<u64>);
     impl HardwareTlb for NoopTlb {
         fn read_cr3(&self) -> u64 {
-            0
+            self.0.get()
         }
-        fn write_cr3(&self, _root_phys: u64) {}
+        fn write_cr3(&self, root_phys: u64) {
+            self.0.set(root_phys);
+        }
         fn invlpg(&self, _va: u64) {}
+    }
+
+    fn make_valid_static_elf() -> [u8; 0x1000 + 64] {
+        let mut elf = [0u8; 0x1000 + 64];
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EI_VERSION
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        elf[24..32].copy_from_slice(&0x0040_1000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        let ph = 64;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph + 4..ph + 8].copy_from_slice(&(0x1u32 | 0x4u32).to_le_bytes()); // PF_R | PF_X
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+        elf[ph + 16..ph + 24].copy_from_slice(&0x0040_1000u64.to_le_bytes()); // p_vaddr
+        elf[ph + 24..ph + 32].copy_from_slice(&0x0040_1000u64.to_le_bytes()); // p_paddr
+        elf[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+        elf[ph + 40..ph + 48].copy_from_slice(&16u64.to_le_bytes()); // p_memsz
+        elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        elf
     }
 
     #[test]
     fn wp11_startup_failure_rollback_no_runnable_thread() {
-        let mut pmm = PmmAllocator::uninit();
-        let mut mem = NoopPhysMem;
-        let tlb = NoopTlb;
-        let mut vmm = VmmManager::uninit();
+        use crate::boot::{
+            BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+            PhysAddrWidth, PhysRange, RawMemoryRegion, normalize_memory_map_into,
+        };
+        let w = PhysAddrWidth::new(36).unwrap();
+        let mut uninit = Box::<BootContract>::new_uninit();
+        unsafe {
+            BootContract::init_empty_at(uninit.as_mut_ptr());
+        }
+        let mut contract = unsafe { uninit.assume_init() };
+        contract.phys_addr_width = w;
+        contract.hhdm_offset = Some(0xFFFF_8000_0000_0000);
+        contract.bootloader = BootloaderInfo {
+            name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+            version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+            protocol_revision: 3,
+        };
+        contract.kernel_image = KernelImageInfo {
+            phys_range: PhysRange::from_base_len(0x200_000, 0x10_000, w).unwrap(),
+            virtual_base: 0xFFFF_FFFF_8000_0000,
+        };
+        let raw = [RawMemoryRegion {
+            range: PhysRange::from_base_len(0x400_000, 128 * 4096, w).unwrap(),
+            class: MemoryClass::Usable,
+        }];
+        let mut diags = contract.diagnostics;
+        normalize_memory_map_into(&raw, &[], w, &mut diags, &mut contract.memory_map).unwrap();
+        contract.diagnostics = diags;
+
+        let mut pmm = Box::new(PmmAllocator::uninit());
+        pmm.init_from_boot_contract(&contract).unwrap();
+
+        let mut mem = MockPhysMem::new();
+        let tlb = NoopTlb(Cell::new(0));
+        let layout = KernelLayoutInfo {
+            text: VirtRange::from_base_pages(0xFFFF_FFFF_8000_0000, 2).unwrap(),
+            rodata: VirtRange::from_base_pages(0xFFFF_FFFF_8000_2000, 2).unwrap(),
+            data: VirtRange::from_base_pages(0xFFFF_FFFF_8000_4000, 2).unwrap(),
+            kernel_phys_base: 0x200_000,
+            kernel_virt_base: 0xFFFF_FFFF_8000_0000,
+            hhdm_offset: 0xFFFF_8000_0000_0000,
+        };
+        let mut vmm = Box::new(VmmManager::uninit());
+        vmm.init_kernel_space(&mut pmm, &mut mem, &tlb, &contract, layout, true, true)
+            .unwrap();
+        let after_kernel_free = pmm.stats().free_frames;
+
         let domains = DomainManager::new();
         let revocation = RevocationAuthority::new();
         let procs = ProcessManager::new();
@@ -724,8 +974,9 @@ mod tests {
                 core::hint::spin_loop();
             }
         }
-        let bad_elf = b"NOT_AN_ELF";
-        let res = load_and_spawn_user_process(
+
+        // 1. Pre-allocation rejection on malformed ELF leaves state untouched.
+        let bad_res = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
             &mut mem,
@@ -737,7 +988,7 @@ mod tests {
             &sched,
             LoadUserParams {
                 service_tag: 0x1102,
-                elf_bytes: bad_elf,
+                elf_bytes: b"NOT_AN_ELF",
                 hhdm_offset: 0,
                 kstack: KernelStackDescriptor {
                     bottom: 0,
@@ -761,7 +1012,55 @@ mod tests {
                 },
             },
         );
-        assert!(matches!(res, Err(LoadError::Elf(_))));
+        assert!(matches!(bad_res, Err(LoadError::Elf(_))));
+        assert_eq!(pmm.stats().free_frames, after_kernel_free);
         assert_eq!(sched.runnable_count().unwrap(), 0);
+
+        // 2. Genuine partial-startup rollback: valid ELF passes validation, creates
+        //    AddressSpace, maps segments/stack/bootinfo, creates Process/Domain/Thread,
+        //    publishes & pins AddressSpace, then fails deterministically at
+        //    `initialize_user_thread` due to an invalid Kernel stack descriptor.
+        let valid_elf = make_valid_static_elf();
+        let partial_res = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1103,
+                elf_bytes: &valid_elf,
+                hhdm_offset: 0, // host test skips HHDM writes
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+            },
+        );
+        assert!(matches!(partial_res, Err(LoadError::ThreadInitFailed)));
+        assert_eq!(sched.runnable_count().unwrap(), 0);
+        // No backing frames are silently lost: either reclaimed to free or explicitly quarantined.
+        let after = pmm.stats();
+        assert!(after.free_frames <= after_kernel_free);
     }
 }

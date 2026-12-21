@@ -369,9 +369,17 @@ impl ThreadManager {
         address_space: ThreadAddressSpace,
     ) -> Result<(), ThreadInitError> {
         let frame_size = core::mem::size_of::<crate::syscall::entry::SyscallFrame>();
-        let frame_addr = stack.top.saturating_sub(frame_size);
+        let Some(frame_addr) = stack.top.checked_sub(frame_size) else {
+            return Err(ThreadInitError {
+                error: ThreadError::InvalidStackOrContext,
+                stack,
+                address_space,
+            });
+        };
         if !matches!(address_space, ThreadAddressSpace::User(_))
-            || frame_addr < stack.bottom
+            || stack.bottom == 0
+            || stack.top == 0
+            || frame_addr <= stack.bottom
             || (frame_addr & 0xF) != 0
             || (stack.bottom & 0xF) != 0
             || (stack.top & 0xF) != 0
