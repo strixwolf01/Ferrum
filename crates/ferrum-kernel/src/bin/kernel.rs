@@ -7,10 +7,16 @@
 //! The entry stub is intentionally terminal until the WP-02 exception and
 //! architecture initialization stages are implemented.
 
-// The early Kernel must not execute instructions that require initialized
-// floating-point or SIMD state. The pinned x86_64-unknown-none target is
-// soft-float and keeps x87/SSE/AVX disabled; keep this compile-time guard so a
-// future target-feature override cannot silently invalidate the entry path.
+// Temporary crate-wide safety constraint: because this guard lives at the
+// Kernel binary crate root, it currently forbids global `x87`/`sse*`/`avx*`
+// target features across the entire crate, not merely early-boot code.
+// Ferrum's long-term policy is to maximize supported CPU capabilities safely
+// (see Documentation/architecture/docs/IMPLEMENTATION-PLAN.md, Section 2):
+// lifting this restriction requires isolating feature-dependent code behind
+// reviewed dispatch boundaries (e.g. function-level target features or
+// separately compiled modules), runtime CPUID discovery, and initialized
+// architectural state (control registers, XSAVE/XCR0, save/restore, and
+// exception semantics).
 // Note: on rustc 1.100.1 for x86_64-unknown-none, `mmx` is an LLVM codegen
 // feature only (not exposed in rustc `target_feature` cfg, and
 // `-C target-feature=-mmx` is deprecated/phased out per rust-lang/rust#162235),
@@ -27,7 +33,7 @@
     target_feature = "avx2",
 ))]
 compile_error!(
-    "Ferrum early Kernel code must not enable x87/SSE/AVX before FP/SIMD state initialization"
+    "Ferrum Kernel crate currently forbids global x87/SSE/AVX target features until runtime dispatch and FP/SIMD state initialization are designed"
 );
 
 #[cfg(not(all(

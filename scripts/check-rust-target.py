@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -11,6 +13,13 @@ import tomllib
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CARGO_CONFIG = REPO_ROOT / ".cargo" / "config.toml"
 TARGET = "x86_64-unknown-none"
+TARGET_ENV_KEY = "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS"
+ENV_OVERRIDE_KEYS = (
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTFLAGS",
+    TARGET_ENV_KEY,
+    "CARGO_BUILD_RUSTFLAGS",
+)
 EXPECTED_RELEASE = "1.100.1"
 EXPECTED_RUSTFLAGS = (
     "-C", "code-model=kernel",
@@ -22,7 +31,9 @@ REQUIRED_CFG = {
     'target_os="none"',
     'target_pointer_width="64"',
 }
-# Rustc-recognized target features that must stay disabled for early Kernel code.
+# Temporary crate-wide global target-feature restriction on the Kernel binary
+# (not merely early-boot code). Lifting it requires isolated dispatch, runtime
+# CPUID discovery, and initialized FP/SIMD architectural state.
 FORBIDDEN_FEATURES = {
     "x87",
     "sse",
@@ -63,12 +74,12 @@ def parse_target_features(output: str) -> tuple[set[str], set[str]]:
     return rustc_features, llvm_features
 
 
-def validate_rustflags(rustflags: object) -> tuple[str, ...]:
+def validate_rustflags(rustflags: object, source: str = str(CARGO_CONFIG)) -> tuple[str, ...]:
     if not isinstance(rustflags, list) or not all(
         isinstance(flag, str) for flag in rustflags
     ):
         raise SystemExit(
-            f"[target.{TARGET}].rustflags must be a list of strings in {CARGO_CONFIG}"
+            f"[target.{TARGET}].rustflags must be a list of strings in {source}"
         )
 
     i = 0
@@ -88,13 +99,13 @@ def validate_rustflags(rustflags: object) -> tuple[str, ...]:
             or codegen_opt.startswith("target-feature=")
         ):
             raise SystemExit(
-                f"unexpected target override in [target.{TARGET}].rustflags: -C {codegen_opt}"
+                f"unexpected target override in {source}: -C {codegen_opt}"
             )
 
     actual = tuple(rustflags)
     if actual != EXPECTED_RUSTFLAGS:
         raise SystemExit(
-            f"[target.{TARGET}].rustflags drift in {CARGO_CONFIG}: "
+            f"rustflags drift in {source}: "
             f"expected {list(EXPECTED_RUSTFLAGS)}, found {list(actual)}"
         )
     return actual
@@ -104,12 +115,72 @@ def load_cargo_rustflags(config_path: Path = CARGO_CONFIG) -> tuple[str, ...]:
     if not config_path.is_file():
         raise SystemExit(f"missing Cargo config: {config_path}")
     data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    build_cfg = data.get("build")
+    if isinstance(build_cfg, dict) and "rustflags" in build_cfg:
+        raise SystemExit(
+            f"unexpected [build].rustflags in {config_path}; "
+            "keep target flags solely in [target.x86_64-unknown-none].rustflags"
+        )
     target_cfg = data.get("target", {}).get(TARGET)
     if not isinstance(target_cfg, dict) or "rustflags" not in target_cfg:
         raise SystemExit(
             f"missing [target.{TARGET}].rustflags in {config_path}"
         )
-    return validate_rustflags(target_cfg["rustflags"])
+    return validate_rustflags(target_cfg["rustflags"], str(config_path))
+
+
+def _parse_shlex_flags(var_name: str, raw: str) -> list[str]:
+    if not raw.strip():
+        raise SystemExit(
+            f"{var_name} is set to an empty/whitespace string and overrides {CARGO_CONFIG}"
+        )
+    try:
+        return shlex.split(raw)
+    except ValueError as exc:
+        raise SystemExit(f"malformed {var_name}: {exc}") from exc
+
+
+def resolve_effective_rustflags(
+    config_rustflags: tuple[str, ...],
+    env: dict[str, str] | os._Environ[str],
+) -> tuple[str, ...]:
+    present = [key for key in ENV_OVERRIDE_KEYS if key in env]
+    if not present:
+        return config_rustflags
+
+    if "CARGO_BUILD_RUSTFLAGS" in env:
+        raise SystemExit(
+            "CARGO_BUILD_RUSTFLAGS is set; clear it so effective Kernel rustflags are unambiguous"
+        )
+
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        if len(present) > 1:
+            raise SystemExit(
+                f"conflicting Rust flag environment overrides: {', '.join(present)}"
+            )
+        raw = env["CARGO_ENCODED_RUSTFLAGS"]
+        if not raw:
+            raise SystemExit(
+                f"CARGO_ENCODED_RUSTFLAGS is set to an empty string and overrides {CARGO_CONFIG}"
+            )
+        parts = raw.split("\x1f")
+        if any(part == "" for part in parts):
+            raise SystemExit("malformed CARGO_ENCODED_RUSTFLAGS: contains empty argument")
+        return validate_rustflags(parts, "CARGO_ENCODED_RUSTFLAGS")
+
+    if "RUSTFLAGS" in env:
+        if TARGET_ENV_KEY in env:
+            raise SystemExit(
+                f"conflicting Rust flag environment overrides: RUSTFLAGS, {TARGET_ENV_KEY}"
+            )
+        parts = _parse_shlex_flags("RUSTFLAGS", env["RUSTFLAGS"])
+        return validate_rustflags(parts, "RUSTFLAGS")
+
+    # Verified empirically on cargo 1.100.1: CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS
+    # appends to [target.x86_64-unknown-none].rustflags.
+    extra = _parse_shlex_flags(TARGET_ENV_KEY, env[TARGET_ENV_KEY])
+    combined = [*config_rustflags, *extra]
+    return validate_rustflags(combined, f"{CARGO_CONFIG} + {TARGET_ENV_KEY}")
 
 
 def validate_cfg(cfg_lines: set[str]) -> set[str]:
@@ -125,7 +196,7 @@ def validate_cfg(cfg_lines: set[str]) -> set[str]:
     unexpected = enabled_features & FORBIDDEN_FEATURES
     if unexpected:
         raise SystemExit(
-            "early Kernel target unexpectedly enables FP/SIMD features: "
+            "Kernel crate global target unexpectedly enables forbidden FP/SIMD features: "
             + ", ".join(sorted(unexpected))
         )
     return enabled_features
@@ -159,6 +230,68 @@ def run_self_tests() -> int:
         "target-feature override",
         lambda: validate_rustflags([*EXPECTED_RUSTFLAGS, "-Ctarget-feature=+x87"]),
     )
+    # Environment override cases
+    expect_failure(
+        "empty RUSTFLAGS",
+        lambda: resolve_effective_rustflags(EXPECTED_RUSTFLAGS, {"RUSTFLAGS": ""}),
+    )
+    expect_failure(
+        "malformed RUSTFLAGS",
+        lambda: resolve_effective_rustflags(EXPECTED_RUSTFLAGS, {"RUSTFLAGS": '"unterminated'}),
+    )
+    expect_failure(
+        "empty CARGO_ENCODED_RUSTFLAGS",
+        lambda: resolve_effective_rustflags(EXPECTED_RUSTFLAGS, {"CARGO_ENCODED_RUSTFLAGS": ""}),
+    )
+    expect_failure(
+        "malformed CARGO_ENCODED_RUSTFLAGS",
+        lambda: resolve_effective_rustflags(
+            EXPECTED_RUSTFLAGS, {"CARGO_ENCODED_RUSTFLAGS": "-C\x1f\x1fno-redzone=yes"}
+        ),
+    )
+    expect_failure(
+        "conflicting RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS",
+        lambda: resolve_effective_rustflags(
+            EXPECTED_RUSTFLAGS,
+            {"RUSTFLAGS": "-C code-model=kernel", "CARGO_ENCODED_RUSTFLAGS": "-C\x1fcode-model=kernel"},
+        ),
+    )
+    expect_failure(
+        "conflicting RUSTFLAGS and target env",
+        lambda: resolve_effective_rustflags(
+            EXPECTED_RUSTFLAGS,
+            {
+                "RUSTFLAGS": " ".join(EXPECTED_RUSTFLAGS),
+                TARGET_ENV_KEY: "-C opt-level=1",
+            },
+        ),
+    )
+    expect_failure(
+        "target env appending override",
+        lambda: resolve_effective_rustflags(
+            EXPECTED_RUSTFLAGS,
+            {TARGET_ENV_KEY: "-C target-cpu=x86-64-v2"},
+        ),
+    )
+    expect_failure(
+        "empty target env",
+        lambda: resolve_effective_rustflags(EXPECTED_RUSTFLAGS, {TARGET_ENV_KEY: "   "}),
+    )
+    expect_failure(
+        "CARGO_BUILD_RUSTFLAGS set",
+        lambda: resolve_effective_rustflags(
+            EXPECTED_RUSTFLAGS, {"CARGO_BUILD_RUSTFLAGS": "-C opt-level=1"}
+        ),
+    )
+    # Valid matching override cases
+    assert resolve_effective_rustflags(
+        EXPECTED_RUSTFLAGS, {"RUSTFLAGS": " ".join(EXPECTED_RUSTFLAGS)}
+    ) == EXPECTED_RUSTFLAGS
+    print("self-test OK (matching RUSTFLAGS): accepted")
+    assert resolve_effective_rustflags(
+        EXPECTED_RUSTFLAGS, {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(EXPECTED_RUSTFLAGS)}
+    ) == EXPECTED_RUSTFLAGS
+    print("self-test OK (matching CARGO_ENCODED_RUSTFLAGS): accepted")
     sse_cfg = set(
         run("rustc", "--print", "cfg", "--target", TARGET, "-C", "target-feature=+sse").splitlines()
     )
@@ -190,7 +323,8 @@ def main() -> int:
             f"expected rustc {EXPECTED_RELEASE}, found {release or 'unknown'}"
         )
 
-    effective_rustflags = load_cargo_rustflags()
+    config_rustflags = load_cargo_rustflags()
+    effective_rustflags = resolve_effective_rustflags(config_rustflags, os.environ)
 
     rustc_features, llvm_features = parse_target_features(
         run("rustc", "--print", "target-features", "--target", TARGET)
@@ -202,8 +336,8 @@ def main() -> int:
             + ", ".join(sorted(unknown_forbidden))
         )
 
-    # Check the target cfg using the actual [target.x86_64-unknown-none].rustflags
-    # read and validated from .cargo/config.toml.
+    # Check the target cfg using the effective rustflags resolved from
+    # .cargo/config.toml and validated against environment overrides.
     cfg_lines = set(
         run("rustc", "--print", "cfg", "--target", TARGET, *effective_rustflags).splitlines()
     )
@@ -215,7 +349,7 @@ def main() -> int:
         if feat in rustc_features:
             if feat in enabled_features:
                 raise SystemExit(
-                    f"early Kernel target unexpectedly enables newly exposed feature: {feat}"
+                    f"Kernel crate global target unexpectedly enables newly exposed feature: {feat}"
                 )
             llvm_only_notes.append(f"{feat} now exposed by rustc and disabled")
         elif feat in llvm_features:
@@ -227,7 +361,7 @@ def main() -> int:
 
     print(
         f"Rust target OK: rustc {EXPECTED_RELEASE}, {TARGET}, "
-        "64-bit x86_64, no x87/SSE/AVX target features enabled "
+        "64-bit x86_64, no global x87/SSE/AVX target features enabled "
         f"(limitation: {'; '.join(llvm_only_notes)})"
     )
     return 0
