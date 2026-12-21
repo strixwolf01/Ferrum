@@ -10,8 +10,8 @@ default = []
 user-bin = []
 
 [[bin]]
-name = "wp10-user"
-path = "src/bin/wp10_user.rs"
+name = "ring3-integration-test"
+path = "src/bin/ring3_integration_test.rs"
 test = false
 bench = false
 required-features = ["user-bin"]

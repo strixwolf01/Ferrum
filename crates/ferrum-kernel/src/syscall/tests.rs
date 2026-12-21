@@ -689,8 +689,8 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
     );
     assert!(o_foreign.err == ERR_DOMAIN_MISMATCH || o_foreign.err != ABI_OK);
 
-    // 8. SYS_IPC_WAIT on Completion (pending -> ERR_WOULD_BLOCK).
-    let o_wait = dispatch_syscall(
+    // 8. SYS_IPC_WAIT on pending Completion invokes register_waiter (no silent polling).
+    let o_wait_pending = dispatch_syscall(
         SYS_IPC_WAIT,
         [
             pack_handle_token(pair.handle_a),
@@ -705,9 +705,9 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
         &mut copy_tok_in,
         &mut fail_out,
     );
-    assert_eq!(o_wait.err, super::abi::ERR_WOULD_BLOCK);
+    assert_ne!(o_wait_pending.err, super::abi::ERR_WOULD_BLOCK);
 
-    // 9. SYS_IPC_CANCEL then 7. SYS_IPC_POLL_COMPLETION with copy-out failure before consume!
+    // 9. SYS_IPC_CANCEL then 8b. SYS_IPC_WAIT on terminal Completion returns Ok(1) immediately.
     let o_cancel = dispatch_syscall(
         SYS_IPC_CANCEL,
         [0x4000, 0, 0, 0, 0, 0],
@@ -717,6 +717,24 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
         &mut fail_out,
     );
     assert_eq!(o_cancel.err, ABI_OK);
+
+    let o_wait_ready = dispatch_syscall(
+        SYS_IPC_WAIT,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            2,
+            0x4000,
+            0,
+            0,
+        ],
+        caller_a1,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut fail_out,
+    );
+    assert_eq!(o_wait_ready.err, ABI_OK);
+    assert_eq!(o_wait_ready.value, 1);
 
     let o_poll_fault = dispatch_syscall(
         SYS_IPC_POLL_COMPLETION,

@@ -3,19 +3,15 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! End-to-end Ring 3 integration executable for Ferrum WP-10 QEMU/OVMF verification.
+//! Standalone `#![no_std]` Ring 3 integration test executable for Ferrum WP-10.
 //!
-//! Runs inside a real `Process` / `Domain` / `Thread` / `AddressSpace` dispatched
-//! by the real `Scheduler` and exercises:
-//! 1. CPL=3 execution (`CS = 0x5B`, `SS = 0x53`).
-//! 2. Static `.bss` bump allocator.
-//! 3. `SYS_ABI_INFO` (pinned `copy_to_user`) + null / kernel-half output pointer rejection.
-//! 4. `SYS_DIAG_WRITE` explicit Handle+Cap `AUTH-001` negative tests + bad input pointer containment + valid write.
-//! 5. Cross-Domain `SYS_IPC_RECV` receiving a real peer message.
-//! 6. Cross-Domain `SYS_IPC_SEND` + `SYS_IPC_POLL_COMPLETION` + `SYS_IPC_WAIT` + `SYS_IPC_CANCEL`.
-//! 7. `SYS_HANDLE_CLOSE` invalidating subsequent use of the closed handle.
-//! 8. Unknown syscall rejection (`ERR_UNKNOWN_SYSCALL`).
-//! 9. Clean `SYS_PROC_EXIT(0)`.
+//! Dispatched by the Kernel via `load_and_spawn_user_process` + `Scheduler` in 3 modes
+//! selected via `UserBootInfo.flags`:
+//! - `flags == 0`: Full ABI/UserCopy/IPC integration test ending in `SYS_THREAD_EXIT(42)`
+//!   (must return to Kernel/Scheduler WITHOUT halting the CPU).
+//! - `flags == 1`: Deliberately executes `ud2` in Ring 3 (`#UD`, vector 6, `CS = 0x5B`)
+//!   to prove User-mode exception isolation with Kernel continuation.
+//! - `flags == 2`: Executes `SYS_PROC_EXIT(0)` to prove Process exit handoff back to Kernel.
 
 use core::panic::PanicInfo;
 
@@ -24,7 +20,7 @@ use ferrum_rt::{
     SYS_DIAG_WRITE, UserAbiInfo, UserBootInfo, UserCompletionOutcome, UserCompletionToken,
     UserIpcRecvRes, UserIpcSendReq, bump_alloc, sys_abi_info, sys_diag_write, sys_handle_close,
     sys_ipc_cancel, sys_ipc_poll_completion, sys_ipc_recv, sys_ipc_send, sys_ipc_wait,
-    sys_proc_exit, syscall0, syscall1, syscall4,
+    sys_proc_exit, sys_thread_exit, syscall0, syscall1, syscall4,
 };
 
 #[unsafe(no_mangle)]
@@ -39,6 +35,20 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(2);
     }
 
+    // Mode 1: deliberate Ring 3 `#UD` fault (must terminate ONLY this Thread).
+    if boot.flags == 1 {
+        // SAFETY: Intentionally triggers vector 6 (`#UD`) at CPL=3 for isolation testing.
+        unsafe {
+            core::arch::asm!("ud2", options(nostack, noreturn));
+        }
+    }
+
+    // Mode 2: clean Process exit back to Kernel/Scheduler.
+    if boot.flags == 2 {
+        sys_proc_exit(0);
+    }
+
+    // Mode 0: full Ring 3 syscall/UserCopy/IPC integration test ending in `SYS_THREAD_EXIT(42)`.
     // 1. Verify CPL=3 via `cs & 3 == 3`.
     let cs: u16;
     unsafe {
@@ -97,7 +107,12 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(11);
     }
 
-    // 5. Cross-Domain `SYS_IPC_RECV` of the message seeded by peer_dom.
+    // 5. Verify `SYS_IPC_WAIT` (cond=0 `Readable`) returns exact `Ok(1)` with seeded message.
+    if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x1001, 0) != Ok(1) {
+        sys_proc_exit(20);
+    }
+
+    // 6. Cross-Domain `SYS_IPC_RECV` of the message seeded by peer_dom.
     let mut rx = UserIpcRecvRes {
         size: 192,
         version: ABI_VERSION_1,
@@ -119,7 +134,7 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(12);
     }
 
-    // 6. Cross-Domain `SYS_IPC_SEND`, `SYS_IPC_POLL_COMPLETION`, `SYS_IPC_WAIT`, `SYS_IPC_CANCEL`.
+    // 7. Cross-Domain `SYS_IPC_SEND`, `SYS_IPC_POLL_COMPLETION`, `SYS_IPC_CANCEL`, `SYS_IPC_WAIT`.
     let mut req = UserIpcSendReq {
         size: 192,
         version: ABI_VERSION_1,
@@ -154,29 +169,30 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         outcome_code: 0,
         reserved: 0,
     };
-    // Poll non-consume (pending -> Ok(0)).
-    if sys_ipc_poll_completion(&comp_tok, &mut outcome, false).is_err() {
+    if sys_ipc_poll_completion(&comp_tok, &mut outcome, false) != Ok(0) {
         sys_proc_exit(14);
     }
-    // `SYS_IPC_WAIT` on `Completion` (condition=2) while pending -> ERR_WOULD_BLOCK.
-    let _ = sys_ipc_wait(
+    if sys_ipc_cancel(&comp_tok).is_err() {
+        sys_proc_exit(15);
+    }
+    // Terminal Completion wait MUST return exact `Ok(1)` (`ConditionReady`).
+    if sys_ipc_wait(
         boot.ipc_ep_handle,
         boot.ipc_ep_cap,
         2,
         &comp_tok as *const UserCompletionToken as u64,
         0,
-    );
-    // Cancel the pending completion.
-    if sys_ipc_cancel(&comp_tok).is_err() {
-        sys_proc_exit(15);
+    ) != Ok(1)
+    {
+        sys_proc_exit(21);
     }
-    // Poll with consume now observes terminal Cancelled outcome.
+    // Poll with consume now observes terminal Cancelled outcome (code 2).
     if sys_ipc_poll_completion(&comp_tok, &mut outcome, true) != Ok(1) || outcome.outcome_code != 2
     {
         sys_proc_exit(16);
     }
 
-    // 7. Verify `SYS_HANDLE_CLOSE` invalidates subsequent use.
+    // 8. Verify `SYS_HANDLE_CLOSE` invalidates subsequent use.
     if sys_handle_close(boot.diag_handle).is_err() {
         sys_proc_exit(17);
     }
@@ -184,13 +200,13 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(18);
     }
 
-    // 8. Verify unknown syscall number fails deterministically.
+    // 9. Verify unknown syscall number fails deterministically.
     if unsafe { syscall0(99) }.err != ERR_UNKNOWN_SYSCALL {
         sys_proc_exit(19);
     }
 
-    // 9. Clean Process exit.
-    sys_proc_exit(0);
+    // 10. Exit ONLY this Thread with code 42 -> must hand back to Scheduler/Kernel!
+    sys_thread_exit(42);
 }
 
 #[panic_handler]

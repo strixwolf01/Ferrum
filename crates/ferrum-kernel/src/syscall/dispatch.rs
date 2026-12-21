@@ -64,6 +64,10 @@ pub enum SyscallFlow {
     Continue,
     ThreadExit(i32),
     ProcessExit(i32),
+    BlockSwitch {
+        prev_rsp_ptr: *mut u64,
+        next_rsp: u64,
+    },
 }
 
 /// Raw syscall outcome `(return_value, error_code, flow)`.
@@ -567,7 +571,9 @@ fn exec_sys_ipc_wait(
         Some(deadline_ns)
     };
 
-    if matches!(cond, crate::ipc::IpcWaitCondition::Completion) {
+    // For `Completion` waits, validate the sender-owned `UserCompletionToken`
+    // and derive the channel wait cookie without exposing internal tokens.
+    let (req_rights, wait_cookie) = if matches!(cond, crate::ipc::IpcWaitCondition::Completion) {
         let mut raw = [0u8; core::mem::size_of::<UserCompletionToken>()];
         if let Err(e) = copy_in(cookie_or_tok, &mut raw) {
             return SyscallOutcome::err(e);
@@ -590,19 +596,23 @@ fn exec_sys_ipc_wait(
             let _ = mgrs.completions.with_table(|t| t.release_op_lease(lease));
             return SyscallOutcome::err(ERR_STALE_COMPLETION);
         };
+        // Fast-path: if the completion is already terminal, avoid blocking.
         let polled = mgrs.ipc.poll_completion(internal);
         let _ = mgrs.completions.with_table(|t| t.release_op_lease(lease));
-        return match polled {
-            Ok(Some(_)) => SyscallOutcome::ok(1),
-            Ok(None) => SyscallOutcome::err(ERR_WOULD_BLOCK),
-            Err(e) => SyscallOutcome::err(map_ipc_err(e)),
+        match polled {
+            Ok(Some(_)) => return SyscallOutcome::ok(1),
+            Ok(None) => {}
+            Err(e) => return SyscallOutcome::err(map_ipc_err(e)),
+        }
+        (IPC_RIGHT_WRITE, tok.token_lo)
+    } else {
+        let rights = match cond {
+            crate::ipc::IpcWaitCondition::Readable => IPC_RIGHT_READ,
+            _ => IPC_RIGHT_WRITE,
         };
-    }
-
-    let req_rights = match cond {
-        crate::ipc::IpcWaitCondition::Readable => IPC_RIGHT_READ,
-        _ => IPC_RIGHT_WRITE,
+        (rights, cookie_or_tok)
     };
+
     let res = with_endpoint_auth(
         mgrs.domains,
         mgrs.revocation,
@@ -612,21 +622,26 @@ fn exec_sys_ipc_wait(
         req_rights,
         |_auth, ep_id| {
             mgrs.ipc
-                .register_waiter(
-                    mgrs.threads,
-                    mgrs.sched,
-                    ep_id,
-                    cond,
-                    cookie_or_tok,
-                    deadline,
-                )
+                .register_waiter(mgrs.threads, mgrs.sched, ep_id, cond, wait_cookie, deadline)
                 .map_err(map_ipc_err)
         },
     );
     match res {
-        Ok(IpcWaitResult::ConditionReady) => SyscallOutcome::ok(1),
-        Ok(IpcWaitResult::Blocked { .. }) => SyscallOutcome::ok(0),
-        Ok(IpcWaitResult::AlreadyWoken(_)) => SyscallOutcome::ok(1),
+        Ok(IpcWaitResult::ConditionReady) | Ok(IpcWaitResult::AlreadyWoken(_)) => {
+            SyscallOutcome::ok(1)
+        }
+        Ok(IpcWaitResult::Blocked {
+            prev_rsp_ptr,
+            next_rsp,
+            ..
+        }) => SyscallOutcome {
+            value: 0,
+            err: ABI_OK,
+            flow: SyscallFlow::BlockSwitch {
+                prev_rsp_ptr,
+                next_rsp,
+            },
+        },
         Err(e) => SyscallOutcome::err(e),
     }
 }

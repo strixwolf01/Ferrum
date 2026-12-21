@@ -421,8 +421,8 @@ def main() -> None:
             "test-wp10-user",
             "[INFO] Wp10UserVerified",
             "wp10-user.log",
-            "WP10_KSTACK",
-            "WP10_KSTACK",
+            "__entry_stack_bottom",
+            "__entry_stack_top",
         ),
     ]
     for feat, expected_fatal, fname, s_bot, s_top in cases:
@@ -432,6 +432,16 @@ def main() -> None:
         ftext, (f_rip, f_rsp), _ = run_qemu(esp_f, ovmf, flog, expected_fatal, syms_f, s_bot, s_top, feat)
         if ftext.count("BdsDxe: loading") > 1:
             raise SystemExit(f"{feat}: guest rebooted instead of halting:\n{ftext}")
+        if feat == "test-wp10-user":
+            for req_marker in (
+                "[INFO] wp10-ring3-ok",
+                "[INFO] Wp10ThreadExitContinued",
+                "[INFO] UserFaultContained vec=6 err=0",
+                "[INFO] Wp10UserFaultContinued",
+                "[INFO] Wp10UserVerified",
+            ):
+                if req_marker not in ftext:
+                    raise SystemExit(f"{feat}: missing required marker {req_marker!r}:\n{ftext}")
         print(
             f"{feat} OK: {expected_fatal} (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x} in {s_bot}..{s_top}, cli;hlt;jmp signature)"
         )
