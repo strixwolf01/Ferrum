@@ -27,6 +27,7 @@ SECTIONS {
     . = ALIGN(4096);
     .data : ALIGN(4096) {
         *(.data .data.*)
+        *(.got .got.*)
     } :rw
 
     .bss : ALIGN(4096) {
@@ -42,7 +43,6 @@ SECTIONS {
         *(.dynamic*)
         *(.dynsym*)
         *(.dynstr*)
-        *(.got*)
         *(.plt*)
         *(.tdata*)
         *(.tbss*)
