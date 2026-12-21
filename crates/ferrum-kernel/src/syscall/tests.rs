@@ -2114,3 +2114,436 @@ fn wp10_wakeup_failure_rollback_retry_and_unbound_cleanup() {
     );
     assert_eq!(threads.thread_state(ta), Ok(ThreadState::Ready));
 }
+
+#[test]
+fn wp10_recv_delivery_finalization_failure_and_op_lease_defer() {
+    use crate::cap::{
+        CapScope, RIGHT_READ, RIGHT_TRANSFER, ResourceIdentity, ResourceKind, ResourceRights,
+        RevocationAuthority, TransferCoordinator, TransferMode,
+    };
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{EndpointAuth, IPC_FLAG_HAS_CAP, IpcManager, IpcMessage};
+    use crate::proc::ProcessManager;
+    use crate::sched::Scheduler;
+    use crate::syscall::completion::{MAX_PENDING_RECV_DELIVERIES, RecvDeliveryState};
+    use crate::syscall::{
+        ABI_OK, ABI_VERSION_1, ERR_INTERNAL, ERR_STALE_COMPLETION, ERR_USER_COPY_FAULT,
+        IPC_RECV_FLAG_RETRY_PENDING, MAX_ABI_INLINE_PAYLOAD, SYS_IPC_CANCEL, SYS_IPC_RECV,
+        SYS_IPC_SEND, SyscallCaller, SyscallManagers, UserIpcSendReq, dispatch_syscall,
+        pack_cap_token, pack_handle_token, struct_as_bytes,
+    };
+    use crate::thread::{
+        KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority, ThreadState,
+    };
+
+    unsafe extern "C" fn dummy_tramp() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_fn(_: usize) -> i32 {
+        0
+    }
+
+    let domains = DomainManager::new();
+    let rev = RevocationAuthority::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    let pid = procs.begin_create(404).unwrap();
+    procs.initialize_process(pid).unwrap();
+    let pref = pid.as_process_ref();
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta = threads
+        .allocate_thread(&domains, dom_a, Some(pref), ThreadPriority::Normal)
+        .unwrap();
+    let mut sa = std::vec![0u128; 1024];
+    threads
+        .initialize_thread(
+            ta,
+            KernelStackDescriptor {
+                bottom: sa.as_mut_ptr() as usize,
+                top: (sa.as_mut_ptr() as usize) + 16384,
+                backing: None,
+            },
+            dummy_tramp,
+            dummy_fn,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    let dom_b = domains
+        .create_domain(DomainKind::KernelWorker, None)
+        .unwrap();
+    let tb = threads
+        .allocate_thread(&domains, dom_b, None, ThreadPriority::Normal)
+        .unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+
+    let caller_a = SyscallCaller {
+        domain: dom_a,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let caller_b = SyscallCaller {
+        domain: dom_b,
+        thread: tb,
+        process: pid,
+        peer_domain: Some(dom_a),
+    };
+    let mut diag_sink = |_b: &[u8]| {};
+    let mut no_in = |_addr: u64, _dst: &mut [u8]| Err(ERR_USER_COPY_FAULT);
+    let mut rx_buf = [0u8; 192];
+    let mut copy_rx_fail = |_addr: u64, _src: &[u8]| Err(ERR_USER_COPY_FAULT);
+
+    let send_from_a = |msg: &[u8]| {
+        let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+        let auth_a = EndpointAuth {
+            domain: dom_a,
+            endpoint: pair.ep_a,
+            handle: pair.handle_a,
+            cap: pair.cap_a,
+            lease: &lease_a,
+        };
+        let _ = ipc
+            .send_async(
+                &domains,
+                &rev,
+                &auth_a,
+                ta,
+                IpcMessage::from_slice(1, 0, 0xAB, msg).unwrap(),
+                None,
+            )
+            .unwrap();
+        let _ = domains.release_lease(&rev, dom_a, lease_a);
+    };
+
+    // 1. `copy_out` success followed by `finish_delivery` lock failure:
+    //    reports ERR_INTERNAL, records PendingFinalizeCell(CONSUME), and replays to Empty
+    //    on the next table operation (no duplicate delivery, no leaked slot).
+    send_from_a(b"msg1");
+    let mut copy_rx_ok_inj = |_addr: u64, src: &[u8]| {
+        rx_buf.copy_from_slice(src);
+        recv_recovery.force_lock_fail_for_test(1);
+        Ok(())
+    };
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut diag_sink,
+    };
+    let o1 = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            0,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_ok_inj,
+    );
+    assert_eq!(o1.err, ERR_INTERNAL);
+    assert!(recv_recovery.has_pending_finalize_for_test(dom_b, 0));
+
+    // Retry pending MUST NOT re-deliver `msg1` (CONSUME was replayed to Empty!).
+    let mut rx_buf2 = [0u8; 192];
+    let mut copy_rx_plain = |_addr: u64, src: &[u8]| {
+        rx_buf2.copy_from_slice(src);
+        Ok(())
+    };
+    let o1_retry = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            IPC_RECV_FLAG_RETRY_PENDING,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_plain,
+    );
+    assert_eq!(o1_retry.err, ERR_STALE_COMPLETION);
+    assert!(!recv_recovery.has_pending_finalize_for_test(dom_b, 0));
+    assert_eq!(
+        recv_recovery.slot_state_for_test(dom_b, 0),
+        Some(RecvDeliveryState::Empty)
+    );
+    assert_eq!(
+        recv_recovery.slot_active_lease_for_test(dom_b, 0),
+        Some(false)
+    );
+
+    // 2. `copy_out` failure followed by `finish_delivery` lock failure:
+    //    reports ERR_USER_COPY_FAULT, records PendingFinalizeCell(REVERT), and replays to Ready
+    //    so retry delivers `msg2` exactly once.
+    send_from_a(b"msg2");
+    let mut copy_rx_fail_inj = |_addr: u64, _src: &[u8]| {
+        recv_recovery.force_lock_fail_for_test(1);
+        Err(ERR_USER_COPY_FAULT)
+    };
+    let o2 = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            0,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_fail_inj,
+    );
+    assert_eq!(o2.err, ERR_USER_COPY_FAULT);
+    assert!(recv_recovery.has_pending_finalize_for_test(dom_b, 0));
+
+    let o2_retry = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            IPC_RECV_FLAG_RETRY_PENDING,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_plain,
+    );
+    assert_eq!(o2_retry.err, ABI_OK);
+    assert_eq!(
+        recv_recovery.slot_state_for_test(dom_b, 0),
+        Some(RecvDeliveryState::Empty)
+    );
+
+    // 3. Bounded capacity (`MAX_PENDING_RECV_DELIVERIES`) fully reusable across repeated fault+retry cycles.
+    for _ in 0..(MAX_PENDING_RECV_DELIVERIES + 4) {
+        send_from_a(b"loop");
+        let _ = dispatch_syscall(
+            SYS_IPC_RECV,
+            [
+                pack_handle_token(pair.handle_b),
+                pack_cap_token(pair.cap_b),
+                0x6000,
+                0,
+                0,
+                0,
+            ],
+            caller_b,
+            &mut mgrs,
+            &mut no_in,
+            &mut copy_rx_ok_inj,
+        );
+        let o_clr = dispatch_syscall(
+            SYS_IPC_RECV,
+            [
+                pack_handle_token(pair.handle_b),
+                pack_cap_token(pair.cap_b),
+                0x6000,
+                IPC_RECV_FLAG_RETRY_PENDING,
+                0,
+                0,
+            ],
+            caller_b,
+            &mut mgrs,
+            &mut no_in,
+            &mut copy_rx_plain,
+        );
+        assert_eq!(o_clr.err, ERR_STALE_COMPLETION);
+    }
+
+    // 4. `exec_ipc_cancel` operation-lease release failure defers release without leaking `active_ops`.
+    let _ = sched
+        .prepare_switch_plan(&threads, false, ThreadState::Ready)
+        .unwrap();
+    let mut req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: 0,
+        payload_len: 3,
+        msg_tag: 0x22,
+        request_cookie: 0x77,
+        deadline_ns: 0,
+        cap_handle: 0,
+        cap_token: 0,
+        transfer_mode: 0,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    req.payload[..3].copy_from_slice(b"ops");
+    let req_bytes = struct_as_bytes(&req);
+    let mut copy_req_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut tok_buf = [0u8; 24];
+    let o_send = {
+        let mut copy_tok_out = |_addr: u64, src: &[u8]| {
+            tok_buf.copy_from_slice(src);
+            Ok(())
+        };
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x1000,
+                0x2000,
+                0,
+                0,
+            ],
+            caller_a,
+            &mut mgrs,
+            &mut copy_req_in,
+            &mut copy_tok_out,
+        )
+    };
+    assert_eq!(o_send.err, ABI_OK);
+    let mut copy_tok_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&tok_buf[..dst.len()]);
+        Ok(())
+    };
+    // Direct test of `release_op_lease_or_defer` failing lock acquisition and draining on next lock.
+    let comp_tok_val: crate::syscall::UserCompletionToken =
+        crate::syscall::bytes_as_struct(&tok_buf).unwrap();
+    let op_lease = completions
+        .with_table(|t| t.resolve_and_lease(dom_a, &comp_tok_val))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(op_lease.slot_idx))
+            .unwrap(),
+        1
+    );
+    completions.force_lock_fail_for_test(1);
+    assert_eq!(
+        completions.release_op_lease_or_defer(op_lease),
+        Err(ERR_INTERNAL)
+    );
+    assert_eq!(
+        completions
+            .with_table(|t| t.active_ops_for_test(op_lease.slot_idx))
+            .unwrap(),
+        0
+    );
+
+    // Cancel through `SYS_IPC_CANCEL` succeeds cleanly.
+    let o_cancel = dispatch_syscall(
+        SYS_IPC_CANCEL,
+        [0x3000, 0, 0, 0, 0, 0],
+        caller_a,
+        &mut mgrs,
+        &mut copy_tok_in,
+        &mut copy_rx_fail,
+    );
+    assert_eq!(o_cancel.err, ABI_OK);
+
+    // 5. Domain teardown while a deferred `REVERT` with a transferred `HandleToken` is pending
+    //    closes the domain cleanly and returns that handle **exactly once**.
+    let obj_res = ResourceIdentity::new(ResourceKind::MemoryObject, 0xBEEF, 1);
+    let obj_rights =
+        ResourceRights::new(ResourceKind::MemoryObject, RIGHT_READ | RIGHT_TRANSFER).unwrap();
+    let (src_h, src_c) = domains
+        .grant_root(&rev, dom_a, obj_res, obj_rights, CapScope::Full)
+        .unwrap();
+    let src_l = domains.lookup_lease(dom_a, src_h).unwrap();
+    let lease_a = domains.lookup_lease(dom_a, pair.handle_a).unwrap();
+    let auth_a = EndpointAuth {
+        domain: dom_a,
+        endpoint: pair.ep_a,
+        handle: pair.handle_a,
+        cap: pair.cap_a,
+        lease: &lease_a,
+    };
+    let _ = ipc
+        .send_with_transfer(
+            &domains,
+            &rev,
+            &coord,
+            &auth_a,
+            ta,
+            dom_b,
+            src_h,
+            src_c,
+            &src_l,
+            TransferMode::Move,
+            IpcMessage::from_slice(2, IPC_FLAG_HAS_CAP, 0xCC, b"cap").unwrap(),
+            None,
+        )
+        .unwrap();
+    let _ = domains.release_lease(&rev, dom_a, src_l);
+    let _ = domains.release_lease(&rev, dom_a, lease_a);
+
+    let mut copy_rx_fail_inj2 = |_addr: u64, _src: &[u8]| {
+        recv_recovery.force_lock_fail_for_test(1);
+        Err(ERR_USER_COPY_FAULT)
+    };
+    let o_cap_fail = dispatch_syscall(
+        SYS_IPC_RECV,
+        [
+            pack_handle_token(pair.handle_b),
+            pack_cap_token(pair.cap_b),
+            0x6000,
+            0,
+            0,
+            0,
+        ],
+        caller_b,
+        &mut mgrs,
+        &mut no_in,
+        &mut copy_rx_fail_inj2,
+    );
+    assert_eq!(o_cap_fail.err, ERR_USER_COPY_FAULT);
+    assert!(recv_recovery.has_pending_finalize_for_test(dom_b, 0));
+
+    let (handles, count) = recv_recovery.begin_drain_and_take_handles(dom_b).unwrap();
+    assert_eq!(count, 1);
+    assert!(handles[0].is_some());
+    assert!(!recv_recovery.has_pending_finalize_for_test(dom_b, 0));
+    assert_eq!(
+        recv_recovery.slot_state_for_test(dom_b, 0),
+        Some(RecvDeliveryState::Empty)
+    );
+    assert_eq!(
+        recv_recovery.slot_active_lease_for_test(dom_b, 0),
+        Some(false)
+    );
+}

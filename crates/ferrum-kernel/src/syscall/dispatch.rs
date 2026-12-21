@@ -483,17 +483,33 @@ fn exec_sys_ipc_recv(
             .ipc
             .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched)
         {
-            let _ = mgrs.recv_recovery.finish_delivery(lease, false);
+            match mgrs.recv_recovery.finish_delivery(lease, false) {
+                Ok(Some(h)) => {
+                    close_reclaimed_handles(
+                        mgrs.domains,
+                        mgrs.revocation,
+                        caller.domain,
+                        &[Some(h)],
+                    );
+                }
+                Ok(None) => {}
+                Err(fin_err) => return SyscallOutcome::err(fin_err),
+            }
             return SyscallOutcome::err(map_ipc_err(e));
         }
         let encoded: UserIpcRecvRes = encode_ipc_recv_res(&delivered);
         let copy_res = copy_out(out_res_ptr, struct_as_bytes(&encoded));
-        let closed = mgrs
-            .recv_recovery
-            .finish_delivery(lease, copy_res.is_ok())
-            .unwrap_or(None);
-        if let Some(h) = closed {
-            close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &[Some(h)]);
+        match mgrs.recv_recovery.finish_delivery(lease, copy_res.is_ok()) {
+            Ok(Some(h)) => {
+                close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &[Some(h)]);
+            }
+            Ok(None) => {}
+            Err(fin_err) => {
+                return SyscallOutcome::err(match copy_res {
+                    Err(e) => e,
+                    Ok(()) => fin_err,
+                });
+            }
         }
         return match copy_res {
             Ok(()) => SyscallOutcome::ok(1),
@@ -548,18 +564,29 @@ fn exec_sys_ipc_recv(
         .ipc
         .wake_recv_completion_waiters(ep_id, mgrs.threads, mgrs.sched)
     {
-        let _ = mgrs.recv_recovery.finish_delivery(lease, false);
+        match mgrs.recv_recovery.finish_delivery(lease, false) {
+            Ok(Some(h)) => {
+                close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &[Some(h)]);
+            }
+            Ok(None) => {}
+            Err(fin_err) => return SyscallOutcome::err(fin_err),
+        }
         return SyscallOutcome::err(map_ipc_err(e));
     }
 
     let encoded: UserIpcRecvRes = encode_ipc_recv_res(&delivered);
     let copy_res = copy_out(out_res_ptr, struct_as_bytes(&encoded));
-    let closed = mgrs
-        .recv_recovery
-        .finish_delivery(lease, copy_res.is_ok())
-        .unwrap_or(None);
-    if let Some(h) = closed {
-        close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &[Some(h)]);
+    match mgrs.recv_recovery.finish_delivery(lease, copy_res.is_ok()) {
+        Ok(Some(h)) => {
+            close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &[Some(h)]);
+        }
+        Ok(None) => {}
+        Err(fin_err) => {
+            return SyscallOutcome::err(match copy_res {
+                Err(e) => e,
+                Ok(()) => fin_err,
+            });
+        }
     }
     match copy_res {
         Ok(()) => SyscallOutcome::ok(1),

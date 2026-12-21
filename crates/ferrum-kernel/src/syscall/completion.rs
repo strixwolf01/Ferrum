@@ -3,6 +3,10 @@
 //! Domain-scoped `UserCompletionTable` and FIFO `DomainRecvRecoveryTable`
 //! (`WP-10-DESIGN.md` §7.2, §11).
 
+#[cfg(test)]
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+
 use crate::cap::HandleToken;
 use crate::domain::{DomainManager, MAX_DOMAINS, ManagedDomainId};
 use crate::ipc::channel::CompletionToken;
@@ -448,21 +452,90 @@ impl Default for UserCompletionTableInner {
 
 pub struct UserCompletionTable {
     inner: TaskLock<UserCompletionTableInner>,
+    /// Lock-free count of deferred `release_op_lease` calls per slot when `try_lock()` fails.
+    /// Because a slot with `active_ops > 0` cannot be reused until `active_ops == 0`,
+    /// this counter is ABA-free and drained on every subsequent lock acquisition.
+    pending_op_releases: [AtomicU16; MAX_USER_COMPLETION_ENTRIES],
+    #[cfg(test)]
+    force_lock_fail: AtomicUsize,
 }
 
 impl UserCompletionTable {
     pub const fn new() -> Self {
         Self {
             inner: TaskLock::new(LockRank::DOMAIN_MGR, UserCompletionTableInner::new()),
+            pending_op_releases: [const { AtomicU16::new(0) }; MAX_USER_COMPLETION_ENTRIES],
+            #[cfg(test)]
+            force_lock_fail: AtomicUsize::new(0),
         }
+    }
+
+    fn drain_pending_releases(&self, guard: &mut UserCompletionTableInner) {
+        for idx in 0..MAX_USER_COMPLETION_ENTRIES {
+            let n = self.pending_op_releases[idx].swap(0, Ordering::AcqRel);
+            if n > 0 {
+                let e = &mut guard.entries[idx];
+                e.active_ops = e.active_ops.saturating_sub(n);
+                if e.state == CompletionEntryState::Retiring
+                    && e.active_ops == 0
+                    && !e.consume_retry_pending
+                {
+                    *e = CompletionEntry::empty();
+                }
+            }
+        }
+    }
+
+    fn try_lock_inner(
+        &self,
+    ) -> Result<crate::sync::TaskLockGuard<'_, UserCompletionTableInner>, u64> {
+        #[cfg(test)]
+        {
+            let rem = self.force_lock_fail.load(Ordering::Acquire);
+            if rem > 0
+                && self
+                    .force_lock_fail
+                    .compare_exchange(rem, rem - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err(ERR_INTERNAL);
+            }
+        }
+        let mut guard = self.inner.try_lock().map_err(|_| ERR_INTERNAL)?;
+        self.drain_pending_releases(&mut guard);
+        Ok(guard)
     }
 
     pub fn with_table<R>(
         &self,
         f: impl FnOnce(&mut UserCompletionTableInner) -> R,
     ) -> Result<R, u64> {
-        let mut guard = self.inner.try_lock().map_err(|_| ERR_INTERNAL)?;
+        let mut guard = self.try_lock_inner()?;
         Ok(f(&mut guard))
+    }
+
+    /// Releases an operation lease immediately under lock; if `try_lock()` fails,
+    /// durably records the release in `pending_op_releases` (drained on the next lock
+    /// acquisition) and returns `Err(ERR_INTERNAL)` so the failure is never hidden.
+    pub fn release_op_lease_or_defer(&self, lease: CompletionLeaseToken) -> Result<(), u64> {
+        if lease.slot_idx >= MAX_USER_COMPLETION_ENTRIES {
+            return Err(ERR_INTERNAL);
+        }
+        match self.try_lock_inner() {
+            Ok(mut guard) => {
+                guard.release_op_lease(lease);
+                Ok(())
+            }
+            Err(e) => {
+                self.pending_op_releases[lease.slot_idx].fetch_add(1, Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_lock_fail_for_test(&self, count: usize) {
+        self.force_lock_fail.store(count, Ordering::Release);
     }
 
     /// Retries `consume_completion` on any `Retiring && consume_retry_pending` entries.
@@ -559,8 +632,32 @@ pub struct RecvLeaseToken {
     pub seq: u64,
 }
 
+const FINALIZE_NONE: u8 = 0;
+const FINALIZE_CONSUME: u8 = 1;
+const FINALIZE_REVERT: u8 = 2;
+
+/// Lock-free per-slot pending finalization cell ensuring a `finish_delivery` call
+/// that hits `TaskLock::try_lock()` failure never strands a slot in `Delivering`
+/// or `active_lease == true`.
+struct PendingFinalizeCell {
+    seq: AtomicU64,
+    op: AtomicU8,
+}
+
+impl PendingFinalizeCell {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            op: AtomicU8::new(FINALIZE_NONE),
+        }
+    }
+}
+
 pub struct DomainRecvRecoveryTable {
     queues: TaskLock<[DomainRecvQueue; MAX_DOMAINS]>,
+    pending_fin: [[PendingFinalizeCell; MAX_PENDING_RECV_DELIVERIES]; MAX_DOMAINS],
+    #[cfg(test)]
+    force_lock_fail: AtomicUsize,
 }
 
 impl DomainRecvRecoveryTable {
@@ -570,13 +667,97 @@ impl DomainRecvRecoveryTable {
                 LockRank::DOMAIN_MGR,
                 [const { DomainRecvQueue::new() }; MAX_DOMAINS],
             ),
+            pending_fin: [const { [const { PendingFinalizeCell::empty() }; MAX_PENDING_RECV_DELIVERIES] };
+                MAX_DOMAINS],
+            #[cfg(test)]
+            force_lock_fail: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_lock_queues(
+        &self,
+    ) -> Result<crate::sync::TaskLockGuard<'_, [DomainRecvQueue; MAX_DOMAINS]>, u64> {
+        #[cfg(test)]
+        {
+            let rem = self.force_lock_fail.load(Ordering::Acquire);
+            if rem > 0
+                && self
+                    .force_lock_fail
+                    .compare_exchange(rem, rem - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err(ERR_INTERNAL);
+            }
+        }
+        self.queues.try_lock().map_err(|_| ERR_INTERNAL)
+    }
+
+    /// Replays any lock-free deferred `finish_delivery` operations for `d_idx`.
+    /// When `closing == true` and a deferred `FINALIZE_REVERT` retires a delivery
+    /// carrying a transferred `HandleToken`, appends it to `out_handles` so it is
+    /// closed **exactly once**.
+    fn replay_pending_domain(
+        &self,
+        q: &mut [DomainRecvQueue; MAX_DOMAINS],
+        d_idx: usize,
+        out_handles: &mut Option<(
+            &mut [Option<HandleToken>; MAX_PENDING_RECV_DELIVERIES],
+            &mut usize,
+        )>,
+    ) {
+        if d_idx >= MAX_DOMAINS {
+            return;
+        }
+        let closing = q[d_idx].closing;
+        for s_idx in 0..MAX_PENDING_RECV_DELIVERIES {
+            let cell = &self.pending_fin[d_idx][s_idx];
+            let p_op = cell.op.load(Ordering::Acquire);
+            if p_op == FINALIZE_NONE {
+                continue;
+            }
+            let p_seq = cell.seq.load(Ordering::Acquire);
+            let s = &mut q[d_idx].slots[s_idx];
+            if s.seq == p_seq && s.state == RecvDeliveryState::Delivering {
+                match p_op {
+                    FINALIZE_CONSUME => {
+                        *s = PendingRecvSlot::empty();
+                    }
+                    FINALIZE_REVERT => {
+                        if closing {
+                            if let Some(h) = s
+                                .delivery
+                                .and_then(|d| d.transferred_cap.map(|tc| tc.handle))
+                                && let Some((handles, n)) = out_handles.as_mut()
+                                && **n < MAX_PENDING_RECV_DELIVERIES
+                            {
+                                handles[**n] = Some(h);
+                                **n += 1;
+                            }
+                            s.delivery = None;
+                            s.state = RecvDeliveryState::Retired;
+                            s.active_lease = false;
+                        } else {
+                            s.state = RecvDeliveryState::Ready;
+                            s.active_lease = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Clear the deferred cell only after applying it under the queue lock.
+            cell.op.store(FINALIZE_NONE, Ordering::Release);
+            cell.seq.store(0, Ordering::Release);
         }
     }
 
     pub fn reopen_domain_slot(&self, dom: ManagedDomainId) -> Result<(), u64> {
-        let mut q = self.queues.try_lock().map_err(|_| ERR_INTERNAL)?;
+        let mut q = self.try_lock_queues()?;
         let d_idx = dom.slot_idx as usize;
         if d_idx < MAX_DOMAINS {
+            for cell in &self.pending_fin[d_idx] {
+                cell.op.store(FINALIZE_NONE, Ordering::Release);
+                cell.seq.store(0, Ordering::Release);
+            }
             q[d_idx] = DomainRecvQueue::new();
         }
         Ok(())
@@ -588,11 +769,12 @@ impl DomainRecvRecoveryTable {
         dom: ManagedDomainId,
         ep_id: EndpointId,
     ) -> Result<Option<(RecvLeaseToken, DeliveredMessage)>, u64> {
-        let mut q = self.queues.try_lock().map_err(|_| ERR_INTERNAL)?;
+        let mut q = self.try_lock_queues()?;
         let d_idx = dom.slot_idx as usize;
         if d_idx >= MAX_DOMAINS {
             return Err(ERR_INVALID_ARG);
         }
+        self.replay_pending_domain(&mut q, d_idx, &mut None);
         if q[d_idx].closing {
             return Err(ERR_DOMAIN_CLOSING);
         }
@@ -629,9 +811,13 @@ impl DomainRecvRecoveryTable {
         dom: ManagedDomainId,
         ep_id: EndpointId,
     ) -> Result<RecvLeaseToken, u64> {
-        let mut q = self.queues.try_lock().map_err(|_| ERR_INTERNAL)?;
+        let mut q = self.try_lock_queues()?;
         let d_idx = dom.slot_idx as usize;
-        if d_idx >= MAX_DOMAINS || q[d_idx].closing {
+        if d_idx >= MAX_DOMAINS {
+            return Err(ERR_DOMAIN_CLOSING);
+        }
+        self.replay_pending_domain(&mut q, d_idx, &mut None);
+        if q[d_idx].closing {
             return Err(ERR_DOMAIN_CLOSING);
         }
         let Some(s_idx) = q[d_idx]
@@ -707,15 +893,34 @@ impl DomainRecvRecoveryTable {
     ///   (same `seq` for retry), returns `Ok(None)`.
     /// - `copy_ok == false` and Domain closing: marks `Retired, active_lease = false` and returns
     ///   `Ok(Some(handle))` for **exactly-once** handle closure by the caller.
+    /// - If `TaskLock::try_lock()` fails: durably records `(lease.seq, op)` in the slot's
+    ///   lock-free `PendingFinalizeCell` and returns `Err(ERR_INTERNAL)` so the delivery is
+    ///   never stranded and will be replayed on the next queue lock acquisition.
     pub fn finish_delivery(
         &self,
         lease: RecvLeaseToken,
         copy_ok: bool,
     ) -> Result<Option<HandleToken>, u64> {
-        let mut q = self.queues.try_lock().map_err(|_| ERR_INTERNAL)?;
         if lease.dom_idx >= MAX_DOMAINS || lease.slot_idx >= MAX_PENDING_RECV_DELIVERIES {
             return Err(ERR_INTERNAL);
         }
+        let mut q = match self.try_lock_queues() {
+            Ok(g) => g,
+            Err(e) => {
+                let cell = &self.pending_fin[lease.dom_idx][lease.slot_idx];
+                cell.seq.store(lease.seq, Ordering::Release);
+                cell.op.store(
+                    if copy_ok {
+                        FINALIZE_CONSUME
+                    } else {
+                        FINALIZE_REVERT
+                    },
+                    Ordering::Release,
+                );
+                return Err(e);
+            }
+        };
+        self.replay_pending_domain(&mut q, lease.dom_idx, &mut None);
         let closing = q[lease.dom_idx].closing;
         let s = &mut q[lease.dom_idx].slots[lease.slot_idx];
         if s.seq != lease.seq {
@@ -740,26 +945,28 @@ impl DomainRecvRecoveryTable {
         }
     }
 
-    /// Closes admission for `dom`. Returns `Err(ERR_QUIESCENCE_PENDING)` while any
-    /// `RecvDeliveryLease` (`active_lease == true`) is still active; otherwise drains
-    /// all unclaimed `Ready` deliveries and returns their `HandleToken`s for exactly-once close.
+    /// Closes admission for `dom`, replays any lock-free deferred finalizations first,
+    /// returns `Err(ERR_QUIESCENCE_PENDING)` while any genuine `RecvDeliveryLease`
+    /// (`active_lease == true`) is still active, and otherwise drains all unclaimed
+    /// `Ready` deliveries returning their `HandleToken`s for **exactly-once** closure.
     pub fn begin_drain_and_take_handles(
         &self,
         dom: ManagedDomainId,
     ) -> Result<([Option<HandleToken>; MAX_PENDING_RECV_DELIVERIES], usize), u64> {
-        let mut q = self.queues.try_lock().map_err(|_| ERR_INTERNAL)?;
+        let mut q = self.try_lock_queues()?;
         let d_idx = dom.slot_idx as usize;
         if d_idx >= MAX_DOMAINS {
             return Err(ERR_INVALID_ARG);
         }
         q[d_idx].closing = true;
+        let mut handles = [None; MAX_PENDING_RECV_DELIVERIES];
+        let mut n = 0usize;
+        self.replay_pending_domain(&mut q, d_idx, &mut Some((&mut handles, &mut n)));
         for s in &q[d_idx].slots {
             if s.active_lease {
                 return Err(ERR_QUIESCENCE_PENDING);
             }
         }
-        let mut handles = [None; MAX_PENDING_RECV_DELIVERIES];
-        let mut n = 0usize;
         for s in &mut q[d_idx].slots {
             if s.state == RecvDeliveryState::Ready
                 && let Some(d) = s.delivery
@@ -771,6 +978,19 @@ impl DomainRecvRecoveryTable {
             *s = PendingRecvSlot::empty();
         }
         Ok((handles, n))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_lock_fail_for_test(&self, count: usize) {
+        self.force_lock_fail.store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_finalize_for_test(&self, dom: ManagedDomainId, idx: usize) -> bool {
+        self.pending_fin[dom.slot_idx as usize][idx]
+            .op
+            .load(Ordering::Acquire)
+            != FINALIZE_NONE
     }
 
     pub fn slot_state_for_test(

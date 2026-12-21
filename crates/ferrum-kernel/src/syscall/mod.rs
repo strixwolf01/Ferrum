@@ -349,7 +349,7 @@ pub fn exec_ipc_cancel(
 ) -> Result<(), u64> {
     let lease = table.with_table(|t| t.resolve_and_lease(caller_dom, tok))??;
     let Some(internal) = lease.internal_token else {
-        let _ = table.with_table(|t| t.release_op_lease(lease));
+        let _ = table.release_op_lease_or_defer(lease);
         return Err(ERR_STALE_COMPLETION);
     };
     let res = ipc
@@ -362,9 +362,10 @@ pub fn exec_ipc_cancel(
     } else {
         Ok(())
     };
-    let _ = table.with_table(|t| t.release_op_lease(lease));
+    let rel_res = table.release_op_lease_or_defer(lease);
     res?;
-    wake_res
+    wake_res?;
+    rel_res
 }
 
 /// Helper to build a WP-09 `EndpointAuth` from unpacked user Handle+Cap scalars.
