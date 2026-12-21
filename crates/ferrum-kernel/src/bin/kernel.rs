@@ -2204,9 +2204,10 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         };
         use ferrum_kernel::thread::{KernelStackDescriptor, ThreadPriority, ThreadState};
 
+        const TEST_KSTACK_SIZE: usize = 64 * 1024;
         #[repr(align(16))]
-        struct TestStacks([[u8; 32 * 1024]; 3]);
-        static mut RING3_TEST_STACKS: TestStacks = TestStacks([[0u8; 32 * 1024]; 3]);
+        struct TestStacks([[u8; TEST_KSTACK_SIZE]; 3]);
+        static mut RING3_TEST_STACKS: TestStacks = TestStacks([[0u8; TEST_KSTACK_SIZE]; 3]);
 
         #[unsafe(naked)]
         unsafe extern "C" fn ring3_trampoline() -> ! {
@@ -2217,8 +2218,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if install_runtime_gdt().is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 runtime gdt failed");
         }
-        let init_kstack_top =
-            unsafe { (core::ptr::addr_of!(RING3_TEST_STACKS.0[0]) as usize + 32 * 1024) as u64 };
+        let init_kstack_top = unsafe {
+            (core::ptr::addr_of!(RING3_TEST_STACKS.0[0]) as usize + TEST_KSTACK_SIZE) as u64
+        };
         if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, init_kstack_top).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 cpu local failed");
         }
@@ -2262,7 +2264,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         for phase in 0u32..3u32 {
             let kstack_bottom =
                 unsafe { core::ptr::addr_of!(RING3_TEST_STACKS.0[phase as usize]) as usize };
-            let kstack_top = kstack_bottom + 32 * 1024;
+            let kstack_top = kstack_bottom + TEST_KSTACK_SIZE;
             let kstack = KernelStackDescriptor {
                 bottom: kstack_bottom,
                 top: kstack_top,

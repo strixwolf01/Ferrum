@@ -600,7 +600,10 @@ impl UserCompletionTable {
     ) -> Result<usize, u64> {
         let (list, n) = self.with_table(|t| t.collect_retryable_consumes(dom))?;
         let mut still_pending = 0usize;
-        for lease in list.into_iter().take(n).flatten() {
+        for entry in list.iter().take(n) {
+            let Some(lease) = *entry else {
+                continue;
+            };
             let retryable = if let Some(internal) = lease.internal_token {
                 match ipc.consume_completion(internal) {
                     Ok(_)
