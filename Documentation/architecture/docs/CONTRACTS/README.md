@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Contract Baseline
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
-**Architecture baseline:** ADR-01–ADR-37 accepted, subject to each decision's stated scope.  
+**Architecture baseline:** ADR-01–ADR-38 accepted, subject to each decision's stated scope.  
 **Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
@@ -21,6 +21,7 @@
 - [Hardware Access and Discovery Contract Consistency Review 07](../REVIEW-07-HARDWARE-CONTRACT-CONSISTENCY.md)
 - [AC-12 Cross-contract Consistency Review 08](../REVIEW-08-AC12-CROSS-CONTRACT-CONSISTENCY.md)
 - [AC-11 Revocation Ordering Alignment Review 09](../REVIEW-09-AC11-REVOCATION-ORDERING.md)
+- [Device Identity, Generation, and Discovery Consistency Review 10](../REVIEW-10-DEVICE-IDENTITY-DISCOVERY.md)
 
 ## Purpose
 
@@ -47,7 +48,7 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 | AC-08 | [Vertical Slice and Verification Matrix](08-vertical-slice-verification.md) | Acceptance and verification plan |
 | AC-09 | [P0 Contract Closure Decisions](09-p0-closure.md) | Decision record |
 | AC-10 | [Kernel-Core Technical Feasibility Review](10-kernel-core-feasibility.md) | Review record |
-| AC-11 | [Hardware Access and Device Discovery](11-hardware-access-discovery.md) | Proposed; design boundary only |
+| AC-11 | [Hardware Access and Device Discovery](11-hardware-access-discovery.md) | Proposed; design boundary, with identity/generation semantics accepted by ADR-38 |
 | AC-12 | [Hardware Resource Grant Lifecycle](12-hardware-resource-grant-lifecycle.md) | Proposed; lifecycle companion to AC-11 |
 
 ### Contract ownership
@@ -70,7 +71,7 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 
 ## Status vocabulary
 
-- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. ADR-36 accepts the Capability-backed Grant representation boundary; ADR-37 accepts the direct-access revocation and resource-specific quiescence boundaries. AC-12 itself remains proposed and neither contract is frozen.
+- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. ADR-36 accepts the Capability-backed Grant representation boundary; ADR-37 accepts the direct-access revocation and resource-specific quiescence boundaries; ADR-38 accepts the owner-scoped Device Identity, generation protection, and discovery snapshot semantics. AC-12 itself remains proposed and neither AC-11 nor AC-12 is frozen.
 - **Proposed contract:** A concrete interpretation of accepted architecture, ready for technical review but not yet frozen.
 - **Deferred:** Intentionally outside the current implementation slice; not an implicit rejection.
 - **Experiment required:** The design depends on measurements or hardware behavior that must be validated.
