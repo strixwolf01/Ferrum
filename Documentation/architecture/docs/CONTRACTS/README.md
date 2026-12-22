@@ -108,4 +108,4 @@ Every invariant receives a stable identifier and must map to:
 
 ## Explicit non-goals
 
-This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs. AC-11 and AC-12 remain proposed and do not freeze hardware discovery, access, grant representation, or lifecycle interfaces.
+This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs. AC-11 and AC-12 remain proposed and do not freeze detailed hardware-discovery, access, or lifecycle interfaces. The grant-representation boundary and generic revocation/quiescence obligations are accepted in ADR-36/ADR-37; their resource/platform-specific mechanisms remain open.
