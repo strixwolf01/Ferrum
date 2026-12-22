@@ -151,22 +151,23 @@ Do not force every Device Subsystem into one universal request struct or make I/
 
 The basic Boot/Kernel diagnostic shell remains POST-13-A in the Hybrid Roadmap. Its execution context, console transport, command set, and authorization are intentionally not decided here. WP-13 remains deferred and this document does not authorize WP-13 or POST-13-A implementation.
 
-## 11. Owner-review decisions that remain
+## 11. Owner decisions resolved by ADR-39 through ADR-42
 
-The following are intentionally not decided in this proposal because they define security/trust boundaries or hardware-specific guarantees:
+The four owner-sensitive questions identified in Review 11 have been accepted and registered:
 
-1. **Grant requester/delegation principal:** who may request a grant for a distinct driver Execution Domain, and which narrow Capability authorizes that request.
-2. **Driver trust chain and kernel-mode admission authority:** provenance/signing/loading policy, Secure Boot integration, revocation, and who formally approves kernel-mode exceptions.
-3. **Shared-device access policy:** when multiple independent drivers/clients may share a function, and what arbitration/isolation proof is required.
-4. **IOMMU isolation boundary:** requester grouping and reset/recovery policy for real platforms/devices.
-5. **Public ABI and IPC contracts:** exact schemas, syscall/API numbers, compatibility, and transport. These should be designed against concrete consumers, not frozen speculatively.
+1. **Grant requester/delegation principal — ADR-39:** Device Management may request a grant for a selected driver Execution Domain only through a bounded, Kernel-issued Grant Request Delegation Capability. It authorizes requesting, not hardware access; Kernel validates requester, subject, target, rights, and scope independently.
+2. **Driver trust and Kernel-mode admission — ADR-40:** package provenance/integrity, boot trust, execution authorization, and Kernel-mode admission are separate. Secure Boot/equivalent verification is consumed when available but is not a universal boot prerequisite. Kernel-mode remains exceptional and requires explicit system security/architecture admission approval; signature alone is insufficient.
+3. **Shared-device binding — ADR-41:** one active driver binding per independently assignable function is the default. Independent sharing requires a device-class/platform contract proving partitioning, arbitration, grant-scope separation, resource ownership, failure containment, and teardown.
+4. **IOMMU isolation boundary — ADR-42:** the smallest platform-proven requester isolation unit is authoritative; an IOMMU group/equivalent requester group is the default minimum. Untrusted DMA remains denied absent verified containment, and reset scope must be established rather than inferred from function boundaries.
 
-All other items above have a coherent default direction. Device-specific hardware mechanisms still require their own evidence-bearing contracts; they are not generic architecture blockers.
+These decisions resolve generic architecture policy, not implementation details. Exact package formats, trust-store/update protocol, grant IPC and Capability encoding, requester-ID mapping, IOMMU APIs, reset sequences, and platform-specific quiescence evidence remain open for narrower contracts with actual consumers.
+
+Public ABI and IPC schemas also remain intentionally deferred until their consuming vertical slices exist.
 
 ## 12. Status
 
 This document is a proposed architecture-resolution package for owner review. It does not:
-- create or amend an accepted ADR;
+- change the accepted ADR decisions;
 - freeze AC-05, AC-11, or AC-12;
 - change the WP-00–WP-13 implementation plan;
 - authorize driver, DMA, interrupt, storage, network, or service implementation;
