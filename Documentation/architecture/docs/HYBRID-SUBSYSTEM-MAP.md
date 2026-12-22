@@ -53,7 +53,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 8. **Resource identity:** Device Identity is owner-scoped and generation-protected; each resource retains an independent identity owned by its resource-owning subsystem. Locator, identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
 9. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The grant lifecycle and generic quiescence proof obligation are established by ADR-36/ADR-37 and elaborated in proposed AC-12; concrete resource-specific stop, drain, and invalidation mechanisms remain to be designed and reviewed.
 
-## 4. Proposed defaults and remaining owner decisions
+## 4. Proposed defaults, accepted decisions, and remaining contract details
 
 The following architecture-level defaults are documented in [Hybrid Default Design Resolutions](HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md) and reviewed in [Review 11](REVIEW-11-HYBRID-OPEN-TOPICS.md). They are proposed directions, not accepted ADRs or frozen interfaces:
 
