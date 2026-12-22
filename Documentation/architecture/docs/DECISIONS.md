@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Decision Register
 
 **Status:** Working register. Do not renumber decisions.  
-**Accepted:** ADR-01–ADR-34.  
+**Accepted:** ADR-01–ADR-35.  
 **Proposed, not accepted:** None in this register.
 
 ## Accepted decisions
@@ -114,6 +114,10 @@
 
 ### ADR-34 — User-mode Driver by Default
 **Accepted.** Driver execution uses a user-mode-by-default policy. Drivers should execute in isolated Userspace services whenever the required hardware operations and performance constraints can be supported through the Kernel's validated interfaces. Kernel-mode driver execution is an exception and requires a documented technical justification showing why a user-mode placement is unsuitable, together with explicit review of the additional Kernel trust, failure, and maintenance impact. Both execution modes use the common Driver Framework contract; hardware authority, resource assignment, interrupt delivery, DMA/IOMMU access, and other privileged operations remain explicitly Kernel-authorized. This decision does not assign individual device families to an execution mode. It establishes the default placement policy only; exact admission criteria, isolation guarantees, IPC/API shape, performance thresholds, and per-family placement remain open for detailed contracts.
+
+### ADR-35 — Kernel-mediated Hardware Authorization with Controlled Direct Access
+**Accepted.** The Kernel is the authoritative reference monitor for privileged hardware access: device discovery does not grant authority, and every driver receives only explicitly assigned, bounded, and revocable access to the hardware resources and operations required for its role. Where technically appropriate, the Kernel MAY establish a constrained access grant (for example, mapping an authorized MMIO range) that lets a driver perform permitted, repeated device operations directly without a Kernel transition for every register access. Direct access is therefore controlled delegation, not implicit ownership or unrestricted device access. Operations whose safety depends on Kernel mediation—including resource assignment, interrupt configuration/delivery, DMA and bus-mastering authority, IOMMU mappings, and grant revocation/quiescence—remain subject to Kernel enforcement. The architecture does not require every hardware operation to cross the Kernel boundary. This decision establishes the authorization and delegation principle only; exact MMIO/port-I/O interfaces, grant representation and scope, interrupt delivery, DMA/IOMMU, cacheability and ordering rules, revocation/quiescence, and per-device access patterns remain open for detailed contracts and hardware validation.
+
 ---
 
 ## Open design questions — pending detailed contracts
