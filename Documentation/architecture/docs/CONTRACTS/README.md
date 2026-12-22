@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Contract Baseline
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
-**Architecture baseline:** ADR-01–ADR-38 accepted, subject to each decision's stated scope.  
+**Architecture baseline:** ADR-01–ADR-42 accepted, subject to each decision's stated scope.  
 **Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
@@ -23,7 +23,7 @@
 - [AC-11 Revocation Ordering Alignment Review 09](../REVIEW-09-AC11-REVOCATION-ORDERING.md)
 - [Device Identity, Generation, and Discovery Consistency Review 10](../REVIEW-10-DEVICE-IDENTITY-DISCOVERY.md)
 - [Hybrid Default Design Resolutions](../HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md)
-- [Hybrid Open-Topics Review 11](../REVIEW-11-HYBRID-OPEN-TOPICS.md)
+- [Hybrid Open-Topics Review 11](../REVIEW-11-HYBRID-OPEN-TOPICS.md)\n- [Hybrid Architecture Decision Closure Review 12](../REVIEW-12-HYBRID-DECISION-CLOSURE.md)\n- [ADR-39 — Hardware Grant Request Delegation](../ADR-39-hardware-grant-request-delegation.md)\n- [ADR-40 — Driver Trust and Kernel-mode Admission](../ADR-40-driver-trust-and-kernel-admission.md)\n- [ADR-41 — Shared Device Binding](../ADR-41-shared-device-binding.md)\n- [ADR-42 — IOMMU Isolation Boundary](../ADR-42-iommu-isolation-boundary.md)
 
 ## Purpose
 
@@ -113,4 +113,4 @@ Every invariant receives a stable identifier and must map to:
 
 ## Explicit non-goals
 
-This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs. AC-11 and AC-12 remain proposed and do not freeze detailed hardware-discovery, access, or lifecycle interfaces. The grant-representation boundary and generic revocation/quiescence obligations are accepted in ADR-36/ADR-37; their resource/platform-specific mechanisms remain open.
+This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs. AC-11 and AC-12 remain proposed and do not freeze detailed hardware-discovery, access, or lifecycle interfaces. The grant-representation boundary, request-delegation boundary, driver trust/admission model, shared-binding default, DMA isolation boundary, and generic revocation/quiescence obligations are accepted in ADR-36–ADR-42; their resource/platform-specific mechanisms remain open.
