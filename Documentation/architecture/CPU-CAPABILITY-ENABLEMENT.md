@@ -398,17 +398,17 @@ Because `kernel.rs` installs `BootCpuLocal` (24 B) early and later replaces `IA3
 
 ### 8.2 Exact context-switch ordering and invariants
 
-- **Prerequisites:** `IF == 0`
+- **Prerequisites:** `IF == 0`, all Kernel locks released (`active_locks == 0`, `WP08-06`), and the `preempt_count` invariant preserved. The shared helper must not allocate, block, sleep, call callbacks, acquire locks, or schedule.
 - **Switch integration (finding D6):** Extend `SwitchPlan` (`sched/mod.rs`) with `prev_fpu_ptr: *mut u8` (nullable) and `next_fpu_ptr: *const u8` (nullable), both pointing into the immutable Kernel higher-half map (so switching `CR3` never unmaps them). Invoke one shared Rust `switch_fpu_state(prev_ptr, next_ptr)` helper exactly once from both `user_runtime::apply_switch_plan_and_switch` and the Kernel-only `KERNEL_THREADS` switch callers `ferrum_irq_maybe_preempt` / `ferrum_thread_trampoline_rust`, after the existing `CR3` update but before changing the `CpuLocal` current-Thread slot. The helper runs with `IF=0`, no held Kernel locks, no allocation/blocking/scheduling, and `in_kernel_fpu == 0`. Then update `TSS.rsp0` / `CpuLocal` and enter the existing GPR-only `ferrum_context_switch`. Do not add FPU arguments or instructions to the assembly ABI unless a concrete ordering proof requires it.
 - **Switch order (outgoing `prev` → incoming `next`):**
   1. **Capture `prev_fpu_ptr` and `next_fpu_ptr` BEFORE modifying `CpuLocal` or `CR3`.**
   2. Switch `CR3` if `next_cr3` differs. The old Kernel stack and both captured FPU buffers remain mapped through the shared Kernel higher-half mapping.
-  3. If `fpu_cpu_state.ready.load(Ordering::Acquire) == 1`
+  3. If `fpu_cpu_state.ready.load(Ordering::Acquire) == 1` **and** `save_mode != SaveMode::None`:
      - **Assert `in_kernel_fpu == 0`** (switching while holding a `KernelFpuGuard` is a fatal Kernel bug — `no-block-while-locked` / non-preemptible rule).
      - **Save outgoing:** if `prev_fpu_ptr` is non-null, execute `FXSAVE64` / `XSAVE64` / `XSAVEOPT64` with `rdx:rax = enabled_xcr0`. *(No `VZEROUPPER` here: `prev`'s full architectural YMM state is already saved to memory.)* (No-op if `prev` is a Kernel-only Thread with `None`.)
       - **Restore incoming:** if `next_fpu_ptr` is non-null, call the single audited restore helper, which performs the AMD `FNINIT` preparation when `needs_amd_fpu_ptr_clear == 1` and the restore mask includes x87, then executes `FXRSTOR64` / `XRSTOR64` with `rdx:rax = enabled_xcr0`. The helper is mandatory for every restore site; no direct restore instruction may bypass it. ***FORBIDDEN: never execute `VZEROUPPER` after `XRSTOR64`/`FXRSTOR64`*** — doing so would silently zero the restored User Thread's `YMM[255:128]` (and `ZMM[511:128]` on AVX-512) state!
       - If `next_fpu_ptr` is null (entering Kernel-only / idle Thread), restore from the static 64 B-aligned immutable **clean-init template buffer** through that same helper (fully initialized before the final readiness publication in §7.1 Step 7) so zero outgoing User Thread data remains resident in hardware registers. The AMD `FNINIT` preparation also applies to this restore, preventing stale x87 error pointers from surviving a clean-init transition. *(Because the clean-init template has `XSTATE_BV = 0`, `YMM` upper bits are already zeroed in hardware — no `VZEROUPPER` is needed.)*
-  4. If `ready == 1` but `save_mode == SaveMode::None`,
+  4. If `ready == 1` but `save_mode == SaveMode::None`, perform **no** FP/SIMD save, restore, or clean-init operation; `prev_fpu_ptr` and `next_fpu_ptr` must both be null (otherwise `FatalKernel`). If `ready == 0`, use the generic soft-float baseline and do not read unpublished metadata or touch FP/SIMD state.
   5. Update `TSS.rsp0` and the `CpuLocal` current-Thread slot/generation for `next` (after the FPU helper, while still on the old Kernel stack).
   6. Execute the integer callee-saved register switch (`rbx`, `rbp`, `r12`–`r15`, `RFLAGS`) and `ret`.
 - **Failure behavior:**
