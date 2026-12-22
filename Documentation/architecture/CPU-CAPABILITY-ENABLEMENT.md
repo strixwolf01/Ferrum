@@ -285,7 +285,7 @@ enum DispatchTier { Baseline = 0, Sse2 = 1, Sse42 = 2, Avx2 = 3 /* future: Avx51
 3. **`CR4` (only if `FXSR && SSE && SSE2`):**
    - Set `CR4.OSFXSR` (bit 9) = `1`.
    - Set `CR4.OSXMMEXCPT` (bit 10) = `1` (route unmasked SIMD FP exceptions to `#XM`, not `#UD`).
-   - Read back and verify; if unavailable or readback fails, leave `save_mode = None`, `enabled_tier = Baseline`, and **skip Steps 4–5** (`FpuCpuState.ready` remains `0`).
+   - Read back and verify; if unavailable or readback fails, leave `save_mode = None` and `enabled_tier = Baseline`, and **skip Steps 4–5**. This is a valid baseline-only outcome, not an initialization failure: Step 7 still finalizes the baseline metadata and publishes `ready = 1` once the `CpuLocal` state record and its required metadata are valid. No FP/SIMD instruction or non-baseline dispatch is thereby authorized.
 4. **`MXCSR` & `MXCSR_MASK` discovery (ONLY if Step 3 succeeded and `CR4.OSFXSR == 1` read back):**
    - Execute `FXSAVE64` into a temporary 16 B-aligned stack/static scratch buffer (zeroed first).
    - Read `MXCSR_MASK` from offset `0x1C` (bytes 28–31). Per Intel SDM Vol. 1 Ch. 11, if `MXCSR_MASK == 0` (legacy CPUs), default `mxcsr_mask = 0xFFBF`.
@@ -579,11 +579,11 @@ Empirical results from QMP `query-cpu-model-expansion` (`type: "static"` and `"f
 
 | Failure scenario | Deterministic behavior | Recovery / fallback |
 |---|---|---|
-| `FXSR` or `SSE2` absent in `CPUID.01H` | Leave `CR4.OSFXSR=0`, `save_mode=None`, `FpuCpuState.ready=0` | Stay on `&BASELINE_DISPATCH_TABLE`; boot proceeds normally |
-| `XSAVE`/`OSXSAVE` absent, inconsistent, or pre-`XSETBV` checks fail | Clear/skip `CR4.OSXSAVE` (verify readback `0`); **do not call `XSETBV`/`XGETBV`** | Fall back to `FXSAVE` (`Sse42` if `SSE4.2` present, else `Sse2`) |
-| `CPUID.(0x0D,2)` / `0D.0` indicates oversized `XSAVE` **before** `XSETBV` | Skip `XSETBV`/`XGETBV`; clear `CR4.OSXSAVE` (verify readback `0`) | Fall back to `FXSAVE` (`Sse42` or `Sse2`) or `Baseline` |
+| `FXSR` or required `SSE`/`SSE2` capability absent in `CPUID.01H`, or `CR4.OSFXSR`/`OSXMMEXCPT` cannot be verified | Leave unsupported control bits disabled, select `save_mode=None` and `enabled_tier=Baseline`; skip FP/SIMD state instructions | Complete Step 7 with valid baseline metadata and publish `ready=1` (metadata validity only); keep `&BASELINE_DISPATCH_TABLE`; boot proceeds normally |
+| `XSAVE`/`OSXSAVE` absent, inconsistent, or pre-`XSETBV` checks fail | Clear/skip `CR4.OSXSAVE` (verify readback `0`); **do not call `XSETBV`/`XGETBV`** | Use verified `FXSAVE` if Step 4 established it; otherwise use `SaveMode::None` / `Baseline`; finalize metadata and publish `ready=1` only after that valid outcome is complete |
+| `CPUID.(0x0D,2)` / `0D.0` indicates oversized `XSAVE` **before** `XSETBV` | Skip `XSETBV`/`XGETBV`; clear `CR4.OSXSAVE` (verify readback `0`) | Use verified `FXSAVE` if available, otherwise `SaveMode::None` / `Baseline`; complete metadata publication only after selecting the valid fallback |
 | Unexpected `#GP(0)` or `#UD` **during** `XSETBV` | **No `#GP`/`#UD` recovery handler exists in current Kernel** | **`FatalKernel` (fail closed)** — not an automatic software fallback |
-| Non-faulting `XGETBV(0)` readback mismatch or unexpected post-`XSETBV` `EBX` size | Reset `XCR0 = XCR0_X87`, clear `CR4.OSXSAVE` (verify readback `0`); leave `XSAVE` unpublished | Fall back to `FXSAVE` or `Baseline`; log bounded metadata error |
+| Non-faulting `XGETBV(0)` readback mismatch or unexpected post-`XSETBV` `EBX` size | Reset/disable XSAVE only through a separately validated safe rollback; clear `CR4.OSXSAVE` (verify readback `0`); leave `XSAVE` unpublished | Use verified `FXSAVE` if available, otherwise `SaveMode::None` / `Baseline`; log bounded metadata error, then finalize metadata before publishing `ready=1` |
 | PMM exhaustion allocating Thread `fpu_state` | Return `Err(ThreadInitError)` preserving `stack` + `address_space` | Caller rolls back Process/Domain cleanly; exact PMM conservation (`WP08-04`) |
 | Thread teardown / uncertain reclaim | Zero buffer before freeing; if teardown incomplete, **quarantine** extent | Frame never re-enters free pool while uncertain (`LIFE-003`) |
 | Nested or blocking `KernelFpuGuard` | Panic / fatal Kernel invariant violation (never corrupts state silently) | Controlled halt + bounded diagnostic capture (`REC-001`) |
