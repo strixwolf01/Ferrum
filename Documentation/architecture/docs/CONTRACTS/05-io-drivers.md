@@ -1,7 +1,7 @@
 # AC-05 — I/O and Driver Framework
 
 **Status:** Proposed contract.  
-**Architecture:** ADR-04, ADR-11, ADR-13, ADR-20, ADR-21, ADR-24, ADR-26, ADR-32, ADR-33, ADR-34, ADR-35; proposed companion contracts AC-11 and AC-12.  
+**Architecture:** ADR-04, ADR-11, ADR-13, ADR-20, ADR-21, ADR-24, ADR-26, ADR-32 through ADR-37; proposed companion contracts AC-11 and AC-12.  
 **Owners:** I/O Manager for generic request mechanics; Device Subsystems for device semantics; Driver Framework for binding and lifecycle coordination.
 
 ## 1. Responsibility boundaries
