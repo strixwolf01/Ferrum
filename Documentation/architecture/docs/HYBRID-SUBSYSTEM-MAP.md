@@ -1,8 +1,8 @@
 # Ferrum Hybrid Architecture — Subsystem Responsibility Map
 
-**Status:** Architecture consolidation for review.  
-**Normative inputs:** Accepted ADR-01–ADR-31 and the explicitly scoped frozen contracts.  
-**Decision effect:** None. This map restates accepted boundaries, identifies documentation ownership, and marks unresolved details; it does not create new architecture decisions or authorize implementation.
+**Status:** Architecture responsibility map; accepted boundaries plus explicitly marked open details.  
+**Normative inputs:** Accepted ADR-01–ADR-32 and the explicitly scoped frozen contracts.  
+**Decision effect:** Records the accepted responsibility decomposition, including ADR-32. It does not authorize implementation or settle details explicitly left open.
 
 ## 1. How to read this map
 
@@ -27,11 +27,11 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Thread Manager and Scheduler | Thread execution state, scheduling and context transitions | Kernel; Thread is independently schedulable | [Scheduler](../../scheduler/README.md), AC-02/06 | First-slice implementation exists |
 | Capability / Security | Authority validation, rights/scope, revocation and security reference checks | Kernel-enforced mechanism; Handle is not authority | [Security](../../security/README.md), AC-01/07 | First-slice implementation exists |
 | IPC Core | Bounded inter-domain communication, completion and transfer mechanics | Kernel mechanism; not a universal I/O broker | [IPC](../../ipc/README.md), AC-04 | First-slice implementation exists |
-| I/O Manager | Generic request lifecycle, queueing, completion and cancellation mechanics | Kernel; no device-family or filesystem/network policy | [I/O Manager](../../io-manager/README.md), ADR-11/20, AC-05 | Accepted responsibility; detailed contract proposed/deferred |
+| I/O Manager | Generic request lifecycle, bounded queueing, completion and cancellation mechanics | Kernel; no device-family, filesystem, or network policy | [I/O Manager](../../io-manager/README.md), ADR-11/20/32, AC-05 | Accepted boundary; detailed contract deferred |
 | Device Subsystems | Device-family semantics and resource-specific operations | Kernel or Userspace according to reviewed driver placement; no universal Device Object | [Driver model](../../driver-model/README.md) | Accepted direction; details deferred |
-| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Shared Kernel-enforced authority boundary; execution may be user or kernel mode | [Driver API](../../driver-api/README.md), ADR-04/21, AC-05 | Accepted minimal direction; detailed contract proposed/deferred |
-| Service Supervisor | Service startup/monitoring coordination and failure reporting | Userspace policy; does not automatically own all service resources | [Service model](../../services/README.md), ADR-16 | Accepted role; restart/recovery semantics deferred |
-| Device Management | Device discovery/binding policy and coordination with driver services | Candidate Userspace service; privileged operations remain Kernel-authorized | [Device management](../../device-management/README.md) | Proposed decomposition |
+| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Kernel enforces hardware authority and safety; driver execution may be user or kernel mode | [Driver API](../../driver-api/README.md), ADR-04/21/32, AC-05 | Accepted responsibility boundary; detailed contract deferred |
+| Service Supervisor | Service startup, health monitoring, failure reporting, and policy-driven recovery coordination | Separate Userspace coordination service; does not automatically own supervised resources or Capabilities | [Service model](../../services/README.md), ADR-16/32 | Accepted role; detailed protocol and recovery semantics deferred |
+| Device Management | Device/driver discovery policy, matching/binding coordination, and coordination with driver services | Userspace policy service; privileged hardware operations remain Kernel-authorized | [Device management](../../device-management/README.md), ADR-32 | Accepted responsibility boundary; detailed protocol deferred |
 | Storage Management | Storage discovery, volume policy and coordination | Candidate Userspace service; device/driver mechanics remain below | [Filesystems and storage](../../filesystems/README.md) | Proposed decomposition |
 | Filesystem | Namespace, file/directory semantics, caching and persistence policy | Primarily Userspace service; Kernel supplies only reviewed primitives | [Filesystems](../../filesystems/README.md), ADR-03/16 | Accepted placement direction; API deferred |
 | Networking | Protocol stack, sockets/policy and network service behavior | Primarily Userspace services; Kernel supplies bounded mechanisms and device access | [Networking](../../networking/README.md), ADR-03/16 | Accepted placement direction; API deferred |
@@ -55,7 +55,8 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 
 This map intentionally does not choose:
 - exact I/O Manager request representation or whether it is one subsystem or a small set of cooperating components;
-- the Device Management / Service Supervisor split and their exact authority;
+- exact Device Management authority grants, discovery/binding protocols, and the division between firmware/bus enumeration mechanisms and Userspace matching policy;
+- Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership;
 - driver registration, discovery, binding, loading, isolation, and failure policy;
 - kernel-mode driver admission and trust requirements;
 - DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics;
