@@ -1,7 +1,7 @@
 # AC-11 — Hardware Access and Device Discovery
 
 **Status:** Proposed technical contract; not frozen and not an implementation specification.  
-**Architecture:** ADR-23, ADR-32, ADR-33, ADR-34, ADR-35; companion to AC-05, AC-06, and proposed AC-12.  
+**Architecture:** ADR-23, ADR-32 through ADR-37; companion to AC-05, AC-06, and proposed AC-12.  
 **Owners:** Platform Layer for enumeration mechanisms; Kernel security/authority mechanisms for grants and enforcement; Userspace Device Management for matching and binding policy; Device Subsystems and Driver Framework for device-specific operation and grant consumption.
 
 ## 1. Purpose and scope
@@ -16,7 +16,7 @@ It covers:
 - interrupt and DMA authority boundaries;
 - removal, revocation, quiescence, and uncertain-state handling.
 
-It does not select exact bus protocols, Rust APIs, syscall numbers, descriptor layouts, grant encodings, MMIO mapping attributes, port-I/O policy, interrupt delivery mechanism, IOMMU implementation, or device-family placement. Grant lifecycle semantics are elaborated by [AC-12 — Hardware Resource Grant Lifecycle](12-hardware-resource-grant-lifecycle.md). Other details require narrower resource-specific contracts and platform validation.
+It does not select exact bus protocols, Rust APIs, syscall numbers, descriptor layouts, MMIO mapping attributes, port-I/O policy, interrupt delivery mechanism, IOMMU implementation, or device-family placement. ADR-36 establishes the Capability-backed grant representation boundary; ADR-37 establishes the direct-access revocation and resource-specific quiescence proof obligations. Grant lifecycle semantics are elaborated by [AC-12 — Hardware Resource Grant Lifecycle](12-hardware-resource-grant-lifecycle.md). Concrete resource mechanisms still require narrower contracts and platform validation.
 
 ## 2. Responsibility model
 
