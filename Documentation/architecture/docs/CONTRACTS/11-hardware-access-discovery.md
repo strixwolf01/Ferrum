@@ -1,7 +1,7 @@
 # AC-11 — Hardware Access and Device Discovery
 
 **Status:** Proposed technical contract; not frozen and not an implementation specification.  
-**Architecture:** ADR-23, ADR-32 through ADR-38; companion to AC-05, AC-06, and proposed AC-12.  
+**Architecture:** ADR-23, ADR-32 through ADR-42; companion to AC-05, AC-06, and proposed AC-12.  
 **Owners:** Platform Layer for enumeration mechanisms; Kernel security/authority mechanisms for grants and enforcement; Userspace Device Management for matching and binding policy; Device Subsystems and Driver Framework for device-specific operation and grant consumption.
 
 ## 1. Purpose and scope
@@ -355,3 +355,26 @@ This selects a safe delivery direction, not a concrete interrupt ABI or controll
 - Devices that cannot be isolated independently because the platform groups requesters must be treated as one isolation unit until a narrower platform contract proves safe separation.
 
 Exact IOMMU ownership, requester grouping, DMA API, cache-coherency protocol, reset behavior, and hardware evidence remain platform/device-specific and are not solved by this generic default.
+
+
+## 15. Accepted architecture decisions — grant requests, binding, and DMA isolation
+
+The following decisions refine the open architecture boundaries without selecting platform-specific interfaces:
+
+### 15.1 Grant-request delegation — ADR-39
+
+Userspace Device Management may request a Hardware Resource Grant for a selected driver Execution Domain only through an explicit, Kernel-issued, bounded Grant Request Delegation Capability. Requester, subject, target Device identity/generation, resource identity, rights, and scope remain distinct and are independently validated by the Kernel. The delegation Capability authorizes requesting only; it is not the resulting hardware grant. Resource-owning Kernel subsystems retain preparation, lifecycle, access-path withdrawal, and quiescence responsibility. Exact representation, issuance policy, scope encoding, and transport remain open.
+
+### 15.2 Driver trust and Kernel-mode admission — ADR-40
+
+Package provenance/integrity, boot trust, execution authorization, and Kernel-mode admission are separate decisions. A valid signature or package-manager result alone does not establish safety or execution authority. Secure Boot or equivalent verified boot is a platform trust input when available, not a universal boot prerequisite; unavailable verification must not be described as verified. User-mode remains the default. Kernel-mode requires a documented technical case and explicit approval under the system's designated Kernel security/architecture admission policy, enforced by the Kernel. Trust revocation does not establish hardware quiescence; AC-12 and ADR-36/37 remain authoritative for teardown.
+
+### 15.3 Shared device binding — ADR-41
+
+Each independently assignable device function has at most one active Driver Framework binding by default. Multiple clients normally share the selected driver service/API. Multiple independent drivers may share a function only under an explicit device-class/platform contract proving partitioning, arbitration, grant-scope separation, resource ownership, failure containment, and teardown/quiescence. The Kernel validates each grant independently and does not infer isolation from software-visible queues or interfaces.
+
+### 15.4 DMA isolation and reset scope — ADR-42
+
+The DMA isolation boundary is the smallest requester/resource unit that the actual platform can demonstrably isolate. An IOMMU isolation group or equivalent requester group is the default minimum boundary unless a platform contract and evidence prove a narrower one. Untrusted DMA remains denied absent verified IOMMU or equivalent containment. DMA grants bind current device identity/generation, isolation context, buffers/ranges, direction, and lifetime. Reset scope is not presumed to equal function scope. Unknown isolation, reset, or quiescence state requires denial and quarantine, never reassignment.
+
+These decisions establish architecture boundaries only. Exact requester-ID mapping, group discovery, IOMMU domain APIs, reset topology, transaction-drain evidence, package formats, key policy, and grant transport remain platform/security contract details. AC-11 remains Proposed and is not an implementation specification.
