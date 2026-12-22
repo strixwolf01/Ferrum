@@ -139,21 +139,21 @@ No memory or mapping may be reclaimed while a device may still access it. Unknow
 
 Device removal, driver failure, unbind, and grant revocation are related but distinct events. None alone proves that hardware has stopped accessing memory or generating interrupts.
 
-The proposed safe ordering is:
+The lifecycle must preserve the two-part revocation boundary in ADR-37 and AC-12:
 
-1. mark the device instance as removing or unavailable and reject new binding/grant admission;
-2. stop new requests and new work submission for affected grants;
-3. notify Device Management, Device Subsystem, and affected driver/client services;
-4. coordinate device-specific stop/cancel/reset behavior under the owning subsystem’s policy;
-5. disable or revoke interrupt delivery and establish the required source quiescence;
-6. stop DMA/bus mastering and establish IOMMU/device quiescence as applicable;
-7. drain in-flight CPU, interrupt, and device references;
-8. revoke/unmap grants and reclaim resources only after all relevant safety conditions are proven;
-9. quarantine any resource whose quiescence or reclamation state remains uncertain.
+1. mark the device instance as removing/unavailable and close admission for new bindings and grants;
+2. initiate authority closure for each affected grant so new mediated uses fail; retain the grant and target identities;
+3. stop new requests and work submission, and coordinate with Device Management, the Driver Framework, Device Subsystem, and affected clients;
+4. perform the resource-specific stop/drain/reset actions in the order required by the device/platform contract;
+5. withdraw every direct-access path established by affected grants, including applicable mappings and hardware-facing permissions, with required architecture ordering and invalidation;
+6. disable/mask applicable interrupt sources and stop DMA/bus mastering; obtain the relevant interrupt, device, IOMMU, and IOTLB completion evidence;
+7. drain in-flight CPU, interrupt, request, and device references and reconcile AC-03/AC-05 obligations;
+8. declare QuiescenceEstablished only when every applicable resource-specific proof obligation is satisfied; then mark the grant Released and permit dependent reclamation under its owning contract;
+9. quarantine any grant or resource whose access-path withdrawal, quiescence, or reclamation state remains uncertain.
 
-The ordering between hardware stop, interrupt masking, DMA shutdown, reset, and IOMMU teardown is device/platform-specific and MUST be refined by the relevant device-class contract. The list above is a safety framework, not a universal register-level sequence.
+This is a dependency framework, not a universal hardware sequence. Device/platform contracts may need to order command-stop, interrupt masking, DMA shutdown, reset, mapping withdrawal, and IOMMU teardown differently. They MUST justify that ordering and identify authoritative completion evidence. Authority closure MUST NOT be postponed until after quiescence, and a metadata-only Revoked state MUST NOT be treated as proof that direct access has been withdrawn.
 
-A driver crash MUST NOT be treated as proof that hardware activity stopped. A timeout MUST NOT silently convert an uncertain resource into a reclaimed resource.
+A driver crash MUST NOT be treated as proof that hardware activity stopped. A timeout MUST NOT silently convert an uncertain grant or resource into a released or reclaimed one.
 
 ## 9. Failure and denial behavior
 
@@ -219,17 +219,19 @@ If a future device-specific proposal appears to conflict with a frozen AC-03, AC
 
 ## 13. Decisions and contracts intentionally left open
 
-This proposal does not decide:
-- canonical device identity and generation format;
-- descriptor schema, trust labels, serialization, and Userspace delivery channel;
+ADR-36 and ADR-37, elaborated by AC-12, establish the architecture-level grant representation, delegation default, revocation boundary, and common quiescence proof obligation. The following details remain open:
+
+- canonical device/resource identity and generation format;
+- discovery descriptor schema, trust labels, serialization, and Userspace delivery channel;
 - exact bus enumeration ownership split between Platform Layer and bus-specific Kernel mechanisms;
 - hotplug notification and event ordering;
-- grant object representation, capability rights taxonomy, delegation, expiry, and revocation API;
+- resource-specific Capability rights taxonomy and any justified delegation/expiry exception to AC-12 defaults;
+- concrete grant/revocation API and internal binding/record representation, without changing the accepted Capability-plus-lifecycle-record boundary;
 - exact MMIO mapping API, page granularity, cacheability, memory type, ordering, and register access rules;
 - whether/how x86 port I/O can be delegated safely;
 - interrupt-source assignment, user-mode notification, acknowledgement, masking, and storm policy;
-- DMA buffer API, IOMMU domain ownership, IOTLB synchronization, reset, and quiescence proof;
+- DMA buffer API, IOMMU domain ownership, IOTLB synchronization, reset, and resource-specific quiescence evidence;
 - device reset authority and recovery-state ownership;
 - per-device-family exceptions and measured performance thresholds.
 
-These questions require explicit architecture decisions or narrower device/platform contracts before implementation. This document does not authorize implementation, freeze AC-05, or change the current first-slice scope.
+These details require narrower device/platform contracts and, where they change an accepted trust or authority boundary, explicit architecture review before implementation. This document does not authorize implementation, freeze AC-05, or change the current first-slice scope.
