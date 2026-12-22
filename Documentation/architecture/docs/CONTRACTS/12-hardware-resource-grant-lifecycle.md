@@ -23,14 +23,15 @@ A grant is an authority relationship, not ownership of the target resource and n
 
 A **Hardware Resource Grant** is a Kernel-authorized, bounded delegation of specified operations over a target hardware resource to a specific execution identity. It is associated with a current device/resource identity and generation as defined by the eventual AC-11 identity contract.
 
-The grant's exact representation is open. It may be represented through or backed by the Capability system, but this contract does not decide whether a grant is itself a Capability, a Capability subtype, a resource-specific authorization record, or a composition of these mechanisms. Any representation must preserve AC-01/AC-07 authority semantics.
+A Hardware Resource Grant is represented as a resource-scoped Capability associated with a distinct lifecycle record owned by the resource-owning Kernel subsystem. The Capability is the authority-bearing object: it identifies the authorized subject, target identity/generation, rights, and scope, and is validated under AC-01/AC-07. The lifecycle record tracks operational state, resource-specific teardown obligations, quiescence evidence, and recovery state; it is not independently authority-bearing, and possession or reference to it grants no access. The association between the Capability and lifecycle record must be unambiguous and protected against stale identity/reuse. This decision establishes the architectural relationship, not an in-memory pointer layout, identifier encoding, or public ABI.
 
 ### 2.2 Distinct concepts
 
 The following must remain distinct:
 
 - **Resource identity:** identifies the target instance/resource and protects against stale reuse.
-- **Grant:** authorizes a bounded set of operations by a specified subject.
+- **Grant / Capability:** the authority-bearing Capability authorizes a bounded set of operations by a specified subject.
+- **Lifecycle record:** the resource-owned record tracks grant execution state and teardown/recovery evidence but does not confer authority.
 - **Handle:** locates an object; possession alone does not authorize an operation.
 - **Binding:** coordinates a driver with a device instance; it is not a grant.
 - **Lifecycle ownership:** determines who is responsible for resource lifecycle policy; it is not execution authority.
@@ -60,7 +61,7 @@ The eventual grant contract must define, either directly or through referenced r
 - **Delegation:** whether further delegation is allowed; no implicit delegation is permitted.
 - **Diagnostic identity:** enough bounded metadata to correlate grant creation, denial, revocation, and recovery without exposing sensitive payloads.
 
-The exact field set, encoding, identifier format, and whether every dimension is stored in one object remain open. A resource-specific contract may add constraints but MUST NOT weaken Kernel authority or the applicable frozen contracts.
+The exact field set, encoding, identifier format, and internal representation of the Capability-to-record association remain open. A resource-specific contract may add constraints but MUST NOT weaken Kernel authority or the applicable frozen contracts.
 
 ## 4. Conceptual lifecycle
 
@@ -321,7 +322,7 @@ An API may report progress asynchronously, but it MUST NOT collapse RevocationIn
 
 ### 11.9 Lifecycle record ownership
 
-The resource-owning Kernel subsystem owns the authoritative grant lifecycle record, resource-specific state, quiescence evidence, and recovery ledger. The Capability Core owns authority validation and Capability lineage/revocation mechanics where applicable. The Driver Framework coordinates common driver lifecycle; Device Subsystems define stop/drain/reset semantics; Userspace Device Management owns policy. No global Grant Manager or mandatory global registry is introduced.
+The resource-owning Kernel subsystem owns the authoritative grant lifecycle record, resource-specific state, quiescence evidence, and recovery ledger. The Capability Core owns the authority-bearing Capability, authority validation, and Capability lineage/revocation mechanics. The Capability is unambiguously associated with its lifecycle record, but the record is not an alternate authority source. The Driver Framework coordinates common driver lifecycle; Device Subsystems define stop/drain/reset semantics; Userspace Device Management owns policy. No global Grant Manager or mandatory global registry is introduced.
 
 This separation avoids duplicating resource truth in a generic manager while keeping authority enforcement centralized and resource semantics local.
 
@@ -337,13 +338,12 @@ Diagnostics use bounded metadata only: opaque grant/subject/target identities an
 
 ## 12. Remaining high-impact architecture decisions
 
-Only the following questions remain open because they materially affect authority representation or hardware safety and cannot be resolved responsibly by a generic lifecycle contract:
+Only the following questions remain open because they materially affect hardware safety and cannot be resolved responsibly by a generic lifecycle contract:
 
-1. **Grant representation:** whether the grant is directly a resource-scoped Capability, a Capability-backed reference to a resource-owned lifecycle record, or another composition. AC-01 already requires unforgeable Kernel-validated Capabilities for resource authority, but choosing the exact object/record relationship affects Capability Core and resource-subsystem boundaries. This requires explicit architecture review.
-2. **Direct-access revocation mechanism:** exact first-platform behavior for revoking MMIO/port-I/O access, including mapping withdrawal, architecture ordering, and the transition from the single-core design to SMP. This requires platform/architecture evidence and must not be guessed at the generic contract layer.
-3. **Resource-specific quiescence evidence:** exact stop/drain/acknowledgement/reset and DMA/IOMMU/interrupt completion rules for each resource class. These belong in narrower device/platform contracts and require hardware-specific validation.
+1. **Direct-access revocation mechanism:** exact first-platform behavior for revoking MMIO/port-I/O access, including mapping withdrawal, architecture ordering, and the transition from the single-core design to SMP. This requires platform/architecture evidence and must not be guessed at the generic contract layer.
+2. **Resource-specific quiescence evidence:** exact stop/drain/acknowledgement/reset and DMA/IOMMU/interrupt completion rules for each resource class. These belong in narrower device/platform contracts and require hardware-specific validation.
 
-The defaults in Section 11 do not decide these three questions by implication. Any proposal that resolves them must include cross-contract review and, where required, an ADR.
+Grant representation is resolved at the architectural boundary by ADR-36 and Section 2.1; its internal binding/encoding remains an implementation detail for a later resource-specific design. The two remaining questions require cross-contract review and, where appropriate, additional ADRs.
 
 ## 13. Status and authorization
 
