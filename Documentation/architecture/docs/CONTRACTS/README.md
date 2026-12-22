@@ -19,6 +19,7 @@
 - [Kernel-Core Technical Feasibility Review 05](../REVIEW-05.md)
 - [First-Slice Kernel-Core Contract Freeze Review 06](../REVIEW-06.md)
 - [Hardware Access and Discovery Contract Consistency Review 07](../REVIEW-07-HARDWARE-CONTRACT-CONSISTENCY.md)
+- [AC-12 Cross-contract Consistency Review 08](../REVIEW-08-AC12-CROSS-CONTRACT-CONSISTENCY.md)
 
 ## Purpose
 
