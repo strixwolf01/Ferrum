@@ -11,6 +11,7 @@
 use crate::arch::x86_64::context::{
     KernelThreadEntry, SavedKernelContext, init_kernel_thread_stack,
 };
+use crate::arch::x86_64::fpu::FpuStateHandle;
 use crate::domain::{DomainManager, DomainState, ManagedDomainId};
 use crate::pmm::FrameExtentHandle;
 use crate::sync::{IrqLock, LockRank, SyncError, WaitOutcome, WaitToken};
@@ -77,13 +78,15 @@ pub enum ThreadAddressSpace {
     User(AddressSpacePin),
 }
 
-/// Returned by `initialize_thread` on failure so the caller never loses
-/// ownership of `KernelStackDescriptor` or `AddressSpacePin`.
+/// Returned by `initialize_thread` / `initialize_user_thread` on failure so the
+/// caller never loses ownership of `KernelStackDescriptor`, `ThreadAddressSpace`,
+/// or `FpuStateHandle`.
 #[derive(Debug)]
 pub struct ThreadInitError {
     pub error: ThreadError,
     pub stack: KernelStackDescriptor,
     pub address_space: ThreadAddressSpace,
+    pub fpu_state: Option<FpuStateHandle>,
 }
 
 /// Move-only Kernel stack descriptor. Never reclaimed while the Thread can still execute.
@@ -98,6 +101,7 @@ pub struct KernelStackDescriptor {
 pub struct ReclaimedThreadResources {
     pub stack: Option<KernelStackDescriptor>,
     pub address_space: ThreadAddressSpace,
+    pub fpu_state: Option<FpuStateHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +117,7 @@ pub enum ThreadError {
     CapacityExceeded,
     InvalidStateTransition { from: ThreadState, to: ThreadState },
     InvalidStackOrContext,
+    MissingOrInvalidFpuState,
     DomainNotActive,
     IncompatibleDomainKind,
     ProcessNotReady,
@@ -145,6 +150,7 @@ pub(crate) struct ThreadSlot {
     pub(crate) exit_code: Option<i32>,
     pub(crate) joined: bool,
     pub(crate) stack: Option<KernelStackDescriptor>,
+    pub(crate) fpu_state: Option<FpuStateHandle>,
     pub(crate) ctx: SavedKernelContext,
     pub(crate) ticks_run: u64,
     pub(crate) switches_in: u64,
@@ -171,6 +177,7 @@ impl ThreadSlot {
             exit_code: None,
             joined: false,
             stack: None,
+            fpu_state: None,
             ctx: SavedKernelContext::zero(),
             ticks_run: 0,
             switches_in: 0,
@@ -281,6 +288,7 @@ impl ThreadManager {
                 exit_code: None,
                 joined: false,
                 stack: None,
+                fpu_state: None,
                 ctx: SavedKernelContext::zero(),
                 ticks_run: 0,
                 switches_in: 0,
@@ -298,6 +306,8 @@ impl ThreadManager {
     ///
     /// On failure, returns the unconsumed `KernelStackDescriptor` and `ThreadAddressSpace`
     /// inside [`ThreadInitError`] so no `AddressSpacePin` or stack backing is leaked.
+    // Allocation-free `no_std`: `ThreadInitError` preserves move-only handles inline (no `Box`).
+    #[allow(clippy::result_large_err)]
     pub fn initialize_thread(
         &self,
         id: ThreadId,
@@ -320,6 +330,7 @@ impl ThreadManager {
                 error: ThreadError::InvalidStackOrContext,
                 stack,
                 address_space,
+                fpu_state: None,
             });
         };
 
@@ -349,16 +360,19 @@ impl ThreadManager {
                 error,
                 stack: stack_opt.expect("stack preserved on error"),
                 address_space: as_opt.expect("address_space preserved on error"),
+                fpu_state: None,
             }),
         }
     }
 
     /// Initializes a User-mode Thread (`Allocated -> Initialized`) with a synthetic
-    /// 144-byte `SyscallFrame` placed at the top of its Kernel stack.
+    /// 144-byte `SyscallFrame` placed at the top of its Kernel stack and an owning
+    /// [`FpuStateHandle`] (`D1`, `D8`).
     ///
     /// On first dispatch, `trampoline` calls `_user_thread_enter(frame_ptr)` which
     /// enters Ring 3 via `IRETQ`. The frame itself is discarded upon `IRETQ` while
     /// `TSS.rsp0` stays at `stack.top`.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub fn initialize_user_thread(
         &self,
         id: ThreadId,
@@ -367,6 +381,7 @@ impl ThreadManager {
         user_enter: usize,
         frame: crate::syscall::entry::SyscallFrame,
         address_space: ThreadAddressSpace,
+        fpu_state: Option<FpuStateHandle>,
     ) -> Result<(), ThreadInitError> {
         let frame_size = core::mem::size_of::<crate::syscall::entry::SyscallFrame>();
         let Some(frame_addr) = stack.top.checked_sub(frame_size) else {
@@ -374,6 +389,7 @@ impl ThreadManager {
                 error: ThreadError::InvalidStackOrContext,
                 stack,
                 address_space,
+                fpu_state,
             });
         };
         if !matches!(address_space, ThreadAddressSpace::User(_))
@@ -383,11 +399,45 @@ impl ThreadManager {
             || (frame_addr & 0xF) != 0
             || (stack.bottom & 0xF) != 0
             || (stack.top & 0xF) != 0
+            // D1: System V AMD64 requires RSP % 16 == 8 at entry to `extern "C" fn _start`.
+            || (frame.user_rsp & 0xF) != 8
         {
             return Err(ThreadInitError {
                 error: ThreadError::InvalidStackOrContext,
                 stack,
                 address_space,
+                fpu_state,
+            });
+        }
+        // D8: Normal User Threads MUST own a valid FpuStateHandle matching the active SaveMode.
+        let Some(ref fh) = fpu_state else {
+            return Err(ThreadInitError {
+                error: ThreadError::MissingOrInvalidFpuState,
+                stack,
+                address_space,
+                fpu_state: None,
+            });
+        };
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let expected_mode = match crate::arch::x86_64::fpu::check_user_admission() {
+            Ok(adm) => adm.save_mode,
+            Err(_) => {
+                return Err(ThreadInitError {
+                    error: ThreadError::MissingOrInvalidFpuState,
+                    stack,
+                    address_space,
+                    fpu_state,
+                });
+            }
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let expected_mode = fh.save_mode();
+        if fh.validate(expected_mode).is_err() {
+            return Err(ThreadInitError {
+                error: ThreadError::MissingOrInvalidFpuState,
+                stack,
+                address_space,
+                fpu_state,
             });
         }
         // SAFETY: Caller guarantees `[stack.bottom, stack.top)` is valid writable Kernel stack memory.
@@ -412,11 +462,13 @@ impl ThreadManager {
                 error: ThreadError::InvalidStackOrContext,
                 stack,
                 address_space,
+                fpu_state,
             });
         };
 
         let mut stack_opt = Some(stack);
         let mut as_opt = Some(address_space);
+        let mut fpu_opt = fpu_state;
         let lock_res = self.with_slots(|slots| {
             let idx = Self::validate_slot(slots, id)?;
             if slots[idx].state != ThreadState::Allocated {
@@ -429,6 +481,7 @@ impl ThreadManager {
                 return Err(ThreadError::IncompatibleDomainKind);
             }
             slots[idx].stack = stack_opt.take();
+            slots[idx].fpu_state = fpu_opt.take();
             slots[idx].ctx = ctx;
             slots[idx].address_space = as_opt.take().unwrap_or(ThreadAddressSpace::KernelOnly);
             slots[idx].state = ThreadState::Initialized;
@@ -441,6 +494,7 @@ impl ThreadManager {
                 error,
                 stack: stack_opt.expect("stack preserved on error"),
                 address_space: as_opt.expect("address_space preserved on error"),
+                fpu_state: fpu_opt,
             }),
         }
     }
@@ -592,6 +646,7 @@ impl ThreadManager {
                 return Err(ThreadError::NotExited);
             }
             let stack = slots[idx].stack.take();
+            let fpu_state = slots[idx].fpu_state.take();
             let address_space = core::mem::replace(
                 &mut slots[idx].address_space,
                 ThreadAddressSpace::KernelOnly,
@@ -607,6 +662,7 @@ impl ThreadManager {
             Ok(ReclaimedThreadResources {
                 stack,
                 address_space,
+                fpu_state,
             })
         })?
     }
@@ -626,6 +682,7 @@ impl ThreadManager {
                 });
             }
             let stack = slots[idx].stack.take();
+            let fpu_state = slots[idx].fpu_state.take();
             let address_space = core::mem::replace(
                 &mut slots[idx].address_space,
                 ThreadAddressSpace::KernelOnly,
@@ -641,6 +698,7 @@ impl ThreadManager {
             Ok(ReclaimedThreadResources {
                 stack,
                 address_space,
+                fpu_state,
             })
         })?
     }

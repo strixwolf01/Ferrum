@@ -4,6 +4,7 @@
 //! `VmmManager`, `PmmAllocator`, `ProcessManager`, `DomainManager`,
 //! `ThreadManager::initialize_user_thread`, and `Scheduler` (`WP-10-DESIGN.md` §10).
 
+use crate::arch::x86_64::fpu::FpuStateHandle;
 use crate::arch::x86_64::gdt_tss::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::cap::RevocationAuthority;
 use crate::domain::{DomainKind, DomainManager, ManagedDomainId};
@@ -40,12 +41,14 @@ pub enum LoadError {
     DomainCreateFailed,
     ThreadCreateFailed,
     ThreadInitFailed,
+    MissingFpuState,
     SchedulerEnqueueFailed,
 }
 
 /// Maximum number of `FrameExtentHandle`s a single loader transaction can allocate:
-/// up to `MAX_USER_LOAD_SEGMENTS` (4) `PT_LOAD` segments + 1 user stack + 1 `UserBootInfo`.
-pub const MAX_UNRESOLVED_EXTENTS: usize = MAX_USER_LOAD_SEGMENTS + 2;
+/// up to `MAX_USER_LOAD_SEGMENTS` (4) `PT_LOAD` segments + 1 user stack + 1 `UserBootInfo`
+/// + 1 Thread `FpuStateHandle`.
+pub const MAX_UNRESOLVED_EXTENTS: usize = MAX_USER_LOAD_SEGMENTS + 3;
 
 /// Bounded, allocation-free record of cleanup failures observed during startup rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +137,7 @@ pub struct LoadUserParams<'a> {
     pub user_enter: usize,
     pub priority: ThreadPriority,
     pub boot_info: UserBootInfo,
+    pub fpu_state: Option<FpuStateHandle>,
 }
 
 /// Performs complete pre-validation, staged allocation, W^X mapping, `Process`/
@@ -153,17 +157,116 @@ pub fn load_and_spawn_user_process(
     sched: &Scheduler,
     params: LoadUserParams<'_>,
 ) -> Result<LoadedUserProcess, LoadFailure> {
-    // 1. Validate the entire ELF64 image BEFORE allocating any resource.
-    let elf: ValidatedElf64 = validate_static_elf64(params.elf_bytes)
-        .map_err(|e| LoadFailure::primary_only(LoadError::Elf(e)))?;
+    // 1. Validate the entire ELF64 image, D8 admission gate, and owning FpuStateHandle
+    //    BEFORE allocating any Process/Domain/AddressSpace/Thread resource.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    let adm_mode = match crate::arch::x86_64::fpu::check_user_admission() {
+        Ok(adm) => adm.save_mode,
+        Err(_) => {
+            if let Some(fh) = params.fpu_state {
+                let ext = fh.scrub_and_into_extent();
+                let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
+                match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
+                    PreservedReclaim::Freed => {}
+                    PreservedReclaim::Quarantined(eh) => {
+                        f.cleanup.extent_quarantined = true;
+                        f.unresolved_extents[0] = Some(UnresolvedExtent::Quarantined(eh));
+                        f.unresolved_extent_count = 1;
+                    }
+                    PreservedReclaim::Failed(error, eh) => {
+                        f.cleanup.reclaim_failed = true;
+                        f.unresolved_extents[0] =
+                            Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
+                        f.unresolved_extent_count = 1;
+                    }
+                }
+                return Err(f);
+            }
+            return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
+        }
+    };
+    let reclaim_fpu_into = |pmm: &mut PmmAllocator,
+                            fh: FpuStateHandle,
+                            cleanup: &mut CleanupFailures,
+                            unresolved: &mut [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
+                            count: &mut usize| {
+        let ext = fh.scrub_and_into_extent();
+        if *count >= MAX_UNRESOLVED_EXTENTS {
+            cleanup.extent_quarantined = true;
+            return;
+        }
+        match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
+            PreservedReclaim::Freed => {}
+            PreservedReclaim::Quarantined(eh) => {
+                cleanup.extent_quarantined = true;
+                unresolved[*count] = Some(UnresolvedExtent::Quarantined(eh));
+                *count += 1;
+            }
+            PreservedReclaim::Failed(error, eh) => {
+                cleanup.reclaim_failed = true;
+                unresolved[*count] = Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
+                *count += 1;
+            }
+        }
+    };
+    let mut fpu_opt = params.fpu_state;
+    let elf: ValidatedElf64 = match validate_static_elf64(params.elf_bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            let mut f = LoadFailure::primary_only(LoadError::Elf(e));
+            if let Some(fh) = fpu_opt.take() {
+                reclaim_fpu_into(
+                    pmm,
+                    fh,
+                    &mut f.cleanup,
+                    &mut f.unresolved_extents,
+                    &mut f.unresolved_extent_count,
+                );
+            }
+            return Err(f);
+        }
+    };
+    let Some(ref fh_check) = fpu_opt else {
+        return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
+    };
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    let expected_mode = adm_mode;
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let expected_mode = fh_check.save_mode();
+    if fh_check.validate(expected_mode).is_err() {
+        let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
+        if let Some(fh) = fpu_opt.take() {
+            reclaim_fpu_into(
+                pmm,
+                fh,
+                &mut f.cleanup,
+                &mut f.unresolved_extents,
+                &mut f.unresolved_extent_count,
+            );
+        }
+        return Err(f);
+    }
 
     // 2. Create User AddressSpace.
-    let as_handle = vmm
-        .create_address_space(pmm, mem)
-        .map_err(|_| LoadFailure::primary_only(LoadError::VmmCreateFailed))?;
+    let as_handle = match vmm.create_address_space(pmm, mem) {
+        Ok(h) => h,
+        Err(_) => {
+            let mut f = LoadFailure::primary_only(LoadError::VmmCreateFailed);
+            if let Some(fh) = fpu_opt.take() {
+                reclaim_fpu_into(
+                    pmm,
+                    fh,
+                    &mut f.cleanup,
+                    &mut f.unresolved_extents,
+                    &mut f.unresolved_extent_count,
+                );
+            }
+            return Err(f);
+        }
+    };
 
     // Helper for rolling back AddressSpace (and optional Process) without masking cleanup errors
-    // or dropping unresolved move-only ownership handles.
+    // or dropping unresolved move-only ownership handles (including `FpuStateHandle`).
     let fail_ext = |pmm: &mut PmmAllocator,
                     vmm: &mut VmmManager,
                     mem: &mut dyn PhysPageAccessor,
@@ -171,15 +274,42 @@ pub fn load_and_spawn_user_process(
                     primary: LoadError,
                     process: Option<ProcessId>,
                     mut cleanup: CleanupFailures,
-                    unresolved_extents: [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
-                    unresolved_extent_count: usize|
+                    mut unresolved_extents: [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
+                    mut unresolved_extent_count: usize,
+                    fpu_leftover: Option<FpuStateHandle>|
      -> LoadFailure {
-        if let Some(pid) = process
-            && procs
-                .abort_creation(domains, threads, revocation, pid, false)
-                .is_err()
-        {
-            cleanup.abort_failed = true;
+        if let Some(fh) = fpu_leftover {
+            reclaim_fpu_into(
+                pmm,
+                fh,
+                &mut cleanup,
+                &mut unresolved_extents,
+                &mut unresolved_extent_count,
+            );
+        }
+        if let Some(pid) = process {
+            match procs.abort_creation(domains, threads, revocation, pid, false) {
+                Ok(outcome) => {
+                    let report = match outcome {
+                        crate::proc::ProcessRollbackOutcome::RolledBack(r)
+                        | crate::proc::ProcessRollbackOutcome::Quarantined(r) => r,
+                    };
+                    for rec in report.reclaimed_threads.into_iter().flatten() {
+                        if let Some(fh) = rec.fpu_state {
+                            reclaim_fpu_into(
+                                pmm,
+                                fh,
+                                &mut cleanup,
+                                &mut unresolved_extents,
+                                &mut unresolved_extent_count,
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    cleanup.abort_failed = true;
+                }
+            }
         }
         let unresolved_address_space = match vmm.destroy_preserving(pmm, mem, h) {
             Ok(()) => None,
@@ -203,7 +333,8 @@ pub fn load_and_spawn_user_process(
                 h: AddressSpaceHandle,
                 primary: LoadError,
                 process: Option<ProcessId>,
-                cleanup: CleanupFailures|
+                cleanup: CleanupFailures,
+                fpu_leftover: Option<FpuStateHandle>|
      -> LoadFailure {
         fail_ext(
             pmm,
@@ -215,6 +346,7 @@ pub fn load_and_spawn_user_process(
             cleanup,
             [const { None }; MAX_UNRESOLVED_EXTENTS],
             0,
+            fpu_leftover,
         )
     };
 
@@ -223,7 +355,8 @@ pub fn load_and_spawn_user_process(
                              mem: &mut dyn PhysPageAccessor,
                              h: AddressSpaceHandle,
                              ext: FrameExtentHandle,
-                             primary: LoadError|
+                             primary: LoadError,
+                             fpu_leftover: Option<FpuStateHandle>|
      -> LoadFailure {
         let mut cleanup = CleanupFailures::default();
         let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
@@ -241,7 +374,18 @@ pub fn load_and_spawn_user_process(
                 count = 1;
             }
         }
-        fail_ext(pmm, vmm, mem, h, primary, None, cleanup, unresolved, count)
+        fail_ext(
+            pmm,
+            vmm,
+            mem,
+            h,
+            primary,
+            None,
+            cleanup,
+            unresolved,
+            count,
+            fpu_leftover,
+        )
     };
 
     // 3. Allocate, populate (zero-filled BSS), and map all PT_LOAD segments with strict W^X.
@@ -258,6 +402,7 @@ pub fn load_and_spawn_user_process(
                     LoadError::PmmAllocFailed,
                     None,
                     CleanupFailures::default(),
+                    fpu_opt.take(),
                 ));
             }
         };
@@ -286,6 +431,7 @@ pub fn load_and_spawn_user_process(
                     as_handle,
                     extent,
                     LoadError::VmmMapFailed,
+                    fpu_opt.take(),
                 ));
             }
         };
@@ -305,6 +451,7 @@ pub fn load_and_spawn_user_process(
                 as_handle,
                 extent,
                 LoadError::VmmMapFailed,
+                fpu_opt.take(),
             ));
         }
     }
@@ -321,6 +468,7 @@ pub fn load_and_spawn_user_process(
                 LoadError::PmmAllocFailed,
                 None,
                 CleanupFailures::default(),
+                fpu_opt.take(),
             ));
         }
     };
@@ -341,6 +489,7 @@ pub fn load_and_spawn_user_process(
                     as_handle,
                     ustack_ext,
                     LoadError::VmmMapFailed,
+                    fpu_opt.take(),
                 ));
             }
         };
@@ -368,6 +517,7 @@ pub fn load_and_spawn_user_process(
             as_handle,
             ustack_ext,
             LoadError::VmmMapFailed,
+            fpu_opt.take(),
         ));
     }
 
@@ -382,6 +532,7 @@ pub fn load_and_spawn_user_process(
                 LoadError::PmmAllocFailed,
                 None,
                 CleanupFailures::default(),
+                fpu_opt.take(),
             ));
         }
     };
@@ -402,6 +553,7 @@ pub fn load_and_spawn_user_process(
                 as_handle,
                 binfo_ext,
                 LoadError::VmmMapFailed,
+                fpu_opt.take(),
             ));
         }
     };
@@ -429,6 +581,7 @@ pub fn load_and_spawn_user_process(
             as_handle,
             binfo_ext,
             LoadError::VmmMapFailed,
+            fpu_opt.take(),
         ));
     }
 
@@ -444,6 +597,7 @@ pub fn load_and_spawn_user_process(
                 LoadError::ProcessCreateFailed,
                 None,
                 CleanupFailures::default(),
+                fpu_opt.take(),
             ));
         }
     };
@@ -456,6 +610,7 @@ pub fn load_and_spawn_user_process(
             LoadError::ProcessCreateFailed,
             Some(proc_id),
             CleanupFailures::default(),
+            fpu_opt.take(),
         ));
     }
     let proc_ref = ProcessRef {
@@ -473,6 +628,7 @@ pub fn load_and_spawn_user_process(
                 LoadError::DomainCreateFailed,
                 Some(proc_id),
                 CleanupFailures::default(),
+                fpu_opt.take(),
             ));
         }
     };
@@ -485,6 +641,7 @@ pub fn load_and_spawn_user_process(
             LoadError::DomainCreateFailed,
             Some(proc_id),
             CleanupFailures::default(),
+            fpu_opt.take(),
         ));
     }
 
@@ -498,6 +655,7 @@ pub fn load_and_spawn_user_process(
             LoadError::VmmPublishFailed,
             Some(proc_id),
             CleanupFailures::default(),
+            fpu_opt.take(),
         ));
     }
     let as_pin = match vmm.pin_for_thread(&as_handle) {
@@ -511,6 +669,7 @@ pub fn load_and_spawn_user_process(
                 LoadError::VmmPinFailed,
                 Some(proc_id),
                 CleanupFailures::default(),
+                fpu_opt.take(),
             ));
         }
     };
@@ -530,10 +689,13 @@ pub fn load_and_spawn_user_process(
                 LoadError::ThreadCreateFailed,
                 Some(proc_id),
                 cleanup,
+                fpu_opt.take(),
             ));
         }
     };
-    let user_rsp = DEFAULT_USER_STACK_BASE + DEFAULT_USER_STACK_PAGES * PAGE_SIZE - 16;
+    // D1: System V AMD64 ABI requires `RSP % 16 == 8` at entry to `extern "C" fn _start`
+    // (because `IRETQ` does not push a return address).
+    let user_rsp = DEFAULT_USER_STACK_BASE + DEFAULT_USER_STACK_PAGES * PAGE_SIZE - 8;
     let init_frame = SyscallFrame {
         r15: 0,
         r14: 0,
@@ -561,6 +723,7 @@ pub fn load_and_spawn_user_process(
         params.user_enter,
         init_frame,
         ThreadAddressSpace::User(as_pin),
+        fpu_opt.take(),
     ) {
         let mut cleanup = CleanupFailures::default();
         if let ThreadAddressSpace::User(pin) = err.address_space
@@ -568,7 +731,12 @@ pub fn load_and_spawn_user_process(
         {
             cleanup.unpin_failed = true;
         }
-        return Err(fail(
+        let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
+        let mut count = 0usize;
+        if let Some(fh) = err.fpu_state {
+            reclaim_fpu_into(pmm, fh, &mut cleanup, &mut unresolved, &mut count);
+        }
+        return Err(fail_ext(
             pmm,
             vmm,
             mem,
@@ -576,6 +744,9 @@ pub fn load_and_spawn_user_process(
             LoadError::ThreadInitFailed,
             Some(proc_id),
             cleanup,
+            unresolved,
+            count,
+            None,
         ));
     }
 
@@ -589,6 +760,7 @@ pub fn load_and_spawn_user_process(
             LoadError::ThreadCreateFailed,
             Some(proc_id),
             CleanupFailures::default(),
+            None,
         ));
     }
     if procs
@@ -603,6 +775,7 @@ pub fn load_and_spawn_user_process(
             LoadError::ProcessCreateFailed,
             Some(proc_id),
             CleanupFailures::default(),
+            None,
         ));
     }
 

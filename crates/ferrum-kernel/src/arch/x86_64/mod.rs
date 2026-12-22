@@ -5,5 +5,6 @@
 pub mod context;
 pub mod cpu;
 pub mod cpu_local;
+pub mod fpu;
 pub mod gdt_tss;
 pub mod idt;

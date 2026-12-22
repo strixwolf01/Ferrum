@@ -13,6 +13,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::context::SavedKernelContext;
+use crate::arch::x86_64::fpu::ExecutionClass;
 use crate::sync::{
     IrqLock, LockRank, SyncError, WaitOutcome, WaitQueue, WaitState, WaitToken, check_may_block,
     check_may_schedule,
@@ -61,7 +62,8 @@ pub struct SchedulerStats {
 }
 
 /// Target state returned by [`Scheduler::prepare_switch_plan`] for updating
-/// `TSS.rsp0`, `CpuLocal`, and `CR3` with `IF=0` before `ferrum_context_switch`.
+/// `TSS.rsp0`, `CpuLocal`, `CR3`, and eager FP/SIMD state (`WP-13 §8`) with `IF=0`
+/// before `ferrum_context_switch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwitchPlan {
     pub prev_rsp_ptr: *mut u64,
@@ -69,6 +71,10 @@ pub struct SwitchPlan {
     pub next_thread: Option<ThreadId>,
     pub next_kernel_rsp: u64,
     pub next_cr3: Option<u64>,
+    pub prev_class: ExecutionClass,
+    pub prev_fpu_ptr: *mut u8,
+    pub next_class: ExecutionClass,
+    pub next_fpu_ptr: *const u8,
 }
 
 #[derive(Clone, Copy)]
@@ -464,9 +470,20 @@ impl Scheduler {
                 }
             }
 
-            // Transition outgoing thread (or idle).
-            let prev_rsp_ptr: *mut u64 = if let Some(cur) = prev_id {
+            // Transition outgoing thread (or idle), capturing its execution class & FP state pointer.
+            let (prev_rsp_ptr, prev_class, prev_fpu_ptr) = if let Some(cur) = prev_id {
                 let c_idx = ThreadManager::validate_slot(slots, cur)?;
+                let p_class = match &slots[c_idx].address_space {
+                    crate::thread::ThreadAddressSpace::User(_) => ExecutionClass::User,
+                    crate::thread::ThreadAddressSpace::KernelOnly => {
+                        ExecutionClass::KernelOnlyOrIdle
+                    }
+                };
+                let p_fpu = slots[c_idx]
+                    .fpu_state
+                    .as_ref()
+                    .map(|h| h.as_mut_ptr())
+                    .unwrap_or(core::ptr::null_mut());
                 match outgoing_state {
                     ThreadState::Ready => {
                         if slots[c_idx].state == ThreadState::Running {
@@ -487,36 +504,57 @@ impl Scheduler {
                     }
                     _ => {}
                 }
-                &mut slots[c_idx].ctx.rsp as *mut u64
+                (&mut slots[c_idx].ctx.rsp as *mut u64, p_class, p_fpu)
             } else {
-                &mut sched.idle_ctx.rsp as *mut u64
+                (
+                    &mut sched.idle_ctx.rsp as *mut u64,
+                    ExecutionClass::KernelOnlyOrIdle,
+                    core::ptr::null_mut(),
+                )
             };
 
-            let (next_rsp, next_thread, next_kernel_rsp, next_cr3) = if let Some(n_idx) = next_idx {
-                slots[n_idx].state = ThreadState::Running;
-                slots[n_idx].switches_in += 1;
-                slots[n_idx].wait_ticks = 0;
-                let tid = ThreadId {
-                    slot_idx: n_idx as u16,
-                    generation: slots[n_idx].generation,
+            let (next_rsp, next_thread, next_kernel_rsp, next_cr3, next_class, next_fpu_ptr) =
+                if let Some(n_idx) = next_idx {
+                    slots[n_idx].state = ThreadState::Running;
+                    slots[n_idx].switches_in += 1;
+                    slots[n_idx].wait_ticks = 0;
+                    let tid = ThreadId {
+                        slot_idx: n_idx as u16,
+                        generation: slots[n_idx].generation,
+                    };
+                    sched.current = Some(tid);
+                    sched.current_slice_remaining = DEFAULT_TIME_SLICE_TICKS;
+                    let ktop = slots[n_idx]
+                        .stack
+                        .as_ref()
+                        .map(|s| s.top as u64)
+                        .unwrap_or(0);
+                    let (cr3, n_class) = match &slots[n_idx].address_space {
+                        crate::thread::ThreadAddressSpace::User(pin) => {
+                            (Some(pin.root_phys()), ExecutionClass::User)
+                        }
+                        crate::thread::ThreadAddressSpace::KernelOnly => {
+                            (None, ExecutionClass::KernelOnlyOrIdle)
+                        }
+                    };
+                    let n_fpu = slots[n_idx]
+                        .fpu_state
+                        .as_ref()
+                        .map(|h| h.as_ptr())
+                        .unwrap_or(core::ptr::null());
+                    (slots[n_idx].ctx.rsp, Some(tid), ktop, cr3, n_class, n_fpu)
+                } else {
+                    sched.current = None;
+                    sched.stats.idle_entries += 1;
+                    (
+                        sched.idle_ctx.rsp,
+                        None,
+                        0,
+                        None,
+                        ExecutionClass::KernelOnlyOrIdle,
+                        core::ptr::null(),
+                    )
                 };
-                sched.current = Some(tid);
-                sched.current_slice_remaining = DEFAULT_TIME_SLICE_TICKS;
-                let ktop = slots[n_idx]
-                    .stack
-                    .as_ref()
-                    .map(|s| s.top as u64)
-                    .unwrap_or(0);
-                let cr3 = match &slots[n_idx].address_space {
-                    crate::thread::ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
-                    crate::thread::ThreadAddressSpace::KernelOnly => None,
-                };
-                (slots[n_idx].ctx.rsp, Some(tid), ktop, cr3)
-            } else {
-                sched.current = None;
-                sched.stats.idle_entries += 1;
-                (sched.idle_ctx.rsp, None, 0, None)
-            };
 
             sched.stats.context_switches += 1;
             if from_irq {
@@ -531,6 +569,10 @@ impl Scheduler {
                 next_thread,
                 next_kernel_rsp,
                 next_cr3,
+                prev_class,
+                prev_fpu_ptr,
+                next_class,
+                next_fpu_ptr,
             }))
         })?
     }
@@ -625,7 +667,18 @@ impl Scheduler {
                         }
                     }
                 }
-                let (next_rsp, next_thread, next_kernel_rsp, next_cr3) =
+                let prev_class = match &t_slots[c_idx].address_space {
+                    crate::thread::ThreadAddressSpace::User(_) => ExecutionClass::User,
+                    crate::thread::ThreadAddressSpace::KernelOnly => {
+                        ExecutionClass::KernelOnlyOrIdle
+                    }
+                };
+                let prev_fpu_ptr = t_slots[c_idx]
+                    .fpu_state
+                    .as_ref()
+                    .map(|h| h.as_mut_ptr())
+                    .unwrap_or(core::ptr::null_mut());
+                let (next_rsp, next_thread, next_kernel_rsp, next_cr3, next_class, next_fpu_ptr) =
                     if let Some(n_idx) = next_idx {
                         t_slots[n_idx].state = ThreadState::Running;
                         t_slots[n_idx].switches_in += 1;
@@ -641,15 +694,31 @@ impl Scheduler {
                             .as_ref()
                             .map(|s| s.top as u64)
                             .unwrap_or(0);
-                        let cr3 = match &t_slots[n_idx].address_space {
-                            crate::thread::ThreadAddressSpace::User(pin) => Some(pin.root_phys()),
-                            crate::thread::ThreadAddressSpace::KernelOnly => None,
+                        let (cr3, n_class) = match &t_slots[n_idx].address_space {
+                            crate::thread::ThreadAddressSpace::User(pin) => {
+                                (Some(pin.root_phys()), ExecutionClass::User)
+                            }
+                            crate::thread::ThreadAddressSpace::KernelOnly => {
+                                (None, ExecutionClass::KernelOnlyOrIdle)
+                            }
                         };
-                        (t_slots[n_idx].ctx.rsp, Some(tid), ktop, cr3)
+                        let n_fpu = t_slots[n_idx]
+                            .fpu_state
+                            .as_ref()
+                            .map(|h| h.as_ptr())
+                            .unwrap_or(core::ptr::null());
+                        (t_slots[n_idx].ctx.rsp, Some(tid), ktop, cr3, n_class, n_fpu)
                     } else {
                         sched.current = None;
                         sched.stats.idle_entries += 1;
-                        (sched.idle_ctx.rsp, None, 0, None)
+                        (
+                            sched.idle_ctx.rsp,
+                            None,
+                            0,
+                            None,
+                            ExecutionClass::KernelOnlyOrIdle,
+                            core::ptr::null(),
+                        )
                     };
                 sched.stats.context_switches += 1;
                 let prev_rsp_ptr = &mut t_slots[c_idx].ctx.rsp as *mut u64;
@@ -660,6 +729,10 @@ impl Scheduler {
                         next_thread,
                         next_kernel_rsp,
                         next_cr3,
+                        prev_class,
+                        prev_fpu_ptr,
+                        next_class,
+                        next_fpu_ptr,
                     },
                 })
             })?

@@ -385,6 +385,43 @@ mod tests {
         s.ext1_edx &= !EXT1_EDX_NX;
         assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::InvalidNxState));
 
+        // D7: Missing mandatory CPU validation gap closure tests.
+        let mut s = valid_snap();
+        s.leaf1_edx &= !LEAF1_EDX_PAE;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::MissingPae));
+        let mut s = valid_snap();
+        s.cr4 &= !CR4_PAE;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::MissingPae));
+
+        let mut s = valid_snap();
+        s.leaf1_edx &= !LEAF1_EDX_MSR;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::MissingMsr));
+
+        let mut s = valid_snap();
+        s.leaf1_edx &= !LEAF1_EDX_CX8;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::MissingCx8));
+
+        let mut s = valid_snap();
+        s.cr4 |= CR4_PCIDE;
+        assert_eq!(
+            validate_cpu_snapshot(&s),
+            Err(CpuError::UnsupportedPcidState)
+        );
+
+        let mut s = valid_snap();
+        s.cr4 |= CR4_SMAP;
+        assert_eq!(
+            validate_cpu_snapshot(&s),
+            Err(CpuError::UnsupportedSmapState)
+        );
+
+        let mut s = valid_snap();
+        s.cr0 &= !CR0_PG;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::PagingNotActive));
+        let mut s = valid_snap();
+        s.efer &= !EFER_LMA;
+        assert_eq!(validate_cpu_snapshot(&s), Err(CpuError::PagingNotActive));
+
         // NX activation cases: supported+enabled, supported+disabled, unsupported, invalid NXE.
         assert_eq!(
             validate_nx_activation(

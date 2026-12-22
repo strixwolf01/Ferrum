@@ -42,11 +42,42 @@ jobs:
           python3 scripts/check-rust-target.py
           python3 scripts/check-rust-target.py --self-test
 
-      - name: Build freestanding Kernel ELF
-        run: cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --locked
+      - name: Install llvm-objdump for artifact auditing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
+          llvm-objdump --version
 
-      - name: Validate Kernel ELF load contract
-        run: python3 scripts/check-kernel-elf.py target/x86_64-unknown-none/debug/kernel
+      - name: Build freestanding Kernel ELF (Debug and Release)
+        run: |
+          cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --locked
+          cargo build --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none --release --locked
+
+      - name: Build freestanding Userspace ELFs
+        run: |
+          for var in CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
+            if [ -n "${!var+x}" ]; then
+              echo "error: conflicting env var $var is set" >&2
+              exit 1
+            fi
+          done
+          USER_RUSTFLAGS="-C link-arg=-T${PWD}/crates/ferrum-rt/user.ld -C relocation-model=static -C no-redzone=yes"
+          RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin diag-service --features user-bin --target x86_64-unknown-none --release --locked
+          RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ring3-integration-test --features user-bin --target x86_64-unknown-none --release --locked
+
+      - name: Validate Kernel ELF load contract (Debug and Release)
+        run: |
+          python3 scripts/check-kernel-elf.py target/x86_64-unknown-none/debug/kernel
+          python3 scripts/check-kernel-elf.py target/x86_64-unknown-none/release/kernel
+
+      - name: Audit linked ELFs for unexpected MMX/FP/SIMD instructions
+        run: |
+          python3 scripts/check-kernel-no-mmx.py --self-test
+          python3 scripts/check-kernel-no-mmx.py --expected-llvm-major any \
+            target/x86_64-unknown-none/debug/kernel \
+            target/x86_64-unknown-none/release/kernel \
+            target/x86_64-unknown-none/release/diag-service \
+            target/x86_64-unknown-none/release/ring3-integration-test
 
       - name: Validate documentation links
         run: python3 scripts/check-docs.py
@@ -69,14 +100,17 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-unknown-none
 
-      - name: Install QEMU, OVMF, and mtools
+      - name: Install QEMU, OVMF, mtools, and llvm-objdump
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools llvm
           qemu-system-x86_64 --version
-          dpkg-query -W qemu-system-x86 ovmf mtools
+          llvm-objdump --version
+          dpkg-query -W qemu-system-x86 ovmf mtools llvm
 
       - name: Run QEMU/OVMF boot, exception, NMI, and serial checks
+        env:
+          FERRUM_EXPECTED_LLVM_MAJOR: any
         run: python3 scripts/verify-qemu-runtime.py
 
       - name: Upload runtime serial logs

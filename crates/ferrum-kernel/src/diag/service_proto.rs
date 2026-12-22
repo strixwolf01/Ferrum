@@ -1036,8 +1036,71 @@ mod tests {
                 core::hint::spin_loop();
             }
         }
+        #[repr(C, align(64))]
+        struct TestFpuBuf([u8; 4096]);
+        let mut fpu_buf_a = TestFpuBuf([0u8; 4096]);
+        let mut fpu_buf_b = TestFpuBuf([0u8; 4096]);
+        let mut fpu_buf_c = TestFpuBuf([0u8; 4096]);
+        let mut fpu_buf_d = TestFpuBuf([0u8; 4096]);
+        let make_test_fpu = |pmm: &mut PmmAllocator, buf: &mut [u8]| {
+            let ext = pmm.allocate_frames(1, 1).unwrap();
+            crate::arch::x86_64::fpu::FpuStateHandle::from_test_buffer(
+                ext,
+                buf,
+                512,
+                crate::arch::x86_64::fpu::SaveMode::Fxsave,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+
+        // 0. D8: Missing FpuStateHandle rejected BEFORE allocating any resource.
+        let valid_elf = make_valid_static_elf();
+        let no_fpu_err = load_and_spawn_user_process(
+            &mut pmm,
+            &mut vmm,
+            &mut mem,
+            &tlb,
+            &domains,
+            &revocation,
+            &procs,
+            &threads,
+            &sched,
+            LoadUserParams {
+                service_tag: 0x1101,
+                elf_bytes: &valid_elf,
+                hhdm_offset: 0,
+                kstack: KernelStackDescriptor {
+                    bottom: 0,
+                    top: 0,
+                    backing: None,
+                },
+                trampoline: dummy_tramp,
+                user_enter: 0,
+                priority: ThreadPriority::Normal,
+                boot_info: crate::syscall::UserBootInfo {
+                    size: 64,
+                    version: ABI_VERSION_1,
+                    abi_version: ABI_VERSION_1,
+                    flags: 0,
+                    diag_handle: 0,
+                    diag_cap: 0,
+                    ipc_ep_handle: 0,
+                    ipc_ep_cap: 0,
+                    heap_base: 0,
+                    reserved: 0,
+                },
+                fpu_state: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(no_fpu_err.primary, LoadError::MissingFpuState);
+        assert!(no_fpu_err.process.is_none());
+        assert_eq!(pmm.stats().allocated_frames, after_kernel.allocated_frames);
 
         // 1. Pre-allocation rejection on malformed ELF leaves state & accounting untouched.
+        let bad_fpu = make_test_fpu(&mut pmm, &mut fpu_buf_a.0);
         let bad_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
@@ -1072,26 +1135,35 @@ mod tests {
                     heap_base: 0,
                     reserved: 0,
                 },
+                fpu_state: Some(bad_fpu),
             },
         )
         .unwrap_err();
         assert!(matches!(bad_err.primary, LoadError::Elf(_)));
-        assert!(!bad_err.cleanup.any());
+        assert!(bad_err.cleanup.extent_quarantined);
+        assert_eq!(bad_err.unresolved_extent_count, 1);
         assert!(bad_err.process.is_none());
+        assert!(fpu_buf_a.0.iter().all(|&b| b == 0)); // scrubbed before reclaim!
         let after_bad = pmm.stats();
-        assert_eq!(after_bad.free_frames, after_kernel.free_frames);
+        // `bad_fpu` held 1 frame and was scrubbed & quarantined inside the loader on rejection.
         assert_eq!(after_bad.allocated_frames, after_kernel.allocated_frames);
         assert_eq!(
             after_bad.quarantined_frames,
-            after_kernel.quarantined_frames
+            after_kernel.quarantined_frames + 1
+        );
+        assert_eq!(
+            after_bad.free_frames + after_bad.allocated_frames + after_bad.quarantined_frames,
+            after_kernel.total_admitted_frames
         );
         assert_eq!(sched.runnable_count().unwrap(), 0);
+        let after_step1 = pmm.stats();
 
         // 2. Genuine partial-startup rollback: valid ELF passes validation, creates
         //    AddressSpace, maps segments/stack/bootinfo, creates Process/Domain/Thread,
         //    publishes & pins AddressSpace, then fails deterministically at
         //    `initialize_user_thread` due to an invalid Kernel stack descriptor.
-        let valid_elf = make_valid_static_elf();
+        //    T-H05: FpuStateHandle is scrubbed & explicitly quarantined on rollback.
+        let partial_fpu = make_test_fpu(&mut pmm, &mut fpu_buf_a.0);
         let partial_err = load_and_spawn_user_process(
             &mut pmm,
             &mut vmm,
@@ -1126,18 +1198,19 @@ mod tests {
                     heap_base: 0,
                     reserved: 0,
                 },
+                fpu_state: Some(partial_fpu),
             },
         )
         .unwrap_err();
         assert_eq!(partial_err.primary, LoadError::ThreadInitFailed);
+        assert!(partial_err.cleanup.extent_quarantined);
+        assert_eq!(partial_err.unresolved_extent_count, 1);
+        assert!(fpu_buf_a.0.iter().all(|&b| b == 0)); // scrubbed before reclaim!
         let aborted_pid = partial_err.process.expect("process was allocated");
         assert!(procs.discover_ready(aborted_pid).is_err());
         assert_eq!(sched.runnable_count().unwrap(), 0);
 
-        // Complete PMM conservation: every frame is either free, accounted allocated, or
-        // explicitly quarantined (never silently dropped or force-reclaimed).
-        // `vmm.destroy` retains the 6 mapped backing frames (1 PT_LOAD + 4 stack + 1 bootinfo)
-        // when still mapped/owned outside the destroy path rather than force-reclaiming them.
+        // Complete PMM conservation: 6 mapped frames remain allocated, 1 FPU frame quarantined.
         let after_partial = pmm.stats();
         assert_eq!(
             after_partial.free_frames
@@ -1147,9 +1220,13 @@ mod tests {
         );
         assert_eq!(
             after_partial.allocated_frames,
-            after_kernel.allocated_frames + 6
+            after_step1.allocated_frames + 6
         );
-        assert_eq!(after_partial.free_frames, after_kernel.free_frames - 6);
+        assert_eq!(
+            after_partial.quarantined_frames,
+            after_step1.quarantined_frames + 1
+        );
+        assert_eq!(after_partial.free_frames, after_step1.free_frames - 7);
 
         // 3. Deterministic post-allocation `vmm.destroy_preserving()` failure:
         //    First count exact `page_mut` calls needed for a load that reaches
@@ -1175,6 +1252,7 @@ mod tests {
                 unsafe { self.inner.page_mut(phys_addr) }
             }
         }
+        let count_fpu = make_test_fpu(&mut pmm, &mut fpu_buf_b.0);
         let mut counting_mem = CountingPhysMem {
             inner: &mut mem,
             mut_calls: Cell::new(0),
@@ -1214,6 +1292,7 @@ mod tests {
                     heap_base: 0,
                     reserved: 0,
                 },
+                fpu_state: Some(count_fpu),
             },
         )
         .unwrap_err();
@@ -1225,6 +1304,7 @@ mod tests {
         // Fail on the last `page_mut` call so AddressSpace creation, all 3 user extent
         // mappings, and `publish` succeed, `initialize_user_thread` fails, AND
         // `vmm.destroy_preserving()` itself fails during rollback!
+        let destroy_fpu = make_test_fpu(&mut pmm, &mut fpu_buf_c.0);
         let mut destroy_fail_mem = CountingPhysMem {
             inner: &mut mem,
             mut_calls: Cell::new(0),
@@ -1264,6 +1344,7 @@ mod tests {
                     heap_base: 0,
                     reserved: 0,
                 },
+                fpu_state: Some(destroy_fpu),
             },
         )
         .unwrap_err();
@@ -1286,6 +1367,7 @@ mod tests {
         assert!(after_destroy_fail.allocated_frames > before_destroy_fail.allocated_frames);
 
         // 4. Deterministic quarantined `FrameExtentHandle` retention on `VmmMapFailed`.
+        let map_fpu = make_test_fpu(&mut pmm, &mut fpu_buf_d.0);
         let mut fail_map_mem = CountingPhysMem {
             inner: &mut mem,
             mut_calls: Cell::new(0),
@@ -1325,16 +1407,22 @@ mod tests {
                     heap_base: 0,
                     reserved: 0,
                 },
+                fpu_state: Some(map_fpu),
             },
         )
         .unwrap_err();
         assert_eq!(compound_err.primary, LoadError::VmmMapFailed);
         assert!(compound_err.cleanup.extent_quarantined);
-        assert_eq!(compound_err.unresolved_extent_count, 1);
+        assert_eq!(compound_err.unresolved_extent_count, 2);
         assert!(matches!(
             compound_err.unresolved_extents[0],
             Some(UnresolvedExtent::Quarantined(ref h)) if h.frame_count() >= 1
         ));
+        assert!(matches!(
+            compound_err.unresolved_extents[1],
+            Some(UnresolvedExtent::Quarantined(ref h)) if h.frame_count() == 1
+        ));
+        assert!(fpu_buf_d.0.iter().all(|&b| b == 0)); // scrubbed before reclaim!
         assert_eq!(sched.runnable_count().unwrap(), 0);
         let after_compound = pmm.stats();
         assert_eq!(
@@ -1343,7 +1431,7 @@ mod tests {
                 + after_compound.quarantined_frames,
             after_kernel.total_admitted_frames
         );
-        // The uncertain extent is explicitly quarantined, never silently lost or force-reclaimed.
-        assert!(after_compound.quarantined_frames > after_destroy_fail.quarantined_frames);
+        // Both uncertain extents (mapped segment + FPU state) are explicitly quarantined.
+        assert!(after_compound.quarantined_frames >= after_destroy_fail.quarantined_frames + 2);
     }
 }

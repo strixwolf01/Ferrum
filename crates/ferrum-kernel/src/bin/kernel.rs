@@ -31,6 +31,7 @@
     target_feature = "sse4.2",
     target_feature = "avx",
     target_feature = "avx2",
+    target_feature = "avx512f",
 ))]
 compile_error!(
     "Ferrum Kernel crate currently forbids global x87/SSE/AVX target features until runtime dispatch and FP/SIMD state initialization are designed"
@@ -94,6 +95,122 @@ fn emit_info(msg: &[u8]) {
             let _ = (*core::ptr::addr_of!(EARLY_COM1)).write_record(&rec);
         }
     }
+}
+
+#[cfg(any(
+    feature = "test-wp10-user",
+    feature = "test-wp13-fpu",
+    not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+    ))
+))]
+fn emit_fpu_status(snap: &ferrum_kernel::arch::x86_64::fpu::FpuReadySnapshot) {
+    use ferrum_kernel::arch::x86_64::fpu::{DispatchTier, SaveMode};
+    let mode_s: &[u8] = match snap.save_mode {
+        SaveMode::None => b"None",
+        SaveMode::Fxsave => b"Fxsave",
+        SaveMode::Xsave => b"Xsave",
+        SaveMode::Xsaveopt => b"Xsaveopt",
+    };
+    let tier_s: &[u8] = match snap.enabled_tier {
+        DispatchTier::Baseline => b"Baseline",
+        DispatchTier::Sse2 => b"Sse2",
+        DispatchTier::Sse42 => b"Sse42",
+        DispatchTier::Avx2 => b"Avx2",
+    };
+    let mut msg = [0u8; 96];
+    let mut pos = 0usize;
+    let push = |buf: &mut [u8], pos: &mut usize, s: &[u8]| {
+        let n = s.len().min(buf.len().saturating_sub(*pos));
+        buf[*pos..*pos + n].copy_from_slice(&s[..n]);
+        *pos += n;
+    };
+    push(&mut msg, &mut pos, b"FpuReady mode=");
+    push(&mut msg, &mut pos, mode_s);
+    push(&mut msg, &mut pos, b" tier=");
+    push(&mut msg, &mut pos, tier_s);
+    push(&mut msg, &mut pos, b" xcr0=");
+    pos += format_u64_dec(snap.enabled_xcr0, &mut msg[pos..]);
+    push(&mut msg, &mut pos, b" sz=");
+    pos += format_u64_dec(snap.xsave_area_size as u64, &mut msg[pos..]);
+    push(&mut msg, &mut pos, b" amd=");
+    push(
+        &mut msg,
+        &mut pos,
+        if snap.needs_amd_fpu_ptr_clear {
+            b"1"
+        } else {
+            b"0"
+        },
+    );
+    push(&mut msg, &mut pos, b" avx=");
+    push(
+        &mut msg,
+        &mut pos,
+        if snap.has_avx_ready { b"1" } else { b"0" },
+    );
+    push(&mut msg, &mut pos, b" avx2=");
+    push(
+        &mut msg,
+        &mut pos,
+        if snap.has_avx2_ready { b"1" } else { b"0" },
+    );
+    emit_info(&msg[..pos]);
+}
+
+#[cfg(any(
+    feature = "test-wp10-user",
+    feature = "test-wp13-fpu",
+    not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+    ))
+))]
+fn allocate_user_fpu_state(
+    hhdm: u64,
+    adm: ferrum_kernel::arch::x86_64::fpu::UserAdmissionCaps,
+) -> ferrum_kernel::arch::x86_64::fpu::FpuStateHandle {
+    let ext = KERNEL_PMM
+        .with_allocator(|pmm| pmm.allocate_frames(1, 1))
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"fpu state alloc failed"));
+    ferrum_kernel::arch::x86_64::fpu::FpuStateHandle::from_extent(
+        ext,
+        hhdm,
+        adm.state_size,
+        adm.save_mode,
+        adm.enabled_xcr0,
+        adm.mxcsr_mask,
+    )
+    .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"fpu state init failed"))
 }
 
 fn emit_fatal_and_halt(event_id: u16, msg: &[u8]) -> ! {
@@ -182,9 +299,10 @@ mod user_runtime {
     /// Applies:
     /// 1. Destination `CR3` (User root when `Some(cr3)` after alignment check, else Kernel CR3
     ///    via `deactivate_to_kernel`, failing closed on any error).
-    /// 2. `TSS.rsp0` and `CpuLocal.current_kernel_rsp` (always updated, cleared to `0` when idle).
-    /// 3. `CpuLocal.current_thread_slot` / `current_thread_gen` (`u32::MAX`/`0` when idle).
-    /// 4. `ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp)`.
+    /// 2. Single shared eager FP/SIMD switch helper (`switch_fpu_state`, `WP-13 §8`).
+    /// 3. `TSS.rsp0` and `CpuLocal.current_kernel_rsp` (always updated, cleared to `0` when idle).
+    /// 4. `CpuLocal.current_thread_slot` / `current_thread_gen` (`u32::MAX`/`0` when idle).
+    /// 5. `ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp)`.
     ///
     /// # Safety
     /// Caller must ensure `IF=0`, no locks are held, and `plan` came directly from `SCHED`.
@@ -203,6 +321,15 @@ mod user_runtime {
                 }
             },
         }
+        // SAFETY: `IF=0`, all locks released, CR3 updated, captured class/pointers match `plan`.
+        unsafe {
+            ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                plan.prev_class,
+                plan.prev_fpu_ptr,
+                plan.next_class,
+                plan.next_fpu_ptr,
+            );
+        }
         set_runtime_tss_rsp0(plan.next_kernel_rsp);
         let local = cpu_local_mut();
         local.current_kernel_rsp = plan.next_kernel_rsp;
@@ -216,7 +343,7 @@ mod user_runtime {
                 local.current_thread_gen = 0;
             }
         }
-        // SAFETY: CR3, TSS.rsp0, and CpuLocal now match the destination Thread/idle context.
+        // SAFETY: CR3, FP/SIMD state, TSS.rsp0, and CpuLocal now match the destination context.
         unsafe {
             ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
         }
@@ -261,7 +388,7 @@ pub extern "C" fn ferrum_exception_dispatch(
     match classify_exception_mode(frame.cs, frame.vector, frame.error_code, recovered) {
         ExceptionDisposition::RecoverUserCopy => 1,
         ExceptionDisposition::TerminateUser { vector, error_code } => {
-            let mut msg = [0u8; 48];
+            let mut msg = [0u8; 72];
             let p = b"UserFaultContained vec=";
             msg[..p.len()].copy_from_slice(p);
             let mut pos = p.len();
@@ -270,10 +397,42 @@ pub extern "C" fn ferrum_exception_dispatch(
             msg[pos..pos + mid.len()].copy_from_slice(mid);
             pos += mid.len();
             pos += format_u64_dec(error_code, &mut msg[pos..]);
+            if vector == 19
+                && let Some(mxcsr) = ferrum_kernel::arch::x86_64::fpu::read_mxcsr_if_ready()
+            {
+                let m = b" mxcsr=";
+                msg[pos..pos + m.len()].copy_from_slice(m);
+                pos += m.len();
+                pos += format_u64_dec((mxcsr & 0x3F) as u64, &mut msg[pos..]);
+            }
             emit_info(&msg[..pos]);
-            if let Some((_, tid, _, _)) = user_runtime::current_caller_from_cpu_local() {
+            if let Some((dom, tid, pid, _)) = user_runtime::current_caller_from_cpu_local() {
+                // D5: Reuse authoritative Process/Domain/IPC/Completion/RecvRecovery teardown.
+                let caller = ferrum_kernel::syscall::SyscallCaller {
+                    domain: dom,
+                    thread: tid,
+                    process: pid,
+                    peer_domain: user_runtime::peer_domain(),
+                };
+                let mut sink = |s: &[u8]| emit_info(s);
+                let mut mgrs = ferrum_kernel::syscall::SyscallManagers {
+                    domains: &user_runtime::DOMAINS,
+                    revocation: &user_runtime::REVOCATION,
+                    coord: &user_runtime::COORD,
+                    ipc: &user_runtime::IPC,
+                    completions: &user_runtime::COMPLETIONS,
+                    recv_recovery: &user_runtime::RECV_RECOVERY,
+                    procs: &user_runtime::PROCS,
+                    threads: &user_runtime::THREADS,
+                    sched: &user_runtime::SCHED,
+                    wait_queues: &[],
+                    diag_sink: &mut sink,
+                };
+                // D5: Transition the faulting Running Thread to Exited (IF=0, never resumes)
+                // before invoking authoritative Process/Domain/IPC/Completion/RecvRecovery teardown.
                 let _ = user_runtime::THREADS.request_exit(tid, -1);
                 let _ = user_runtime::THREADS.finish_exit(tid);
+                ferrum_kernel::syscall::terminate_user_process(&caller, &mut mgrs, -1);
                 user_runtime::USER_EXIT_CODE.store((-1i32) as u64, Ordering::Release);
                 user_runtime::handoff_to_scheduler(ThreadState::Exited);
             }
@@ -620,13 +779,19 @@ pub extern "C" fn ferrum_irq_maybe_preempt(
     if !KERNEL_SCHEDULER.is_active() || !KERNEL_SCHEDULER.reschedule_pending() {
         return;
     }
-    match KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, true, ThreadState::Ready) {
-        Ok(Some((prev_rsp_ptr, next_rsp))) => {
+    match KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, true, ThreadState::Ready) {
+        Ok(Some(plan)) => {
             let _ = KERNEL_SCHEDULER.take_reschedule_pending();
-            // SAFETY: `IF=0`, no locks held (`check_may_schedule()` passed), and both contexts
-            // point to valid kernel stacks.
+            // SAFETY: `IF=0`, no locks held (`check_may_schedule()` passed), shared FP switch
+            // helper runs exactly once before GPR-only `ferrum_context_switch` (`D6`).
             unsafe {
-                ferrum_context_switch(prev_rsp_ptr, next_rsp);
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
+                ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
         }
         Ok(None) => {
@@ -678,12 +843,18 @@ extern "C" fn ferrum_thread_trampoline_rust(
         core::arch::asm!("cli", options(nomem, nostack));
     }
     let _ = KERNEL_SCHEDULER.request_current_exit(&KERNEL_THREADS, exit_code);
-    if let Ok(Some((prev_rsp_ptr, next_rsp))) =
-        KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Exited)
+    if let Ok(Some(plan)) =
+        KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, false, ThreadState::Exited)
     {
-        // SAFETY: `IF=0`, no locks held, switching away from exiting thread to next runnable or idle.
+        // SAFETY: `IF=0`, no locks held, shared FP switch helper runs before `ferrum_context_switch` (`D6`).
         unsafe {
-            ferrum_context_switch(prev_rsp_ptr, next_rsp);
+            ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                plan.prev_class,
+                plan.prev_fpu_ptr,
+                plan.next_class,
+                plan.next_fpu_ptr,
+            );
+            ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
         }
     }
     terminal_halt();
@@ -977,8 +1148,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         feature = "test-wp08-sched",
         feature = "test-wp09-ipc",
         feature = "test-wp10-user",
+        feature = "test-wp13-fpu",
     )))]
-    let wp11_staged_elf: Option<(u64, usize)> = {
+    let wp11_staged_elf: Option<(ferrum_kernel::pmm::FrameExtentHandle, usize)> = {
         use ferrum_kernel::boot::MAX_BOOT_MODULES;
         let mut found = None;
         for i in 0..MAX_BOOT_MODULES {
@@ -1008,12 +1180,12 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         unsafe {
             core::ptr::copy_nonoverlapping(src, dst, mod_len);
         }
-        Some((ext.start_phys(), mod_len))
+        Some((ext, mod_len))
     };
 
     // Stage `/boot/ring3-integration-test.elf` into a PMM-owned Usable RAM extent while Limine's
     // initial CR3 (which maps BootModule pages in HHDM) is still active.
-    #[cfg(feature = "test-wp10-user")]
+    #[cfg(any(feature = "test-wp10-user", feature = "test-wp13-fpu"))]
     let wp10_staged_elf: Option<(u64, usize)> = {
         use ferrum_kernel::boot::MAX_BOOT_MODULES;
         let mut found = None;
@@ -1575,9 +1747,15 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     );
                 }
                 WaitBlockResult::SwitchRequired { plan } => {
-                    // SAFETY: Disable IF across context_switch; scheduler unlocks before returning.
+                    // SAFETY: Disable IF across FP switch + context_switch; scheduler unlocks before returning.
                     unsafe {
                         core::arch::asm!("cli", options(nomem, nostack));
+                        ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                            plan.prev_class,
+                            plan.prev_fpu_ptr,
+                            plan.next_class,
+                            plan.next_fpu_ptr,
+                        );
                         ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
                         core::arch::asm!("sti", options(nomem, nostack));
                     }
@@ -1699,13 +1877,19 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             .enqueue_ready(&KERNEL_THREADS, tb)
             .expect("enqueue b");
 
-        // Trigger initial dispatch from idle bootstrap context (`IF=0` across `ferrum_context_switch`).
-        if let Ok(Some((prev_rsp_ptr, next_rsp))) =
-            KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Ready)
+        // Trigger initial dispatch from idle bootstrap context (`IF=0` across unified switch helper).
+        if let Ok(Some(plan)) =
+            KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, false, ThreadState::Ready)
         {
-            // SAFETY: Switching from idle/bootstrap stack into `ta`.
+            // SAFETY: Switching from idle/bootstrap stack into `ta` via shared FP helper (`D6`).
             unsafe {
-                ferrum_context_switch(prev_rsp_ptr, next_rsp);
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
+                ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
         }
 
@@ -1914,13 +2098,19 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             .enqueue_ready(&KERNEL_THREADS, tb)
             .expect("enq tb");
 
-        // Run both Kernel-executed Domain threads via real context switch.
-        if let Ok(Some((prev_ptr, next_rsp))) =
-            KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Ready)
+        // Run both Kernel-executed Domain threads via unified switch helper (`D6`).
+        if let Ok(Some(plan)) =
+            KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, false, ThreadState::Ready)
         {
             // SAFETY: switching from bootstrap/idle stack into `ta` (which chains to `tb` and returns).
             unsafe {
-                ferrum_context_switch(prev_ptr, next_rsp);
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
+                ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
         }
         if WP09_STEP.load(Ordering::Acquire) != 11 {
@@ -2063,8 +2253,14 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 return -1;
             };
             WP09_WAIT_EP.store(1, Ordering::Release);
-            // SAFETY: switching away from blocked thread back to idle/bootstrap.
+            // SAFETY: switching away from blocked thread back to idle/bootstrap via shared FP helper (`D6`).
             unsafe {
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
                 ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
             WP09_WAIT_EP.store(2, Ordering::Release);
@@ -2096,12 +2292,18 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         KERNEL_SCHEDULER
             .enqueue_ready(&KERNEL_THREADS, t_wait)
             .expect("enq wait thread");
-        if let Ok(Some((prev_ptr, next_rsp))) =
-            KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Ready)
+        if let Ok(Some(plan)) =
+            KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, false, ThreadState::Ready)
         {
-            // SAFETY: switch to t_wait, which blocks on Readable and switches back.
+            // SAFETY: switch to t_wait, which blocks on Readable and switches back (`D6`).
             unsafe {
-                ferrum_context_switch(prev_ptr, next_rsp);
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
+                ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
         }
         if WP09_WAIT_EP.load(Ordering::Acquire) != 1
@@ -2121,12 +2323,18 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 &KERNEL_SCHEDULER,
             )
             .expect("send wake");
-        if let Ok(Some((prev_ptr, next_rsp))) =
-            KERNEL_SCHEDULER.prepare_switch(&KERNEL_THREADS, false, ThreadState::Ready)
+        if let Ok(Some(plan)) =
+            KERNEL_SCHEDULER.prepare_switch_plan(&KERNEL_THREADS, false, ThreadState::Ready)
         {
-            // SAFETY: switch to woken t_wait, which completes and returns.
+            // SAFETY: switch to woken t_wait, which completes and returns (`D6`).
             unsafe {
-                ferrum_context_switch(prev_ptr, next_rsp);
+                ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
+                    plan.prev_class,
+                    plan.prev_fpu_ptr,
+                    plan.next_class,
+                    plan.next_fpu_ptr,
+                );
+                ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
             }
         }
         if WP09_WAIT_EP.load(Ordering::Acquire) != 2 {
@@ -2287,6 +2495,16 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, init_kstack_top).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 cpu local failed");
         }
+        let fpu_snap = ferrum_kernel::arch::x86_64::fpu::init_bsp_fpu()
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp10 fpu init failed"));
+        emit_fpu_status(&fpu_snap);
+        let adm = match ferrum_kernel::arch::x86_64::fpu::check_user_admission() {
+            Ok(a) => a,
+            Err(_) => {
+                emit_info(b"UserAdmissionDenied mode=None");
+                terminal_halt();
+            }
+        };
         let lstar = _syscall_entry as *const () as usize as u64;
         if enable_syscall_msrs(lstar).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp10 syscall msrs failed");
@@ -2345,6 +2563,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 heap_base: 0,
                 reserved: 0,
             };
+            let fpu_handle = allocate_user_fpu_state(hhdm, adm);
             let loaded = KERNEL_VMM
                 .with_vmm(|vmm| {
                     KERNEL_PMM.with_allocator(|pmm| {
@@ -2367,6 +2586,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                                 user_enter: _user_thread_enter as *const () as usize,
                                 priority: ThreadPriority::Normal,
                                 boot_info: placeholder_binfo,
+                                fpu_state: Some(fpu_handle),
                             },
                         )
                     })
@@ -2640,6 +2860,405 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         }
     }
 
+    // --- WP-13: Two-Thread XMM/YMM isolation (T-Q05) and #XM containment (T-Q06) ---
+    #[cfg(feature = "test-wp13-fpu")]
+    {
+        use ferrum_kernel::arch::x86_64::cpu::enable_syscall_msrs;
+        use ferrum_kernel::arch::x86_64::cpu_local::install_wp10_cpu_local;
+        use ferrum_kernel::arch::x86_64::gdt_tss::{KERNEL_TSS_SELECTOR, install_runtime_gdt};
+        use ferrum_kernel::boot::published_contract;
+        use ferrum_kernel::domain::DomainKind;
+        use ferrum_kernel::ipc::{EndpointAuth, IpcMessage};
+        use ferrum_kernel::loader::{LoadUserParams, load_and_spawn_user_process};
+        use ferrum_kernel::proc::ProcessState;
+        use ferrum_kernel::syscall::{
+            ABI_VERSION_1, UserBootInfo, pack_cap_token, pack_handle_token,
+        };
+        use ferrum_kernel::thread::{KernelStackDescriptor, ThreadPriority, ThreadState};
+
+        const FPU_KSTACK_SIZE: usize = 64 * 1024;
+        #[repr(align(16))]
+        struct FpuTestStacks([[u8; FPU_KSTACK_SIZE]; 3]);
+        static mut WP13_STACKS: FpuTestStacks = FpuTestStacks([[0u8; FPU_KSTACK_SIZE]; 3]);
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn wp13_tramp() -> ! {
+            core::arch::naked_asm!("mov rdi, r13", "call r12", "cli", "hlt",);
+        }
+
+        if install_runtime_gdt().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 gdt failed");
+        }
+        let init_top =
+            unsafe { (core::ptr::addr_of!(WP13_STACKS.0[0]) as usize + FPU_KSTACK_SIZE) as u64 };
+        if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, init_top).is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 cpu local failed");
+        }
+        let fpu_snap = ferrum_kernel::arch::x86_64::fpu::init_bsp_fpu()
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 fpu init failed"));
+        emit_fpu_status(&fpu_snap);
+        let adm = match ferrum_kernel::arch::x86_64::fpu::check_user_admission() {
+            Ok(a) => a,
+            Err(_) => {
+                emit_info(b"UserAdmissionDenied mode=None");
+                terminal_halt();
+            }
+        };
+        let lstar = _syscall_entry as *const () as usize as u64;
+        if enable_syscall_msrs(lstar).is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 syscall msrs failed");
+        }
+        if user_runtime::IPC.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 ipc init failed");
+        }
+        if user_runtime::SCHED.init().is_err() {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 sched init failed");
+        }
+        let peer_dom = user_runtime::DOMAINS
+            .create_domain(DomainKind::KernelWorker, None)
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 peer domain failed"));
+        user_runtime::PEER_DOM_SLOT.store(peer_dom.slot_idx() as u64, Ordering::Release);
+        user_runtime::PEER_DOM_GEN.store(peer_dom.generation() as u64, Ordering::Release);
+
+        let (staged_phys, staged_len) = wp10_staged_elf
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 module not staged"));
+        let contract = published_contract()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 no boot contract"));
+        let hhdm = contract
+            .hhdm_offset
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 no hhdm"));
+        let elf_bytes = unsafe {
+            core::slice::from_raw_parts((hhdm.saturating_add(staged_phys)) as *const u8, staged_len)
+        };
+        let mut accessor = HhdmPageAccessor {
+            hhdm_offset: hhdm,
+            phys_limit: contract.phys_addr_width.exclusive_limit(),
+        };
+
+        let spawn_mode = |idx: usize, flags: u32, tag: u64, accessor: &mut HhdmPageAccessor| {
+            let kb = unsafe { core::ptr::addr_of!(WP13_STACKS.0[idx]) as usize };
+            let kt = kb + FPU_KSTACK_SIZE;
+            let fpu_h = allocate_user_fpu_state(hhdm, adm);
+            let loaded = KERNEL_VMM
+                .with_vmm(|vmm| {
+                    KERNEL_PMM.with_allocator(|pmm| {
+                        load_and_spawn_user_process(
+                            pmm,
+                            vmm,
+                            accessor,
+                            &X86Tlb,
+                            &user_runtime::DOMAINS,
+                            &user_runtime::REVOCATION,
+                            &user_runtime::PROCS,
+                            &user_runtime::THREADS,
+                            &user_runtime::SCHED,
+                            LoadUserParams {
+                                service_tag: tag,
+                                elf_bytes,
+                                hhdm_offset: hhdm,
+                                kstack: KernelStackDescriptor {
+                                    bottom: kb,
+                                    top: kt,
+                                    backing: None,
+                                },
+                                trampoline: wp13_tramp,
+                                user_enter: _user_thread_enter as *const () as usize,
+                                priority: ThreadPriority::Normal,
+                                boot_info: UserBootInfo {
+                                    size: 64,
+                                    version: ABI_VERSION_1,
+                                    abi_version: ABI_VERSION_1,
+                                    flags,
+                                    diag_handle: 0,
+                                    diag_cap: 0,
+                                    ipc_ep_handle: 0,
+                                    ipc_ep_cap: 0,
+                                    heap_base: 0,
+                                    reserved: u64::from(adm.has_avx_ready),
+                                },
+                                fpu_state: Some(fpu_h),
+                            },
+                        )
+                    })
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 load failed"));
+            loaded
+        };
+
+        let write_binfo = |loaded: &ferrum_kernel::loader::LoadedUserProcess,
+                           binfo: UserBootInfo,
+                           accessor: &mut HhdmPageAccessor| {
+            let as_pin = KERNEL_VMM
+                .with_vmm(|vmm| vmm.pin_for_thread(&loaded.address_space))
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 pin failed"));
+            let phys = KERNEL_VMM
+                .with_vmm(|vmm| {
+                    vmm.translate_software(accessor, as_pin.root_phys(), loaded.boot_info_va)
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|p| p.phys_addr())
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 translate failed"));
+            unsafe {
+                core::ptr::write((hhdm.saturating_add(phys)) as *mut UserBootInfo, binfo);
+            }
+            let _ = KERNEL_VMM.with_vmm(|vmm| vmm.unpin_for_thread(as_pin));
+        };
+
+        let loaded_a = spawn_mode(0, 3, 0x1301, &mut accessor);
+        let pair_a = user_runtime::IPC
+            .create_channel_pair(
+                &user_runtime::DOMAINS,
+                &user_runtime::REVOCATION,
+                loaded_a.domain,
+                peer_dom,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 ch A failed"));
+        let peer_ta = user_runtime::THREADS
+            .allocate_thread(
+                &user_runtime::DOMAINS,
+                peer_dom,
+                None,
+                ThreadPriority::Normal,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 peer ta failed"));
+        write_binfo(
+            &loaded_a,
+            UserBootInfo {
+                size: 64,
+                version: ABI_VERSION_1,
+                abi_version: ABI_VERSION_1,
+                flags: 3,
+                diag_handle: 0,
+                diag_cap: 0,
+                ipc_ep_handle: pack_handle_token(pair_a.handle_a),
+                ipc_ep_cap: pack_cap_token(pair_a.cap_a),
+                heap_base: 0,
+                reserved: u64::from(adm.has_avx_ready),
+            },
+            &mut accessor,
+        );
+
+        let loaded_b = spawn_mode(1, 4, 0x1302, &mut accessor);
+        let pair_b = user_runtime::IPC
+            .create_channel_pair(
+                &user_runtime::DOMAINS,
+                &user_runtime::REVOCATION,
+                loaded_b.domain,
+                peer_dom,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 ch B failed"));
+        let peer_tb = user_runtime::THREADS
+            .allocate_thread(
+                &user_runtime::DOMAINS,
+                peer_dom,
+                None,
+                ThreadPriority::Normal,
+            )
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 peer tb failed"));
+        write_binfo(
+            &loaded_b,
+            UserBootInfo {
+                size: 64,
+                version: ABI_VERSION_1,
+                abi_version: ABI_VERSION_1,
+                flags: 4,
+                diag_handle: 0,
+                diag_cap: 0,
+                ipc_ep_handle: pack_handle_token(pair_b.handle_a),
+                ipc_ep_cap: pack_cap_token(pair_b.cap_a),
+                heap_base: 0,
+                reserved: u64::from(adm.has_avx_ready),
+            },
+            &mut accessor,
+        );
+
+        // Both A and B are now Runnable concurrently!
+        // Run A -> loads pattern A -> blocks on pair_a -> switches directly to B ->
+        // B loads distinct pattern B -> blocks on pair_b -> returns to Kernel idle.
+        user_runtime::ACTIVE.store(true, Ordering::Release);
+        let plan1 = user_runtime::SCHED
+            .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 plan1 failed"));
+        unsafe {
+            user_runtime::apply_switch_plan_and_switch(plan1);
+        }
+        if user_runtime::THREADS.thread_state(loaded_a.thread) != Ok(ThreadState::Blocked)
+            || user_runtime::THREADS.thread_state(loaded_b.thread) != Ok(ThreadState::Blocked)
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 threads did not both block");
+        }
+
+        // Wake A and B; both resume in turn, verify their XMM/YMM patterns bit-for-bit, and exit 101/102.
+        let wake_one = |ep: ferrum_kernel::ipc::EndpointId,
+                        hb: ferrum_kernel::cap::HandleToken,
+                        cb: ferrum_kernel::cap::CapToken,
+                        pt: ferrum_kernel::thread::ThreadId| {
+            let lease = user_runtime::DOMAINS
+                .lookup_lease(peer_dom, hb)
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 wake lease failed"));
+            let auth = EndpointAuth {
+                domain: peer_dom,
+                endpoint: ep,
+                handle: hb,
+                cap: cb,
+                lease: &lease,
+            };
+            let msg = IpcMessage::from_slice(1, 0, 1, b"go")
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 wake msg failed"));
+            if user_runtime::IPC
+                .send_async_waking(
+                    &user_runtime::DOMAINS,
+                    &user_runtime::REVOCATION,
+                    &auth,
+                    pt,
+                    msg,
+                    None,
+                    &user_runtime::THREADS,
+                    &user_runtime::SCHED,
+                )
+                .is_err()
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 wake send failed");
+            }
+            let _ = user_runtime::DOMAINS.release_lease(&user_runtime::REVOCATION, peer_dom, lease);
+        };
+        wake_one(pair_a.ep_b, pair_a.handle_b, pair_a.cap_b, peer_ta);
+        wake_one(pair_b.ep_b, pair_b.handle_b, pair_b.cap_b, peer_tb);
+        let plan2 = user_runtime::SCHED
+            .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 plan2 failed"));
+        unsafe {
+            user_runtime::apply_switch_plan_and_switch(plan2);
+        }
+        if user_runtime::THREADS.thread_state(loaded_a.thread) != Ok(ThreadState::Exited)
+            || user_runtime::THREADS.thread_state(loaded_b.thread) != Ok(ThreadState::Exited)
+            || user_runtime::THREADS.join(loaded_a.thread) != Ok(101)
+            || user_runtime::THREADS.join(loaded_b.thread) != Ok(102)
+        {
+            emit_fatal_and_halt(EVENT_STAGE, b"wp13 xmm/ymm isolation failed");
+        }
+        emit_info(b"Wp13TwoThreadIsolationOk");
+
+        // T-Q06: Deliberate Ring 3 `#XM` (vector 19) -> contained with FULL Process/Domain teardown (D5)!
+        let loaded_c = spawn_mode(2, 5, 0x1303, &mut accessor);
+        write_binfo(
+            &loaded_c,
+            UserBootInfo {
+                size: 64,
+                version: ABI_VERSION_1,
+                abi_version: ABI_VERSION_1,
+                flags: 5,
+                diag_handle: 0,
+                diag_cap: 0,
+                ipc_ep_handle: 0,
+                ipc_ep_cap: 0,
+                heap_base: 0,
+                reserved: u64::from(adm.has_avx_ready),
+            },
+            &mut accessor,
+        );
+        user_runtime::USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
+        user_runtime::PROC_SLOT.store(loaded_c.process.slot_idx() as u64, Ordering::Release);
+        user_runtime::PROC_GEN.store(loaded_c.process.generation() as u64, Ordering::Release);
+        user_runtime::ACTIVE.store(true, Ordering::Release);
+        let plan3 = user_runtime::SCHED
+            .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 plan3 failed"));
+        unsafe {
+            user_runtime::apply_switch_plan_and_switch(plan3);
+        }
+        let pstatus = user_runtime::PROCS
+            .exit_status(loaded_c.process)
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 proc status failed"));
+        let ts_c = user_runtime::THREADS.thread_state(loaded_c.thread);
+        let ec_c = user_runtime::USER_EXIT_CODE.load(Ordering::Acquire);
+        if ts_c != Ok(ThreadState::Exited)
+            || ec_c != (-1i32) as u64
+            || pstatus.state != ProcessState::Exited
+            || !pstatus.domains_reclaimed
+        {
+            let mut dm = [0u8; 96];
+            let p = b"wp13 #XM td ts_ok=";
+            dm[..p.len()].copy_from_slice(p);
+            let mut pos = p.len();
+            dm[pos] = if ts_c == Ok(ThreadState::Exited) {
+                b'1'
+            } else {
+                b'0'
+            };
+            pos += 1;
+            let p2 = b" ec=";
+            dm[pos..pos + p2.len()].copy_from_slice(p2);
+            pos += p2.len();
+            pos += format_u64_dec(ec_c, &mut dm[pos..]);
+            let p3 = b" ps=";
+            dm[pos..pos + p3.len()].copy_from_slice(p3);
+            pos += p3.len();
+            dm[pos] = match pstatus.state {
+                ProcessState::Exited => b'E',
+                ProcessState::Exiting => b'X',
+                ProcessState::Ready => b'R',
+                _ => b'?',
+            };
+            pos += 1;
+            let p4 = b" dr=";
+            dm[pos..pos + p4.len()].copy_from_slice(p4);
+            pos += p4.len();
+            dm[pos] = if pstatus.domains_reclaimed {
+                b'1'
+            } else {
+                b'0'
+            };
+            pos += 1;
+            emit_fatal_and_halt(EVENT_STAGE, &dm[..pos]);
+        }
+        emit_info(b"Wp13FaultTeardownOk");
+
+        // Exercise live Thread reclamation + FpuStateHandle scrub-on-free + PMM accounting
+        // for all 3 exited User Threads (`loaded_a`, `loaded_b`, `loaded_c`).
+        for tid in [loaded_a.thread, loaded_b.thread, loaded_c.thread] {
+            let rec = user_runtime::THREADS
+                .reclaim_exited(tid)
+                .unwrap_or_else(|_| {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 reclaim thread failed")
+                });
+            if let ferrum_kernel::thread::ThreadAddressSpace::User(pin) = rec.address_space {
+                let _ = KERNEL_VMM.with_vmm(|vmm| vmm.unpin_for_thread(pin));
+            }
+            let fh = rec.fpu_state.unwrap_or_else(|| {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 missing fpu on reclaim")
+            });
+            let fpu_ptr = fh.as_ptr();
+            let ext = fh.scrub_and_into_extent();
+            // Verify volatile zeroing cleared the entire state buffer before PMM return.
+            let scrubbed = unsafe {
+                core::slice::from_raw_parts(fpu_ptr, (ext.frame_count() as usize) * 4096)
+                    .iter()
+                    .all(|&b| b == 0)
+            };
+            if !scrubbed {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 fpu buffer not scrubbed");
+            }
+            let _ = KERNEL_PMM.with_allocator(|pmm| {
+                pmm.reclaim_or_quarantine(ext, ferrum_kernel::pmm::ReclamationEvidence::uncertain())
+            });
+        }
+        emit_info(b"Wp13ScrubReclaimOk");
+        emit_info(b"Wp13FpuVerified");
+    }
+
     // --- WP-11: Production Diagnostic Userspace Service automatic startup ---
     #[cfg(not(any(
         feature = "test-fault-ud2",
@@ -2658,6 +3277,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         feature = "test-wp08-sched",
         feature = "test-wp09-ipc",
         feature = "test-wp10-user",
+        feature = "test-wp13-fpu",
     )))]
     {
         use ferrum_kernel::arch::x86_64::cpu::enable_syscall_msrs;
@@ -2700,6 +3320,27 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         if install_wp10_cpu_local(KERNEL_TSS_SELECTOR, kstack_top as u64).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp11 cpu local failed");
         }
+        // WP-13: Initialize CPU FP/SIMD state and enforce central Ring 3 admission gate (D8)
+        // BEFORE allocating any Process, Domain, AddressSpace, Thread, or FpuStateHandle.
+        let fpu_snap = ferrum_kernel::arch::x86_64::fpu::init_bsp_fpu()
+            .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 fpu init failed"));
+        emit_fpu_status(&fpu_snap);
+        let adm = match ferrum_kernel::arch::x86_64::fpu::check_user_admission() {
+            Ok(a) => a,
+            Err(_) => {
+                // Reclaim/quarantine staged BootModule extent cleanly; stay Kernel-only.
+                if let Some((staged_ext, _)) = wp11_staged_elf {
+                    let _ = KERNEL_PMM.with_allocator(|pmm| {
+                        pmm.reclaim_or_quarantine(
+                            staged_ext,
+                            ferrum_kernel::pmm::ReclamationEvidence::uncertain(),
+                        )
+                    });
+                }
+                emit_info(b"UserAdmissionDenied mode=None");
+                terminal_halt();
+            }
+        };
         let lstar = _syscall_entry as *const () as usize as u64;
         if enable_syscall_msrs(lstar).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp11 syscall msrs failed");
@@ -2716,8 +3357,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         user_runtime::PEER_DOM_SLOT.store(peer_dom.slot_idx() as u64, Ordering::Release);
         user_runtime::PEER_DOM_GEN.store(peer_dom.generation() as u64, Ordering::Release);
 
-        let (staged_phys, staged_len) = wp11_staged_elf
+        let (staged_ext, staged_len) = wp11_staged_elf
             .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 module not staged"));
+        let staged_phys = staged_ext.start_phys();
         let contract = published_contract()
             .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp11 no boot contract"));
         let hhdm = contract
@@ -2743,6 +3385,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             heap_base: 0,
             reserved: 0,
         };
+        let fpu_handle = allocate_user_fpu_state(hhdm, adm);
         let loaded = KERNEL_VMM
             .with_vmm(|vmm| {
                 KERNEL_PMM.with_allocator(|pmm| {
@@ -2769,6 +3412,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                             user_enter: _user_thread_enter as *const () as usize,
                             priority: ThreadPriority::Normal,
                             boot_info: placeholder_binfo,
+                            fpu_state: Some(fpu_handle),
                         },
                     )
                 })

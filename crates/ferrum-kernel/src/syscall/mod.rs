@@ -34,7 +34,7 @@ pub use completion::{
 };
 pub use dispatch::{
     ExceptionDisposition, SyscallCaller, SyscallFlow, SyscallManagers, SyscallOutcome,
-    classify_exception_mode, dispatch_syscall,
+    classify_exception_mode, dispatch_syscall, terminate_user_process,
 };
 pub use entry::{ReturnPath, SyscallFrame, classify_return_path, sanitize_user_rflags};
 

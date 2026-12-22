@@ -102,6 +102,37 @@ pub enum ExceptionDisposition {
     FatalKernel,
 }
 
+/// Authoritative Process/Domain/IPC/Completion/RecvRecovery/Thread teardown helper
+/// shared by `SYS_PROC_EXIT` and exception-driven `TerminateUser` (`D5`).
+pub fn terminate_user_process(
+    caller: &SyscallCaller,
+    mgrs: &mut SyscallManagers<'_>,
+    exit_code: i32,
+) {
+    let _ = mgrs
+        .completions
+        .with_table(|t| t.begin_domain_teardown(caller.domain));
+    let (handles, n) = mgrs
+        .recv_recovery
+        .begin_drain_and_take_handles(caller.domain)
+        .unwrap_or(([None; super::completion::MAX_PENDING_RECV_DELIVERIES], 0));
+    close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &handles[..n]);
+    let _ = mgrs
+        .completions
+        .retry_pending_consumes(mgrs.ipc, Some(caller.domain));
+    let _ = mgrs.procs.exit_process_with_ipc(
+        mgrs.domains,
+        mgrs.threads,
+        mgrs.sched,
+        mgrs.revocation,
+        mgrs.wait_queues,
+        mgrs.ipc,
+        mgrs.coord,
+        caller.process,
+        exit_code,
+    );
+}
+
 /// Pure classifier used by `ferrum_exception_dispatch` and host tests.
 pub const fn classify_exception_mode(
     cs: u64,
@@ -157,29 +188,7 @@ pub fn dispatch_syscall(
         }
         SYS_PROC_EXIT => {
             let code = a0 as i32;
-            // Begin Domain teardown in completion & recv recovery tables so no new ops admit.
-            let _ = mgrs
-                .completions
-                .with_table(|t| t.begin_domain_teardown(caller.domain));
-            let (handles, n) = mgrs
-                .recv_recovery
-                .begin_drain_and_take_handles(caller.domain)
-                .unwrap_or(([None; super::completion::MAX_PENDING_RECV_DELIVERIES], 0));
-            close_reclaimed_handles(mgrs.domains, mgrs.revocation, caller.domain, &handles[..n]);
-            let _ = mgrs
-                .completions
-                .retry_pending_consumes(mgrs.ipc, Some(caller.domain));
-            let _ = mgrs.procs.exit_process_with_ipc(
-                mgrs.domains,
-                mgrs.threads,
-                mgrs.sched,
-                mgrs.revocation,
-                mgrs.wait_queues,
-                mgrs.ipc,
-                mgrs.coord,
-                caller.process,
-                code,
-            );
+            terminate_user_process(&caller, mgrs, code);
             SyscallOutcome {
                 value: 0,
                 err: ABI_OK,

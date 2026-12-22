@@ -44,6 +44,7 @@ FORBIDDEN_FEATURES = {
     "sse4.2",
     "avx",
     "avx2",
+    "avx512f",
 }
 # LLVM codegen-only features on rustc 1.100.1 for x86_64-unknown-none: not
 # reported by `rustc --print cfg` and not safely controllable via stable
@@ -302,6 +303,14 @@ def run_self_tests() -> int:
     expect_failure(
         "cfg with x87 enabled",
         lambda: validate_cfg(REQUIRED_CFG | {'target_feature="x87"'}),
+    )
+    expect_failure(
+        "cfg with avx512f enabled",
+        lambda: validate_cfg(REQUIRED_CFG | {'target_feature="avx512f"'}),
+    )
+    expect_failure(
+        "target-feature avx512f override",
+        lambda: validate_rustflags([*EXPECTED_RUSTFLAGS, "-Ctarget-feature=+avx512f"]),
     )
     return 0
 

@@ -24,8 +24,23 @@ use ferrum_rt::{
 };
 
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
+pub unsafe extern "C" fn _start(_boot_info_ptr: *const UserBootInfo) -> ! {
+    // D1: Capture the exact raw RSP delivered by IRETQ before any compiler prologue runs.
+    // System V AMD64 ABI requires `RSP % 16 == 8` at entry to an `extern "C"` function.
+    core::arch::naked_asm!(
+        "mov rsi, rsp",
+        "jmp {entry}",
+        entry = sym ring3_start,
+    );
+}
+
+extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) -> ! {
+    // D1: Verify raw IRETQ entry stack alignment strictly (`RSP % 16 == 8`).
+    if (entry_rsp & 0xF) != 8 {
+        sys_proc_exit(90);
+    }
     if boot_info_ptr.is_null() {
         sys_proc_exit(1);
     }
@@ -48,6 +63,102 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(0);
     }
 
+    // Mode 3: WP-13 User Thread A — writes distinct XMM (and YMM upper 128 when AVX active)
+    // pattern, blocks on IPC Readable, resumes after Thread B runs & syscalls, verifies pattern!
+    if boot.flags == 3 || boot.flags == 4 {
+        let is_a = boot.flags == 3;
+        let pat_lo: u64 = if is_a {
+            0xAAAA_5555_1234_5678
+        } else {
+            0xDEAD_BEEF_9988_7766
+        };
+        let pat_hi: u64 = if is_a {
+            0x1111_2222_3333_4444
+        } else {
+            0xFEDC_BA98_7654_3210
+        };
+        let has_avx = boot.reserved != 0;
+        #[repr(C, align(32))]
+        struct VecBuf([u64; 4]);
+        let src = VecBuf([pat_lo, pat_hi, pat_lo ^ 0xFFFF, pat_hi ^ 0xFFFF]);
+        let mut dst = VecBuf([0u64; 4]);
+
+        unsafe {
+            // Load XMM0 (and YMM0 when AVX is enabled in XCR0 by Kernel).
+            if has_avx {
+                core::arch::asm!(
+                    "vmovdqa ymm0, [{src}]",
+                    src = in(reg) src.0.as_ptr(),
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "movaps xmm0, [{src}]",
+                    src = in(reg) src.0.as_ptr(),
+                    options(nostack),
+                );
+            }
+        }
+        // Trigger SYSCALL round-trip and blocking context switch to the sibling User Thread!
+        if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x3333, 0) != Ok(1) {
+            sys_proc_exit(40);
+        }
+        unsafe {
+            if has_avx {
+                core::arch::asm!(
+                    "vmovdqa [{dst}], ymm0",
+                    dst = in(reg) dst.0.as_mut_ptr(),
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "movaps [{dst}], xmm0",
+                    dst = in(reg) dst.0.as_mut_ptr(),
+                    options(nostack),
+                );
+            }
+        }
+        if dst.0[0] != src.0[0] || dst.0[1] != src.0[1] {
+            sys_proc_exit(41);
+        }
+        if has_avx && (dst.0[2] != src.0[2] || dst.0[3] != src.0[3]) {
+            sys_proc_exit(42);
+        }
+        sys_thread_exit(if is_a { 101 } else { 102 });
+    }
+
+    // Mode 5: T-Q06 Ring 3 FP exception check + D5 teardown containment.
+    // On KVM/bare-metal silicon, `divss` with `MXCSR.ZM=0` raises `#XM` (vector 19).
+    // On QEMU TCG (known emulation limit: sets sticky `MXCSR.ZE=1` -> `0x1D84` without
+    // trapping `#XM`), verify `0x1D84` and execute `ud2` (`#UD`, vector 6) so real
+    // `TerminateUser` + full Process/Domain D5 teardown are still verified end-to-end.
+    if boot.flags == 5 {
+        let mxcsr: u32 = 0x1D80; // unmask ZE (bit 9 = 0 => 0x1F80 & ~(1<<9))
+        let one: u32 = 0x3F80_0000; // 1.0f32
+        let zero: u32 = 0;
+        let mut after_mxcsr: u32 = 0;
+        unsafe {
+            core::arch::asm!(
+                "ldmxcsr [{mx}]",
+                "movss xmm0, [{one}]",
+                "movss xmm1, [{zero}]",
+                "divss xmm0, xmm1",
+                "stmxcsr [{out}]",
+                mx = in(reg) &mxcsr,
+                one = in(reg) &one,
+                zero = in(reg) &zero,
+                out = in(reg) &mut after_mxcsr,
+                options(nostack),
+            );
+        }
+        if after_mxcsr != 0x1D84 {
+            sys_proc_exit(92);
+        }
+        unsafe {
+            core::arch::asm!("ud2", options(nostack, noreturn));
+        }
+    }
+
     // Mode 0: full Ring 3 syscall/UserCopy/IPC integration test ending in `SYS_THREAD_EXIT(42)`.
     // 1. Verify CPL=3 via `cs & 3 == 3`.
     let cs: u16;
@@ -58,7 +169,23 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         sys_proc_exit(3);
     }
 
-    // 2. Verify bump allocator.
+    // 2. Verify D1 aligned `movaps` stack operation (no `#GP(0)`) & bump allocator.
+    #[repr(C, align(16))]
+    struct Align16([u64; 2]);
+    let aligned_in = Align16([0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321]);
+    let mut aligned_out = Align16([0u64; 2]);
+    unsafe {
+        core::arch::asm!(
+            "movaps xmm0, [{src}]",
+            "movaps [{dst}], xmm0",
+            src = in(reg) aligned_in.0.as_ptr(),
+            dst = in(reg) aligned_out.0.as_mut_ptr(),
+            options(nostack),
+        );
+    }
+    if aligned_out.0 != aligned_in.0 {
+        sys_proc_exit(91);
+    }
     if bump_alloc(64, 16).is_none() {
         sys_proc_exit(4);
     }

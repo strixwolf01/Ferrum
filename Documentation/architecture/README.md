@@ -12,7 +12,7 @@ This directory contains the canonical architecture and design records for Ferrum
 - [Architecture Contract Baseline](docs/CONTRACTS/README.md)
 - [Kernel-core first-slice contract freeze](docs/CONTRACTS/FREEZE-01-kernel-core.md)
 - [First vertical-slice implementation plan](docs/IMPLEMENTATION-PLAN.md)
-- [WP-13 — CPU Capability Enablement Design (proposed; design only)](CPU-CAPABILITY-ENABLEMENT.md)
+- [WP-13 — CPU Capability Enablement (implemented; awaiting review and owner acceptance)](CPU-CAPABILITY-ENABLEMENT.md)
 - [Historical design archive](archive/README.md)
 
 ## Decision and contract status

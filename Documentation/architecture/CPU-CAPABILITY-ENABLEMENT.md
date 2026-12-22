@@ -1,14 +1,14 @@
 # WP-13 — CPU Capability Enablement Design
 
-**Work package:** `WP-13 — CPU Capability Enablement Design`
-**Status:** `PROPOSED — DESIGN ONLY (NOT ACCEPTED, NOT IMPLEMENTED)`
+**Work package:** `WP-13 — CPU Capability Enablement, FP/SIMD State Management, and Runtime Dispatch`
+**Status:** `IMPLEMENTED — AWAITING INDEPENDENT REVIEW AND OWNER ACCEPTANCE`
 **Date:** `2026-12-22`
-**Repository baseline audited:** `1cd14356a3cce372a94b1043c46531e4022e9a69` (branch `dev`; `main` unchanged at `d32d2feeafd7b194daceb6570b844ddf8a556ead`)
+**Implementation baseline:** `b38b22419e94f2c1b1c73f7030430314dc9f8f12` (branch `dev`; `main` unchanged at `d32d2feeafd7b194daceb6570b844ddf8a556ead`)
 **Prior design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (compiler-policy baseline `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f`, CI run `50789045269`; WP-11 deferred follow-ups added at `41f0d0720f3ec2db045cd32f813f87a23f9924d6`)
-**Package shape:** One integrated design package with one independent architecture review and one owner acceptance gate (no sub-WPs or split tracks).
+**Package shape:** One integrated work package with one independent review and one owner acceptance gate (no sub-WPs or split tracks).
 **Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **WP-13 scope notice:** This is a **design-only** work package (`PROPOSED — DESIGN ONLY`). It authorizes **zero** CPU-feature implementation, does **not** enable any global FP/SIMD target feature, does **not** remove, weaken, or bypass the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs`, does **not** introduce `target-cpu=native`, does **not** implement the MMX audit script, does **not** modify accepted WP-00–WP-12 code or WP-14 scope, and does **not** modify or freeze any architecture contract (`AC-01`–`AC-12`, `FREEZE-01`) or accepted ADR (`ADR-01`–`ADR-42`). Implementation requires a separate explicitly authorized mission after independent architecture review and owner acceptance.
+> **WP-13 implementation & contract-status notice:** The WP-13 implementation is recorded in [Section 18](#18-implementation-evidence-verification-and-od-1od-3-decision-brief) and awaits independent review and owner acceptance. The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. Proposed `ADR-43`, proposed `AC-06`/`AC-07` addenda, and `OD-1`–`OD-3` (including provisional `MAX_SUPPORTED_XSAVE_SIZE = 4096`) remain **unaccepted / owner-reserved**. Neither WP-14–WP-20 nor the deferred WP-11 follow-ups in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13) were implemented.
 
 ---
 
@@ -697,3 +697,63 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 4. **Rust target:** The built-in `x86_64-unknown-none` target is verified from the pinned Rust source tag `1.100.1` and blob `0afe7a0b68b0d8e85a7f38965da716040404eaf5`; no verbatim unstable JSON dump is required.
 5. **Comparative references:** LLVM MMX deprecation and FreeBSD/seL4 FPU notes are non-normative background only; exact upstream commit/source-cap research is not an implementation dependency.
 6. **Rust inline-assembly preflight:** The existing probe confirms the state-save/restore and XCR0 mnemonics, but not `FNINIT`/`LDMXCSR`/`STMXCSR`; compile-probe those three at the start of implementation before merging the CPU-init wrappers. This is an implementation preflight, not a design blocker. `VZEROUPPER` and explicit XMM/YMM clobber tests are needed only if the optional SIMD dispatch pilot is later pursued.
+
+---
+
+## 18. Implementation evidence, verification, and `OD-1`–`OD-3` decision brief
+
+> **Status:** `IMPLEMENTED — AWAITING INDEPENDENT REVIEW AND OWNER ACCEPTANCE`. Implementation authorization (`OD-4`) was granted by the owner's WP-13 implementation mission; `OD-1` (`ADR-43`), `OD-2` (`AC-06`/`AC-07` addenda), and `OD-3` (`MAX_SUPPORTED_XSAVE_SIZE`) remain **owner-reserved and unaccepted**.
+
+### 18.1 Rust-first implementation summary (zero non-Rust exception)
+
+- **No C code and no standalone `fpu_ops.S`:** All 10 architectural instructions (`fninit`, `ldmxcsr`, `stmxcsr`, `fxsave64`, `fxrstor64`, `xsave64`, `xsaveopt64`, `xrstor64`, `xgetbv`, `xsetbv`) were compile-probed on pinned `rustc 1.100.1` (`LLVM 23.1.5`) for `x86_64-unknown-none` and implemented as narrowly scoped `#[inline(never)]` `unsafe fn` `core::arch::asm!` wrappers inside `crates/ferrum-kernel/src/arch/x86_64/fpu.rs`.
+- **Forbidden instructions absent from Kernel:** Zero `FILD`, `EMMS`, `FINIT`, or `VZEROUPPER` instructions exist anywhere in linked Kernel ELFs.
+- **Global baseline preserved:** Crate-root guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact and now also forbids `avx512f`. No `target-cpu=native` or global SIMD flag was added.
+
+### 18.2 Pre-enablement hardening (`D1`–`D9`) and core components
+
+- **D1 (`process_loader.rs`, `thread/mod.rs`, `ring3_integration_test.rs`):** Fixed initial Ring 3 `user_rsp` to `DEFAULT_USER_STACK_BASE + DEFAULT_USER_STACK_PAGES * PAGE_SIZE - 8` (`RSP % 16 == 8`). `initialize_user_thread` enforces `(frame.user_rsp & 0xF) == 8`. Naked `_start` shim captures raw `IRETQ` `RSP` and verifies alignment; mode 0 executes an aligned `movaps` round-trip.
+- **D2 (`kernel.rs`, `scripts/check-rust-target.py`):** Added `avx512f` to the crate-root guard and `FORBIDDEN_FEATURES`, plus 2 self-tests (19 total).
+- **D3 (`.github/workflows/ci.yml`):** Both Debug and Release Kernel ELFs are built and validated with `check-kernel-elf.py` and `check-kernel-no-mmx.py`.
+- **D4 (`scripts/build-uefi-image.sh`, `.github/workflows/ci.yml`):** Explicit `USER_RUSTFLAGS` (`-C relocation-model=static -C no-redzone=yes`, no Kernel-only `code-model=kernel`), conflicting `RUSTFLAGS` env-var checks run before Kernel and Userspace builds, and artifact audits run on `kernel`, `diag-service`, and `ring3-integration-test`.
+- **D5 (`syscall/dispatch.rs`, `kernel.rs`):** Extracted `terminate_user_process` shared by `SYS_PROC_EXIT` and `TerminateUser`; `ferrum_exception_dispatch` transitions the faulting Thread (`request_exit` + `finish_exit`) at `IF=0` before calling `terminate_user_process` so `ProcessState::Exited` and `domains_reclaimed == true` complete deterministically.
+- **D6 (`sched/mod.rs`, `kernel.rs`):** Extended `SwitchPlan` with `prev_class`, `prev_fpu_ptr`, `next_class`, `next_fpu_ptr`. Both User-Thread (`apply_switch_plan_and_switch`) and Kernel-only (`ferrum_irq_maybe_preempt`, `ferrum_thread_trampoline_rust`, `test-wp08-sched`, `test-wp09-ipc`) switch paths invoke the single shared `fpu::switch_fpu_state` helper before GPR-only `ferrum_context_switch`.
+- **D7 (`cpu.rs`):** Added unit tests covering `PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, and `PagingNotActive`.
+- **D8 (`fpu.rs`, `process_loader.rs`, `thread/mod.rs`, `kernel.rs`):** Central `check_user_admission()` gate enforced before allocating any Process/Domain/AddressSpace/Thread/FPU resource and independently enforced inside `load_and_spawn_user_process` and `initialize_user_thread` (on `target_os = "none"`).
+- **D9 (`fpu.rs`):** Address-free AMD `FNINIT` restore preparation (`requires_amd_fninit_before_restore`) strictly gated on `AuthenticAMD` and missing `CPUID.80000008H:EBX[2]` (`XSaveErPtr`), invoked inside the single `restore_fpu_state_common` helper covering User Thread restore, clean-init restore, and `KernelFpuGuard` exit.
+- **Key `fpu.rs` remediations after internal pre-commit review:** `validate_post_xsetbv_size` checks `comp.ecx & 1 == 0`, `comp.size > 0`, `comp.offset >= 576`, `post_d0.ebx <= post_d0.ecx`, and 64 B alignment; `CR4.OSXSAVE` clear failure propagates via `?`; `read_mxcsr_if_ready` checks `(cr0 & (CR0_TS | CR0_EM)) == 0`; `FpuStateHandle` uses `checked_mul`/`checked_add`; `pushfq; pop` drops inaccurate `nomem`; `KernelFpuGuard::begin` calls `preempt_disable()` before validation and acquires `in_kernel_fpu` via `compare_exchange(0, 1, AcqRel, Relaxed)`; `publish_once` commits via `compare_exchange(0, 1, Release, Acquire)`; `process_loader.rs` scrubs and reclaims/quarantines `FpuStateHandle` on every failure path (`MAX_UNRESOLVED_EXTENTS = MAX_USER_LOAD_SEGMENTS + 3 = 7`); `test-wp13-fpu` exercises live `reclaim_exited` + `scrub_and_into_extent` (`Wp13ScrubReclaimOk`).
+
+### 18.3 Verification evidence
+
+- **Host checks (`rustc 1.100.1`, `LLVM 23.1.8`):**
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS** (0 warnings)
+  - `cargo test --workspace --locked`: **PASS (151/151)**: `ferrum-kernel` 148 unit + 1 integration; `ferrum-rt` 2 unit (`T-H01`, `T-H01b`, `T-H02`–`T-H12` all green)
+  - `python3 scripts/check-rust-target.py` & `--self-test`: **PASS** (19 self-tests)
+  - `python3 scripts/check-kernel-elf.py` (Debug & Release `kernel`): **PASS**
+  - `python3 scripts/check-kernel-no-mmx.py --self-test`: **PASS** (11 self-tests, incl. `PF_X` pre-symbol instruction rejection, prefixed SIMD/`fiadd` detection, `lock addq` unaffected)
+  - `python3 scripts/check-kernel-no-mmx.py --expected-llvm-major 23`: **PASS** on `debug/kernel` (10 allowlisted `asm_*` symbols), `release/kernel` (10), `release/diag-service` (0), `release/ring3-integration-test` (1 `ring3_start`).
+- **QEMU/OVMF 11.1.3 matrix (`ferrum-dev`, `LLVM 23.1.6`, `scripts/verify-qemu-runtime.py` exit 0):**
+  - All 18 WP-02–WP-12 scenarios + serial-unavailable: **PASS** (incl. `test-wp08-sched`, `test-wp09-ipc`, `test-wp10-user` with raw `RSP % 16 == 8` and `movaps`).
+  - `T-Q01 qemu64`: **PASS** (`FpuReady mode=Fxsave tier=Sse2 xcr0=0 sz=512 amd=1`, `Wp11ServiceVerified`).
+  - `T-Q02 Nehalem`: **PASS** (`FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512`, `Wp11ServiceVerified`).
+  - `T-Q03 Haswell`: **PASS** (`FpuReady mode=Xsaveopt tier=Avx2 xcr0=7 sz=832 amd=0 avx=1 avx2=1`, `Wp11ServiceVerified`).
+  - `T-Q04 Haswell,-xsave`: **PASS** (`FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512 avx=0 avx2=0`, `Wp11ServiceVerified`).
+  - `T-Q05/06 Haswell`: **PASS** (`Wp13TwoThreadIsolationOk` incl. upper `YMM[255:128]`, `Wp13FaultTeardownOk`, `Wp13ScrubReclaimOk`, `Wp13FpuVerified`).
+  - `T-Q05/06 qemu64`: **PASS** (`mode=Fxsave tier=Sse2 amd=1`, AMD `FNINIT` restore path, `Wp13FpuVerified`).
+  - `T-Q09 EPYC (AuthenticAMD, XSaveErPtr=0)`: **PASS** (`mode=Xsaveopt tier=Avx2 xcr0=7 sz=832 amd=1 avx=1 avx2=1`, `Wp13FpuVerified`).
+
+### 18.4 Known emulation and hardware-validation limitations
+
+- **`T-Q08` (`qemu64,-fxsr`) under OVMF UEFI:** Not runnable through OVMF; verified via `-d int` that OVMF itself enables `CR4.OSFXSR=1` and faults with `#UD` (`IP=0x0ebf32ec`) before Limine loads Ferrum. `SaveMode::None` (`CR0.TS=1`, `UserAdmissionDenied`) is verified by host unit tests `T-H01`, `T-H10`, and `T-H12`.
+- **Live `#XM` (vector 19) delivery under QEMU 11.1.3 TCG:** Verified via `stmxcsr` that `ldmxcsr(0x1D80)` + `divss 1.0, 0.0` updates sticky `MXCSR.ZE=1` (`0x1D84`) with `CR4.OSXMMEXCPT=1` and `ZM=0`, **without** QEMU TCG raising `#XM` (known TCG limitation). Mode 5 verifies `after_mxcsr == 0x1D84` and then raises `ud2` (`vec=6`) to exercise real Ring 3 `TerminateUser` + D5 teardown (`ProcessState::Exited`, `domains_reclaimed == true`). Real `#XM` trap delivery requires KVM or bare-metal silicon.
+- **Physical AMD silicon errata (`FNSTENV` leak check):** QEMU TCG exercises the `amd=1` `FNINIT` control flow on `qemu64` and `EPYC`, but physical AMD silicon validation remains a bare-metal item.
+- **Pre-existing `SYS_PROC_EXIT` note:** `test-wp13-fpu` verified `D5` full teardown on `TerminateUser`; `SYS_PROC_EXIT` itself invokes `terminate_user_process` while `caller.thread` is still `Running` (pre-existing WP-10 behavior, leaving `ProcessState::Exiting` during the syscall body).
+
+### 18.5 Consolidated `OD-1`–`OD-3` owner decision brief (unaccepted)
+
+| # | Proposal | Implementation evidence | Recommendation | Reversible? |
+|---|---|---|---|---|
+| **OD-1** | Accept `ADR-43` | Pure Rust `core::arch::asm!` wrappers passed Debug, Release ThinLTO, and `check-kernel-no-mmx.py` (0 leakage, 0 C/ASM exception) | **Recommend accept** — preserves baseline safety with zero non-Rust toolchain cost | Yes (localized to `fpu.rs` and `check-kernel-no-mmx.py`) |
+| **OD-2** | Authorize proposed `AC-06`/`AC-07` addenda | D1–D9 and T-Q01..T-Q09 confirm eager switching, D8 admission gate, D5 fault teardown, and `RSP % 16 == 8` alignment | **Recommend authorize** after independent review of WP-13 | Yes (no frozen contract modified yet) |
+| **OD-3** | Lock `MAX_SUPPORTED_XSAVE_SIZE` | `Haswell` and `EPYC` report `832` B (`XCR0=7`); `MAX_THREADS=32` -> 1 x 4 KiB frame/User Thread = `128 KiB` max; zero sub-page allocator complexity | **Recommend `4096` B** (`PAGE_SIZE`) for page-aligned PMM ownership and headroom | Yes (single constant in `fpu.rs`) |

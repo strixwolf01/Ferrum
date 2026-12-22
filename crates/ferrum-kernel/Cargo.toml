@@ -28,6 +28,7 @@ test-wp07-cap = ["kernel-image"]
 test-wp08-sched = ["kernel-image"]
 test-wp09-ipc = ["kernel-image"]
 test-wp10-user = ["kernel-image"]
+test-wp13-fpu = ["kernel-image"]
 
 [dependencies]
 limine = "=0.5.0"

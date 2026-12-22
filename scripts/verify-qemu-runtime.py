@@ -158,6 +158,7 @@ def run_qemu(
     label: str,
     timeout_s: float = 20.0,
     inject_nmi: bool = False,
+    cpu_model: str = "qemu64",
 ) -> tuple[str, tuple[int, int], tuple[int, int] | None]:
     with tempfile.TemporaryDirectory() as tmp:
         mon_sock = Path(tmp) / "hmp.sock"
@@ -166,7 +167,7 @@ def run_qemu(
             "-machine",
             "q35",
             "-cpu",
-            "qemu64",
+            cpu_model,
             "-m",
             "256M",
             "-drive",
@@ -468,6 +469,110 @@ def main() -> None:
     print(
         f"Serial-unavailable OK: RIP=0x{s_rip:016x} RSP=0x{s_rsp:016x} (EntryStack, cli;hlt;jmp signature) IF=0"
     )
+
+    # 4. WP-13 CPU capability, fallback, admission-gate, and two-Thread XMM/YMM matrix.
+    wp13_boot_matrix = [
+        (
+            "T-Q01 qemu64",
+            "qemu64",
+            "wp13-tq01-qemu64.log",
+            "[INFO] FpuReady mode=Fxsave tier=Sse2 xcr0=0 sz=512",
+            "[INFO] Wp11ServiceVerified",
+            [],
+        ),
+        (
+            "T-Q02 Nehalem",
+            "Nehalem",
+            "wp13-tq02-nehalem.log",
+            "[INFO] FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512",
+            "[INFO] Wp11ServiceVerified",
+            [],
+        ),
+        (
+            "T-Q03 Haswell",
+            "Haswell",
+            "wp13-tq03-haswell.log",
+            "[INFO] FpuReady mode=Xsaveopt tier=Avx2 xcr0=7",
+            "[INFO] Wp11ServiceVerified",
+            ["avx=1 avx2=1"],
+        ),
+        (
+            "T-Q04 Haswell,-xsave",
+            "Haswell,-xsave,-xsaveopt,-avx,-avx2,-fma,-f16c",
+            "wp13-tq04-no-xsave.log",
+            "[INFO] FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512",
+            "[INFO] Wp11ServiceVerified",
+            ["avx=0 avx2=0"],
+        ),
+    ]
+    print(
+        "NOTE: T-Q08 (qemu64,-fxsr) is not runnable under OVMF UEFI because OVMF itself "
+        "enables CR4.OSFXSR=1 and faults with #UD before Limine loads Ferrum. "
+        "SaveMode::None (CR0.TS=1, UserAdmissionDenied) is verified by host tests T-H01/T-H10/T-H12."
+    )
+    for label, cpu_model, fname, expected_fpu, wait_m, extra in wp13_boot_matrix:
+        flog = log_dir / fname
+        flog.unlink(missing_ok=True)
+        mtext, (m_rip, m_rsp), _ = run_qemu(
+            esp_normal,
+            ovmf,
+            flog,
+            wait_m,
+            syms_s,
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+            label,
+            cpu_model=cpu_model,
+        )
+        if expected_fpu not in mtext:
+            raise SystemExit(f"{label}: missing expected {expected_fpu!r} in:\n{mtext}")
+        for e in extra:
+            if e not in mtext:
+                raise SystemExit(f"{label}: missing expected {e!r} in:\n{mtext}")
+        if "SaveMode::None" in label:
+            if "wp11-diag-service-started" in mtext or "Wp11ServiceVerified" in mtext:
+                raise SystemExit(f"{label}: Ring 3 was admitted under SaveMode::None!\n{mtext}")
+        print(f"{label} OK: {expected_fpu} (RIP=0x{m_rip:016x} RSP=0x{m_rsp:016x})")
+
+    # 5. WP-13 T-Q05 (two-Thread XMM/YMM isolation), T-Q06 (#XM containment + D5 teardown),
+    #    and T-Q09 (AuthenticAMD with missing XSaveErPtr -> amd=1 + FNINIT restore path).
+    esp_fpu, syms_fpu = build_image("test-wp13-fpu")
+    for label, cpu_model, fname, expected_fpu in (
+        ("T-Q05/06 Haswell", "Haswell", "wp13-fpu-haswell.log", "mode=Xsaveopt tier=Avx2 xcr0=7"),
+        ("T-Q05/06 qemu64", "qemu64", "wp13-fpu-qemu64.log", "mode=Fxsave tier=Sse2 xcr0=0 sz=512"),
+        ("T-Q09 EPYC (AMD, no XSaveErPtr)", "EPYC", "wp13-tq09-epyc.log", "mode=Xsaveopt tier=Avx2 xcr0=7"),
+    ):
+        flog = log_dir / fname
+        flog.unlink(missing_ok=True)
+        ftext, (f_rip, f_rsp), _ = run_qemu(
+            esp_fpu,
+            ovmf,
+            flog,
+            "[INFO] Wp13FpuVerified",
+            syms_fpu,
+            "__entry_stack_bottom",
+            "__entry_stack_top",
+            label,
+            cpu_model=cpu_model,
+        )
+        for marker in (
+            expected_fpu,
+            "[INFO] Wp13TwoThreadIsolationOk",
+            "[INFO] Wp13FaultTeardownOk",
+            "[INFO] Wp13ScrubReclaimOk",
+            "[INFO] Wp13FpuVerified",
+        ):
+            if marker not in ftext:
+                raise SystemExit(f"{label}: missing marker {marker!r}:\n{ftext}")
+        if "[INFO] UserFaultContained vec=19 err=0" in ftext:
+            fault_note = "vec=19 (#XM)"
+        elif "[INFO] UserFaultContained vec=6 err=0" in ftext:
+            fault_note = "vec=6 (#UD; QEMU TCG sets MXCSR.ZE=1/0x1D84 without raising #XM)"
+        else:
+            raise SystemExit(f"{label}: missing UserFaultContained marker:\n{ftext}")
+        if "EPYC" in label and "amd=1" not in ftext:
+            raise SystemExit(f"{label}: expected amd=1 (AuthenticAMD, XSaveErPtr=0):\n{ftext}")
+        print(f"{label} OK: Wp13FpuVerified [{fault_note}] (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x})")
 
 
 if __name__ == "__main__":
