@@ -18,6 +18,7 @@
 - [P0 Contract Closure Review 04](../REVIEW-04.md)
 - [Kernel-Core Technical Feasibility Review 05](../REVIEW-05.md)
 - [First-Slice Kernel-Core Contract Freeze Review 06](../REVIEW-06.md)
+- [Hardware Access and Discovery Contract Consistency Review 07](../REVIEW-07-HARDWARE-CONTRACT-CONSISTENCY.md)
 
 ## Purpose
 
