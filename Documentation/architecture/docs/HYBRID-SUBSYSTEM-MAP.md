@@ -1,8 +1,8 @@
 # Ferrum Hybrid Architecture — Subsystem Responsibility Map
 
 **Status:** Architecture responsibility map; accepted boundaries plus explicitly marked open details.  
-**Normative inputs:** Accepted ADR-01–ADR-38 and the explicitly scoped frozen contracts.  
-**Decision effect:** Records the accepted responsibility decomposition, including ADR-32. It does not authorize implementation or settle details explicitly left open.
+**Normative inputs:** Accepted ADR-01–ADR-42 and the explicitly scoped frozen contracts.  
+**Decision effect:** Records the accepted responsibility decomposition, including ADR-32 and ADR-39–ADR-42. It does not authorize implementation or settle details explicitly left open.
 
 ## 1. How to read this map
 
@@ -67,15 +67,19 @@ The following architecture-level defaults are documented in [Hybrid Default Desi
 - Service Supervisor as health/recovery coordinator only, with no resource ownership, grant inheritance, or authority to declare hardware quiescent;
 - Userspace-first storage, filesystem, networking, graphics, input, and audio policy, with Kernel mechanisms kept narrow and resource-specific.
 
-The following remain genuinely open because they determine a security boundary, hardware-specific correctness, or a long-lived public interface:
+The following security-sensitive architecture choices are now accepted by ADR-39–ADR-42:
 
-1. **Grant-request principal:** which authenticated principal may request a grant for a distinct driver Execution Domain, and what narrow delegation Capability authorizes that request.
-2. **Driver trust chain:** package provenance, signature policy, loading, Secure Boot integration, revocation, and the formal kernel-mode admission authority/process.
-3. **Shared-device binding:** exact multi-driver/shared-function policy, arbitration, and isolation where one function must serve multiple clients.
-4. **Platform hardware contracts:** exact bus protocols, hotplug transport encoding, MMIO memory attributes/order, port-I/O exceptions, interrupt acknowledgement/masking, DMA/IOMMU requester isolation, reset, and hardware-specific quiescence evidence.
-5. **Public interfaces:** exact I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
-6. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
-7. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in POST-13-A; WP-13 and the shell stage are not authorized by this review.
+1. **Grant requester:** Device Management may request on behalf of a driver only through a bounded Kernel-issued Grant Request Delegation Capability; Kernel authorization remains independent.
+2. **Driver trust:** package provenance, boot trust, execution authorization, and Kernel-mode admission are separate; Kernel-mode remains exceptional and requires explicit security/architecture admission.
+3. **Shared binding:** one active driver binding per independently assignable function by default; independent sharing requires a device-class/platform proof of partitioning, arbitration, and isolation.
+4. **DMA isolation:** use the smallest platform-proven requester isolation unit; an IOMMU group is the default minimum boundary unless narrower isolation is demonstrated.
+
+The following remain open for narrower contracts or concrete consumers:
+5. **Platform hardware contracts:** bus protocols, hotplug transport encoding, MMIO attributes/order, port-I/O exceptions, interrupt acknowledgement/masking, IOMMU APIs/requester mapping, reset topology, and hardware-specific quiescence evidence.
+6. **Trust implementation:** package formats, algorithms, key enrollment/rotation, update and recovery protocol, and platform-specific verified-boot evidence.
+7. **Public interfaces:** I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
+8. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
+9. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in POST-13-A; WP-13 and the shell stage are not authorized by this review.
 
 The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
 
