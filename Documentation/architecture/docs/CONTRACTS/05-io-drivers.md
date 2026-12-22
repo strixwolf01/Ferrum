@@ -1,7 +1,7 @@
 # AC-05 — I/O and Driver Framework
 
 **Status:** Proposed contract.  
-**Architecture:** ADR-04, ADR-11, ADR-13, ADR-20, ADR-21, ADR-24, ADR-26.  
+**Architecture:** ADR-04, ADR-11, ADR-13, ADR-20, ADR-21, ADR-24, ADR-26, ADR-32, ADR-33, ADR-34, ADR-35; proposed companion contract AC-11.  
 **Owners:** I/O Manager for generic request mechanics; Device Subsystems for device semantics; Driver Framework for binding and lifecycle coordination.
 
 ## 1. Responsibility boundaries
@@ -15,10 +15,10 @@ It does not own filesystem, network, storage-volume, USB, GPU, audio, or other d
 Owns device-family meaning: operation types, validation, ordering requirements, device state, recovery policy, and interpretation of partial completion. It selects and coordinates the appropriate driver contract.
 
 ### Driver Framework
-Owns registration, binding, resource assignment, request handoff, completion reporting, cancellation coordination, failure reporting, and teardown. It does not erase differences between device families.
+Owns the common registration, contract negotiation, binding coordination, resource-grant lifecycle, request handoff, completion reporting, cancellation coordination, failure reporting, and teardown mechanics. It does not own device-family policy or erase differences between device families. Device Management owns Userspace matching and binding policy; the Kernel validates and enforces every privileged resource assignment and access grant.
 
 ### Driver
-Executes the assigned device-specific work with only explicitly granted resources and authority. User Mode is preferred when practical. Kernel Mode requires a documented hardware, latency, trust, or performance justification.
+Executes the assigned device-specific work with only explicitly granted resources and authority. User-mode execution is the default. Kernel-mode execution is an exception requiring documented technical justification and explicit review of the additional Kernel trust, failure, and maintenance impact. Both modes use the common Driver Framework contract.
 
 ## 2. Request identity and ownership
 
@@ -99,11 +99,11 @@ Version and feature negotiation occurs before requests are accepted. Unknown req
 
 ## 8. Driver isolation and authority
 
-User Mode Driver is the default when isolation is practical. A driver receives only the memory, interrupt/event, DMA mapping, register access, and device-control authority required for its assigned function.
+User-mode Driver is the default. Kernel-mode Driver admission requires a written technical justification and an explicit review of its additional Kernel trust, failure, and maintenance impact. A kernel-mode driver is not exempt from the common Driver Framework contract or Kernel-enforced authority checks.
 
-Kernel Mode Driver admission requires a written justification and a threat/lifecycle review. A kernel-mode driver is not trusted merely because it executes in Kernel Mode; it remains constrained by internal contracts and validation.
+Registration, discovery, matching, or binding does not itself grant hardware authority. The Kernel is the authoritative reference monitor for privileged hardware access. A driver receives only explicit, bounded grants for the resources and operations required by its assigned function. Where technically appropriate, a grant MAY permit controlled direct access (for example, mapping an authorized MMIO range) so repeated permitted operations do not require a Kernel transition each time. This is constrained delegation, not unrestricted device ownership. The Kernel need not mediate every individual operation after establishing such a grant.
 
-Interrupt delivery and DMA access are explicit grants. Untrusted DMA must be constrained by IOMMU or equivalent platform isolation before it is enabled.
+Interrupt configuration/delivery and DMA/bus-mastering/IOMMU access require explicit Kernel-authorized grants and lifecycle rules. Untrusted DMA MUST NOT be enabled unless IOMMU or equivalent platform isolation provides the required containment. Grant representation, exact MMIO/port-I/O interfaces, mapping attributes, interrupt delivery model, DMA mapping protocol, and revocation/quiescence protocol are specified only at the design boundary in [AC-11 — Hardware Access and Device Discovery](11-hardware-access-discovery.md); they are not frozen here.
 
 ## 9. Removal, crash, restart and reset
 
@@ -135,7 +135,10 @@ A crashed driver does not prove that the device stopped DMA. If hardware quiesce
 - **IO-006:** Completion is delivered through an owned queue/record, not an assumed callback.
 - **DRV-001:** Driver contract is minimal and version/feature negotiated.
 - **DRV-002:** Device-family semantics remain in Device Subsystems.
-- **DRV-003:** User Mode is preferred; Kernel Mode requires justification.
+- **DRV-003:** User-mode Driver is the default; Kernel-mode placement requires documented technical justification and explicit trust/failure review.
+- **DRV-006:** Discovery, registration, matching, and binding do not independently grant hardware authority.
+- **DRV-007:** Hardware access is explicitly granted and bounded by the Kernel; controlled direct access may be delegated without a Kernel transition per operation.
+- **DRV-008:** Interrupt and DMA/bus-mastering authority require explicit grants and safe teardown/quiescence.
 - **DRV-004:** Driver restart, device reset, and resource reclamation are independent.
 - **DRV-005:** Unknown DMA/device state prevents memory reuse.
 
@@ -150,4 +153,7 @@ A crashed driver does not prove that the device stopped DMA. If hardware quiesce
 - device removal with pending and in-flight requests;
 - restart without reset and reset with explicit authorization;
 - unsupported required feature fails bind;
-- IOMMU mapping teardown timeout quarantines affected memory.
+- IOMMU mapping teardown timeout quarantines affected memory;
+- discovery or binding without a hardware grant is denied;
+- direct MMIO access is confined to the granted range and rights (when such mapping support is implemented);
+- grant revocation with in-flight MMIO/interrupt/DMA activity does not reclaim resources before safe quiescence.
