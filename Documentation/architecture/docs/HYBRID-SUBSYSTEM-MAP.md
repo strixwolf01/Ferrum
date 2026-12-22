@@ -1,7 +1,7 @@
 # Ferrum Hybrid Architecture — Subsystem Responsibility Map
 
 **Status:** Architecture responsibility map; accepted boundaries plus explicitly marked open details.  
-**Normative inputs:** Accepted ADR-01–ADR-33 and the explicitly scoped frozen contracts.  
+**Normative inputs:** Accepted ADR-01–ADR-34 and the explicitly scoped frozen contracts.  
 **Decision effect:** Records the accepted responsibility decomposition, including ADR-32. It does not authorize implementation or settle details explicitly left open.
 
 ## 1. How to read this map
@@ -28,8 +28,8 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Capability / Security | Authority validation, rights/scope, revocation and security reference checks | Kernel-enforced mechanism; Handle is not authority | [Security](../../security/README.md), AC-01/07 | First-slice implementation exists |
 | IPC Core | Bounded inter-domain communication, completion and transfer mechanics | Kernel mechanism; not a universal I/O broker | [IPC](../../ipc/README.md), AC-04 | First-slice implementation exists |
 | I/O Manager | Generic request lifecycle, bounded queueing, completion and cancellation mechanics | Kernel; no device-family, filesystem, or network policy | [I/O Manager](../../io-manager/README.md), ADR-11/20/32, AC-05 | Accepted boundary; detailed contract deferred |
-| Device Subsystems | Device-family semantics and resource-specific operations | Kernel or Userspace according to reviewed driver placement; no universal Device Object | [Driver model](../../driver-model/README.md) | Accepted direction; details deferred |
-| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Kernel enforces hardware authority and safety; driver execution may be user or kernel mode | [Driver API](../../driver-api/README.md), ADR-04/21/32, AC-05 | Accepted responsibility boundary; detailed contract deferred |
+| Device Subsystems | Device-family semantics and resource-specific operations | Prefer isolated Userspace driver services; Kernel-mode placement is an exception requiring documented technical justification; no universal Device Object | [Driver model](../../driver-model/README.md), ADR-34 | Accepted default placement policy; per-family details deferred |
+| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Common contract across both modes; Userspace execution by default, Kernel-mode only by documented exception; Kernel enforces hardware authority and safety | [Driver API](../../driver-api/README.md), ADR-04/21/32/34, AC-05 | Accepted boundary and default placement policy; detailed contract deferred |
 | Service Supervisor | Service startup, health monitoring, failure reporting, and policy-driven recovery coordination | Separate Userspace coordination service; does not automatically own supervised resources or Capabilities | [Service model](../../services/README.md), ADR-16/32 | Accepted role; detailed protocol and recovery semantics deferred |
 | Device Management | Driver matching/selection policy, binding/unbinding coordination, and coordination with driver services using validated discovery results | Userspace policy service; enumeration mechanisms and privileged hardware operations remain Kernel-authorized | [Device management](../../device-management/README.md), ADR-32/33 | Accepted responsibility boundary; detailed protocol deferred |
 | Storage Management | Storage discovery, volume policy and coordination | Candidate Userspace service; device/driver mechanics remain below | [Filesystems and storage](../../filesystems/README.md) | Proposed decomposition |
@@ -48,7 +48,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 3. **IPC versus I/O:** IPC is inter-domain communication. I/O Manager is generic device-I/O request lifecycle machinery. Neither replaces the other.
 4. **Driver framework versus device semantics:** the common driver contract defines lifecycle and request mechanics; device-family protocols remain in their own subsystems.
 5. **Ownership versus dependency:** a service dependency does not make the dependent service the lifecycle owner of another resource.
-6. **Driver execution mode:** user-mode drivers are preferred when practical; kernel-mode drivers require a concrete technical justification. The detailed policy remains open.
+6. **Driver execution mode:** User-mode Driver is the default. Kernel-mode Driver is an exception requiring documented technical justification and explicit review of its additional trust and failure impact. Both modes use the common Driver Framework and remain subject to Kernel authorization. No device family is assigned an execution mode by this rule.
 7. **Resource identity:** identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
 8. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The required grant, quiescence, and revocation contracts remain to be designed and reviewed.
 
@@ -60,7 +60,8 @@ This map intentionally does not choose:
 - exact Device Management authority grants, matching/binding protocols, and binding state transitions;
 - Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership;
 - driver registration, discovery, binding, loading, isolation, and failure policy;
-- kernel-mode driver admission and trust requirements;
+- kernel-mode driver admission and trust requirements, including the required justification and review process;
+- per-family driver placement, isolation guarantees, IPC/API shape, and performance thresholds;
 - DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics;
 - interrupt delivery to user-mode drivers;
 - storage discovery, block request API, cache ownership, and filesystem service decomposition;
