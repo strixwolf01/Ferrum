@@ -53,21 +53,29 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 8. **Resource identity:** Device Identity is owner-scoped and generation-protected; each resource retains an independent identity owned by its resource-owning subsystem. Locator, identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
 9. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The grant lifecycle and generic quiescence proof obligation are established by ADR-36/ADR-37 and elaborated in proposed AC-12; concrete resource-specific stop, drain, and invalidation mechanisms remain to be designed and reviewed.
 
-## 4. Explicitly unresolved (decision-stage inputs)
+## 4. Proposed defaults and remaining owner decisions
 
-This map intentionally does not choose:
-- exact I/O Manager request representation or whether it is one subsystem or a small set of cooperating components;
-- exact bus/platform enumeration protocols, hotplug transport and event payloads, descriptor field schema/serialization, and concrete resource-description formats (collected in proposed AC-11; Device Identity ownership, generation semantics, immutable snapshots, and revision-gap recovery are established by ADR-38);
-- exact Device Management authority grants, matching/binding protocols, and binding state transitions;
-- Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership;
-- driver registration, discovery, binding, loading, isolation, and failure policy;
-- exact MMIO/port-I/O interfaces, allowed operation scope, mapping attributes, cacheability and ordering rules, and device/platform-specific revocation and quiescence mechanisms (design boundaries in proposed AC-11/AC-12; grant representation and generic revocation/quiescence obligations are established by ADR-36/ADR-37);
-- kernel-mode driver admission and trust requirements, including the required justification and review process;
-- per-family driver placement, isolation guarantees, IPC/API shape, and performance thresholds;
-- DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics (design boundary in proposed AC-11);
-- interrupt delivery to user-mode drivers (design boundary in proposed AC-11);
-- storage discovery, block request API, cache ownership, and filesystem service decomposition;
-- network device integration, protocol layering, socket/API compatibility, and packet ownership;
-- diagnostic shell execution context, console transport, command set, and authorization.
+The following architecture-level defaults are documented in [Hybrid Default Design Resolutions](HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md) and reviewed in [Review 11](REVIEW-11-HYBRID-OPEN-TOPICS.md). They are proposed directions, not accepted ADRs or frozen interfaces:
 
-These items are collected for later explicit decisions. They must not be inferred from this responsibility map.
+- producer-owned enumeration with Platform Layer context and bus-specific Kernel enumerators;
+- bounded, revisioned hotplug notifications treated as hints, with snapshot resynchronization after gaps;
+- a semantic binding lifecycle coordinated by Userspace Device Management and Driver Framework, with Kernel grants as an independent activation prerequisite;
+- one exclusive active binding per independently assignable device function by default; shared binding only under an explicit device-class contract;
+- Kernel-owned interrupt mechanics and bounded event/IPC notification to user-mode drivers, never Userspace execution in hard-IRQ context;
+- MMIO as the preferred controlled direct-access path; x86 port I/O mediated per operation by default;
+- untrusted DMA denied without verified IOMMU/equivalent containment;
+- Service Supervisor as health/recovery coordinator only, with no resource ownership, grant inheritance, or authority to declare hardware quiescent;
+- Userspace-first storage, filesystem, networking, graphics, input, and audio policy, with Kernel mechanisms kept narrow and resource-specific.
+
+The following remain genuinely open because they determine a security boundary, hardware-specific correctness, or a long-lived public interface:
+
+1. **Grant-request principal:** which authenticated principal may request a grant for a distinct driver Execution Domain, and what narrow delegation Capability authorizes that request.
+2. **Driver trust chain:** package provenance, signature policy, loading, Secure Boot integration, revocation, and the formal kernel-mode admission authority/process.
+3. **Shared-device binding:** exact multi-driver/shared-function policy, arbitration, and isolation where one function must serve multiple clients.
+4. **Platform hardware contracts:** exact bus protocols, hotplug transport encoding, MMIO memory attributes/order, port-I/O exceptions, interrupt acknowledgement/masking, DMA/IOMMU requester isolation, reset, and hardware-specific quiescence evidence.
+5. **Public interfaces:** exact I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
+6. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
+7. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in POST-13-A; WP-13 and the shell stage are not authorized by this review.
+
+The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
+
