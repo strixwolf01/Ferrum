@@ -1,7 +1,7 @@
 # AC-12 — Hardware Resource Grant Lifecycle
 
 **Status:** Proposed companion contract; not frozen and not an implementation specification.  
-**Architecture:** ADR-32 through ADR-37; companion to AC-03, AC-05, AC-06, AC-07, and AC-11.  
+**Architecture:** ADR-32 through ADR-42; companion to AC-03, AC-05, AC-06, AC-07, and AC-11.  
 **Owners:** Kernel authority/security mechanisms for grant authorization and enforcement; the resource-owning Kernel subsystem for resource state and quiescence evidence; Driver Framework and Device Subsystems for driver coordination and device-specific stop/recovery semantics; Userspace Device Management for binding and recovery policy.
 
 ## 1. Purpose
@@ -415,3 +415,24 @@ For a service that holds hardware grants, restart eligibility is conditional on 
 ### 14.4 No implicit recovery authority
 
 Neither Service Supervisor nor Device Management may force grant release, bypass a Kernel denial, transfer ownership after a crash, or clear quarantine based solely on a timeout or Userspace acknowledgement. Recovery is an explicit request; the resource-owning Kernel subsystem decides whether the evidence is sufficient.
+
+
+## 15. Accepted grant-request, trust, binding, and DMA boundaries
+
+### 15.1 Requester delegation — ADR-39
+
+Device Management is the policy requester for a selected driver subject only when it presents a bounded, Kernel-issued Grant Request Delegation Capability. The delegation authorizes a request, not hardware access. The Kernel independently authenticates the requester and validates the exact subject Execution Domain, target Device identity/generation, resource identity, rights, scope, and resource-owner constraints. Neither a binding decision nor a driver/supervisor acknowledgement substitutes for this authorization.
+
+### 15.2 Driver trust and admission — ADR-40
+
+Package provenance/integrity, boot trust, execution authorization, and Kernel-mode admission are separate. Signature validity alone is not safety or admission. Secure Boot/equivalent verification is consumed when available without becoming a universal boot prerequisite; unverified/unavailable states must remain distinguishable. Kernel-mode is exceptional under ADR-34 and requires documented technical justification plus explicit system security/architecture admission approval enforced by the Kernel. Trust revocation does not replace grant revocation or quiescence.
+
+### 15.3 Shared binding — ADR-41
+
+One active binding per independently assignable device function is the default. Multiple independent drivers require a device-class/platform contract proving partitioning, arbitration, separate grant scopes, buffer/queue/interrupt/DMA ownership, failure containment, and teardown. Multiple clients may instead share the selected driver's service interface. Software-visible queues or handles alone do not prove isolation.
+
+### 15.4 DMA isolation and reset — ADR-42
+
+DMA grants use the smallest platform-proven requester isolation unit. An IOMMU group or equivalent requester group is the default minimum unless narrower isolation is explicitly demonstrated. DMA remains denied without verified containment. The isolation unit, grant, and buffer lifetime must remain associated through device stop/drain, mapping removal, and IOMMU/IOTLB completion. Reset scope must be established by the relevant platform/device contract and must account for all affected requesters. Unknown state retains/quarantines resources and memory.
+
+These decisions do not define a grant IPC/API, package format, trust-store implementation, IOMMU API, requester-ID encoding, reset sequence, or hardware-specific quiescence mechanism. AC-12 remains Proposed and is not an implementation specification.
