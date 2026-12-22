@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Decision Register
 
 **Status:** Working register. Do not renumber decisions.  
-**Accepted:** ADR-01–ADR-35.  
+**Accepted:** ADR-01–ADR-38.  
 **Proposed, not accepted:** None in this register.
 
 ## Accepted decisions
@@ -124,13 +124,16 @@
 
 ### ADR-37 — Direct-access Revocation and Resource-specific Quiescence
 **Accepted.** Hardware-grant revocation separates (1) Kernel authority closure, which prevents subsequent mediated authority validation from succeeding, from (2) withdrawal of every direct-access path established by the grant. A revoked metadata state alone does not establish that MMIO mappings, port-I/O access, interrupt paths, or device-side DMA permissions are unusable. The resource/platform-owning Kernel subsystem must withdraw applicable paths and obtain the required architecture-specific completion evidence before declaring teardown complete. No universal direct-access revocation primitive is mandated; the concrete mechanism belongs to the applicable resource/platform contract. The initial single-core implementation may rely only on its explicitly documented single-core assumptions and must not imply SMP safety; SMP requires appropriate cross-CPU synchronization and translation-invalidation completion. Quiescence uses a common proof obligation with resource-specific evidence: each applicable resource contract identifies activities/references to stop, evidence sources, responsible owners, ordering, bounded waits, and quarantine behavior. The resource-owning Kernel subsystem makes the final quiescence determination; driver or Userspace acknowledgements alone cannot authorize reuse. Unknown or incomplete evidence means Quarantined, never Released. See AC-12 Sections 11.12–11.13.
+
+### ADR-38 — Owner-scoped Device Identity, Generation, and Discovery Snapshots
+**Accepted.** Device Identity is issued and owned by the Kernel subsystem or bus/platform enumerator responsible for discovering the Device Instance; identity is scoped to that producer and does not require a global Device Registry or universal Device Object. A Device Instance reference distinguishes its owner scope, owner-local identity, and generation. Device Locator is not Device Identity, and Device/resource identity, Handle, Capability, and Ownership remain distinct. A new incarnation receives a generation that cannot make an old reference valid again; generation must not wrap or be reused into validity, and an identity slot that cannot advance safely is retired. Each Resource retains its own identity under its resource-owning subsystem; Device-to-resource associations do not transfer ownership or authority. Discovery is published as immutable, versioned snapshots that distinguish Kernel-validated facts from untrusted or advisory source claims. Producer Snapshot Revision orders publications and detects missed/out-of-order notifications; it is distinct from Device Generation, and consumers with uncertain event history must resynchronize from a current snapshot. Discovery, matching, binding, and authorization remain separate; discovery descriptors grant no authority. Exact identity encoding, generation width, descriptor field schema, serialization, transport, compatibility policy, and physical-address exposure details remain open for narrower contracts. See proposed AC-11 Sections 3 and 13.
 ---
 
 ## Open design questions — pending detailed contracts
 
 - Process-to-Execution-Domain cardinality and lifecycle rules.
 - Handle representation, slot reuse, generations, and table ownership.
-- Resource identity/generation strategy per subsystem.
+- Non-device resource identity/generation formats and concrete resource-specific identity strategies.
 - Resource-specific delegation policy where a device class needs to deviate from the AC-12 default, plus concrete per-platform/per-device access-path withdrawal, stop/drain, and quiescence mechanisms under ADR-36/ADR-37.
 - Exact system-call set and calling convention.
 - IPC wire format, IDL, and endpoint scheduling.
@@ -139,7 +142,7 @@
 - Driver trust, loading, signing, kernel-mode admission criteria, and recovery policy.
 - Driver execution-mode isolation guarantees, IPC/API shape, performance thresholds, and per-family placement.
 - Device Management discovery/binding protocols, exact authority grants, and its interaction with bus-enumeration mechanisms.
-- Bus/platform enumeration protocols, hotplug event delivery, device identity/generation, and validated resource-description formats.
+- Bus/platform enumeration protocols, hotplug event transport/payloads, descriptor field schema/serialization, and validated resource-description formats; Device Identity ownership and generation semantics are established by ADR-38.
 - Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership.
 - Scheduler algorithm and priority policy.
 - Filesystem format and namespace design.
