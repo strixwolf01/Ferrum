@@ -1,7 +1,7 @@
 # Ferrum Hybrid Architecture — Subsystem Responsibility Map
 
 **Status:** Architecture responsibility map; accepted boundaries plus explicitly marked open details.  
-**Normative inputs:** Accepted ADR-01–ADR-34 and the explicitly scoped frozen contracts.  
+**Normative inputs:** Accepted ADR-01–ADR-35 and the explicitly scoped frozen contracts.  
 **Decision effect:** Records the accepted responsibility decomposition, including ADR-32. It does not authorize implementation or settle details explicitly left open.
 
 ## 1. How to read this map
@@ -49,8 +49,9 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 4. **Driver framework versus device semantics:** the common driver contract defines lifecycle and request mechanics; device-family protocols remain in their own subsystems.
 5. **Ownership versus dependency:** a service dependency does not make the dependent service the lifecycle owner of another resource.
 6. **Driver execution mode:** User-mode Driver is the default. Kernel-mode Driver is an exception requiring documented technical justification and explicit review of its additional trust and failure impact. Both modes use the common Driver Framework and remain subject to Kernel authorization. No device family is assigned an execution mode by this rule.
-7. **Resource identity:** identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
-8. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The required grant, quiescence, and revocation contracts remain to be designed and reviewed.
+7. **Controlled direct hardware access:** Kernel authorization is authoritative, but an approved driver may receive a bounded grant (such as an authorized MMIO mapping) for direct repeated operations without a syscall per register access. Discovery is not authority; direct access is constrained delegation, not unrestricted ownership. Resource assignment, interrupt configuration/delivery, DMA/bus-mastering, IOMMU mappings, and revocation/quiescence remain Kernel-enforced. Exact interfaces and device-specific rules remain open.
+8. **Resource identity:** identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
+9. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The required grant, quiescence, and revocation contracts remain to be designed and reviewed.
 
 ## 4. Explicitly unresolved (decision-stage inputs)
 
@@ -60,6 +61,7 @@ This map intentionally does not choose:
 - exact Device Management authority grants, matching/binding protocols, and binding state transitions;
 - Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership;
 - driver registration, discovery, binding, loading, isolation, and failure policy;
+- hardware-access grant representation, MMIO/port-I/O interfaces, allowed operation scope, mapping attributes, cacheability and ordering rules, and revocation/quiescence semantics;
 - kernel-mode driver admission and trust requirements, including the required justification and review process;
 - per-family driver placement, isolation guarantees, IPC/API shape, and performance thresholds;
 - DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics;
