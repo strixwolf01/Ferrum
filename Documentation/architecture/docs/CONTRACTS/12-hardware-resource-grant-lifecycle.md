@@ -336,15 +336,46 @@ If quiescence remains unprovable, quarantine may persist indefinitely. No generi
 
 Diagnostics use bounded metadata only: opaque grant/subject/target identities and generations, operation class, lifecycle transition, reason class, result, timestamp, and correlation identity. Raw register values, DMA payloads, user buffers, secrets, and arbitrary device data are excluded by default. Access to diagnostic records and retention are controlled by the relevant audit/service contract; AC-12 does not define a global logging service or wire format.
 
-## 12. Remaining high-impact architecture decisions
+### 11.12 Direct-access revocation boundary
 
-Only the following questions remain open because they materially affect hardware safety and cannot be resolved responsibly by a generic lifecycle contract:
+Revocation of direct access is a Kernel-enforced, two-part operation:
 
-1. **Direct-access revocation mechanism:** exact first-platform behavior for revoking MMIO/port-I/O access, including mapping withdrawal, architecture ordering, and the transition from the single-core design to SMP. This requires platform/architecture evidence and must not be guessed at the generic contract layer.
-2. **Resource-specific quiescence evidence:** exact stop/drain/acknowledgement/reset and DMA/IOMMU/interrupt completion rules for each resource class. These belong in narrower device/platform contracts and require hardware-specific validation.
+- **Authority closure:** the Kernel atomically closes admission for new mediated uses and marks the Capability/Grant as revoked for authority validation. This is the logical revocation point; it does not claim that previously established direct-access mechanisms are already withdrawn.
+- **Access-path withdrawal:** the owning Kernel subsystem must disable or remove every direct-access path established for the grant (including mappings or hardware-facing permissions), perform the architecture-required ordering and translation invalidation, and obtain completion evidence before the grant can advance to QuiescenceEstablished or Released.
 
-Grant representation is resolved at the architectural boundary by ADR-36 and Section 2.1; its internal binding/encoding remains an implementation detail for a later resource-specific design. The two remaining questions require cross-contract review and, where appropriate, additional ADRs.
+No universal MMIO/port-I/O revocation primitive is mandated. The resource/platform contract owns the concrete withdrawal mechanism and its completion evidence. For the initial single-core platform, the mechanism may rely on the explicitly documented single-core execution and interrupt assumptions; it MUST NOT be presented as SMP-safe by implication. Any SMP implementation must add the required cross-CPU admission synchronization, TLB shootdown/completion, and protection against concurrent use before claiming equivalent guarantees. If withdrawal or completion cannot be established, the grant and affected resource state remain Quarantined. A metadata-only Revoked flag is never sufficient for direct access.
 
+### 11.13 Resource-specific quiescence proof
+
+AC-12 defines a common quiescence proof obligation, not one universal device-stop procedure. Every resource-specific contract that can create or sustain access under a grant MUST identify:
+
+- the activities and references that must cease;
+- the subsystem responsible for initiating stop/drain and collecting evidence;
+- the authoritative completion evidence and its source;
+- required ordering and invalidation steps;
+- bounded wait/timeout behavior;
+- retained state and quarantine behavior when evidence is absent, contradictory, or times out.
+
+The resource-owning Kernel subsystem is accountable for the final quiescence determination and retained lifecycle record. Device Subsystems provide device-specific stop/drain/reset semantics; the memory and interrupt owners provide their respective mapping, TLB/IOTLB, DMA, and interrupt completion evidence under AC-03/AC-06 and the applicable platform contracts. A driver or Userspace policy service may provide acknowledgements or request recovery, but cannot independently declare Kernel-owned resources safe for reuse.
+
+Quiescence is established only when all evidence obligations relevant to that grant and target generation are satisfied. Irrelevant mechanisms need not be present; applicable mechanisms cannot be waived by a generic acknowledgement. If any applicable condition remains unknown, the result is Quarantined, not Released.
+
+## 12. Resource- and platform-specific refinement
+
+The architecture-level decisions for grant representation, direct-access revocation boundaries, and resource-specific quiescence proof are established by ADR-36, ADR-37, and Sections 2.1 and 11.12–11.13.
+
+The following details intentionally remain for narrower resource/platform contracts and implementation design; they are not additional unresolved generic AC-12 architecture questions:
+
+- exact MMIO mapping withdrawal and architecture ordering for each supported platform;
+- exact x86 port-I/O containment mechanism, if port I/O is admitted;
+- the concrete cross-CPU synchronization and TLB shootdown protocol when SMP is introduced;
+- interrupt-source masking, pending/in-flight drain, and acknowledgement details for each interrupt controller/device;
+- DMA stop, IOMMU unmapping, IOTLB completion, and device transaction-drain procedures for each DMA-capable device class;
+- device-family-specific stop/reset/recovery sequences and hardware acknowledgement semantics;
+- concrete evidence records, internal data structures, APIs, and timeout values.
+
+These refinements MUST preserve the architecture-level rules: authority closure is distinct from direct-path withdrawal; direct access is not considered revoked for teardown purposes until its access path is withdrawn; QuiescenceEstablished requires all applicable resource-specific evidence; unknown state remains Quarantined. They require cross-contract review and hardware/platform validation where applicable.
+ 
 ## 13. Status and authorization
 
 
