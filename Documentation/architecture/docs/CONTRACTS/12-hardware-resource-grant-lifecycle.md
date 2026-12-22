@@ -1,7 +1,7 @@
 # AC-12 — Hardware Resource Grant Lifecycle
 
 **Status:** Proposed companion contract; not frozen and not an implementation specification.  
-**Architecture:** ADR-32, ADR-33, ADR-34, ADR-35; companion to AC-03, AC-05, AC-06, AC-07, and AC-11.  
+**Architecture:** ADR-32 through ADR-37; companion to AC-03, AC-05, AC-06, AC-07, and AC-11.  
 **Owners:** Kernel authority/security mechanisms for grant authorization and enforcement; the resource-owning Kernel subsystem for resource state and quiescence evidence; Driver Framework and Device Subsystems for driver coordination and device-specific stop/recovery semantics; Userspace Device Management for binding and recovery policy.
 
 ## 1. Purpose
@@ -231,7 +231,7 @@ Interrupt-source authority and delivery remain Kernel-controlled. Vector allocat
 
 ### 8.5 AC-11 — discovery and hardware access
 
-AC-11 remains the companion contract for discovery facts, device identity/generation, resource descriptions, direct access, interrupt authority, and DMA/IOMMU boundaries. AC-12 elaborates only the grant lifecycle and must not silently decide the open representation or device-specific protocols listed by AC-11.
+AC-11 remains the companion contract for discovery facts, device identity/generation, resource descriptions, direct access, interrupt authority, and DMA/IOMMU boundaries. AC-12 elaborates the grant lifecycle and applies ADR-36/ADR-37 without closing AC-11's remaining discovery formats or device-specific protocols.
 
 ## 9. Proposed invariants
 
@@ -272,7 +272,7 @@ These are future verification requirements, not evidence that the mechanisms cur
 
 ## 11. Proposed default resolutions
 
-The following defaults are selected as the least-complex choices consistent with ADR-05/06/13/17/18/24, ADR-32–ADR-35, and AC-01/03/05/06/07/11. They are proposed contract resolutions, not frozen interfaces. Resource-specific contracts may refine them but MUST preserve the cross-contract invariants.
+The following defaults are selected as the least-complex choices consistent with ADR-05/06/13/17/18/24, ADR-32–ADR-37, and AC-01/03/05/06/07/11. They are proposed contract resolutions, not frozen interfaces. Resource-specific contracts may refine them but MUST preserve the cross-contract invariants.
 
 ### 11.1 Grant identity
 
@@ -384,5 +384,5 @@ These refinements MUST preserve the architecture-level rules: authority closure 
 - AC-03 and AC-06 remain frozen only within their recorded first-slice scope.
 - AC-05 remains Proposed.
 - AC-07 remains partially frozen only within its recorded scope.
-- AC-12 does not amend ADR-32–ADR-35 or any frozen contract.
+- AC-12 applies ADR-36 and ADR-37; it does not amend ADR-32–ADR-35 or any frozen contract.
 - AC-12 does not authorize implementation, hardware enablement, ABI stabilization, or a device-family execution-mode decision.
