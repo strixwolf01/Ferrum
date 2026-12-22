@@ -44,6 +44,7 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 | AC-08 | [Vertical Slice and Verification Matrix](08-vertical-slice-verification.md) | Acceptance and verification plan |
 | AC-09 | [P0 Contract Closure Decisions](09-p0-closure.md) | Decision record |
 | AC-10 | [Kernel-Core Technical Feasibility Review](10-kernel-core-feasibility.md) | Review record |
+| AC-11 | [Hardware Access and Device Discovery](11-hardware-access-discovery.md) | Proposed; design boundary only |
 
 ### Contract ownership
 
@@ -60,14 +61,15 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 | AC-08 | Architecture review and all affected contract owners |
 | AC-09 | Cross-subsystem contract owners |
 | AC-10 | Kernel architecture and subsystem contract owners |
+| AC-11 | Platform Layer, Kernel authority/security mechanisms, Device Management, Device Subsystems, and Driver Framework |
 
 ## Status vocabulary
 
-- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation.
+- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery, grants, direct access, interrupts, DMA, and revocation; it is not frozen.
 - **Proposed contract:** A concrete interpretation of accepted architecture, ready for technical review but not yet frozen.
 - **Deferred:** Intentionally outside the current implementation slice; not an implicit rejection.
 - **Experiment required:** The design depends on measurements or hardware behavior that must be validated.
-- **Frozen contract:** Scoped normative semantics approved for a named milestone. FREEZE-01 freezes only its stated first-slice Kernel-core subset; it does not freeze all of AC-05 or AC-07.
+- **Frozen contract:** Scoped normative semantics approved for a named milestone. FREEZE-01 freezes only its stated first-slice Kernel-core subset; it does not freeze all of AC-05, AC-07, or AC-11.
 
 ## Normative language
 
@@ -103,4 +105,4 @@ Every invariant receives a stable identifier and must map to:
 
 ## Explicit non-goals
 
-This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs.
+This baseline does not authorize implementation, define a public syscall ABI, choose exact numeric limits, mandate a global object/registry/quota/lifecycle manager, promise SMP support in the first slice, or define final filesystem, network, graphics, audio, or application APIs. AC-11 remains proposed and does not freeze the hardware access or discovery interfaces it discusses.
