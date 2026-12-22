@@ -1,7 +1,7 @@
 # AC-11 — Hardware Access and Device Discovery
 
 **Status:** Proposed technical contract; not frozen and not an implementation specification.  
-**Architecture:** ADR-23, ADR-32 through ADR-37; companion to AC-05, AC-06, and proposed AC-12.  
+**Architecture:** ADR-23, ADR-32 through ADR-38; companion to AC-05, AC-06, and proposed AC-12.  
 **Owners:** Platform Layer for enumeration mechanisms; Kernel security/authority mechanisms for grants and enforcement; Userspace Device Management for matching and binding policy; Device Subsystems and Driver Framework for device-specific operation and grant consumption.
 
 ## 1. Purpose and scope
@@ -49,20 +49,55 @@ The Device Subsystem owns device-family semantics and policy. The Driver execute
 
 ## 3. Discovery description and identity
 
-A discovery description is a validated statement of observed hardware facts, not an authority-bearing object.
+A discovery description is an immutable, versioned snapshot of observed hardware facts for one Device Instance. It is descriptive, not an authority-bearing object.
 
-The eventual representation is expected to distinguish, as applicable:
-- stable or platform-defined device identity;
-- instance/generation identity to distinguish removal and rediscovery;
-- parent/child topology relationships;
-- bus and function classification;
-- vendor/device/class identifiers where available;
-- resource descriptions (for example, register windows, interrupt resources, or DMA-related capabilities);
-- optional capabilities and constraints reported by firmware or the bus.
+#### 3.1 Device identity ownership
 
-The description MUST identify which fields are authoritative Kernel-validated facts and which are untrusted or advisory source data. Consumers MUST NOT treat a vendor identifier, class code, firmware property, or driver match as proof that an operation is safe.
+Device identity is owned and issued by the Kernel subsystem or bus/platform enumerator responsible for discovering that Device Instance. The identity is scoped to that producer; no mandatory global Device Registry, universal Device Object, or global identity allocator is introduced.
 
-A stale description MUST NOT be sufficient to obtain a grant for a removed or replaced device instance. The exact identity and generation scheme remains open.
+A Device Identity reference MUST unambiguously identify its issuing owner scope and its owner-local identity. A Device Instance reference additionally carries a generation that distinguishes one incarnation from a later incarnation at a reused locator or owner-local slot. The exact encoding and widths remain open.
+
+The following concepts MUST remain distinct:
+- **Device Locator:** a bus- or topology-specific location used to find hardware; it is not, by itself, a Device Identity.
+- **Device Identity:** the owner-scoped identity assigned to a discovered Device Instance.
+- **Device Generation:** the incarnation discriminator for that identity.
+- **Resource Identity:** an independently owned identity for a specific resource, issued and managed by the subsystem responsible for that resource.
+
+A Device Identity MUST NOT be treated as the identity of every resource associated with the Device. MMIO, interrupt, DMA, and other resources retain their own subsystem-owned identities and lifecycle. Associations from a Device Instance to its resources are descriptive relationships, not ownership transfer or authority.
+
+#### 3.2 Generation and stale-reference protection
+
+A new incarnation MUST receive a generation distinct from every prior incarnation represented by the same owner-local identity. Generation values MUST NOT wrap or be reused in a way that can make an old reference valid again; if safe advancement cannot be established, the affected identity slot or identity namespace must be retired rather than reused.
+
+Removal invalidates the removed Device Instance reference for new authorization. Rediscovery at the same locator does not revive the old generation. Any grant request or later authority validation MUST be checked against the current owner, identity, generation, resource identity, and lifecycle state under the applicable Kernel authority contract.
+
+A stale descriptor, Handle, locator, or Userspace record MUST NOT be sufficient to obtain or retain authority over a replacement Device Instance.
+
+#### 3.3 Discovery descriptor and trust classification
+
+A descriptor MUST identify its schema version, producer/owner scope, Device Identity and generation, snapshot revision, lifecycle state, topology relationships, available identification facts, and validated resource descriptions as applicable. It MAY carry vendor/device/class identifiers and other source-reported properties when available.
+
+The descriptor MUST distinguish:
+- **Kernel-validated facts:** facts checked by the responsible Kernel discovery mechanism, including applicable topology consistency, bounds, range arithmetic, and resource constraints.
+- **Untrusted or advisory source claims:** values reported by firmware, a bus, or the Device itself that have not been independently established as safety guarantees.
+
+Successful parsing or safe reading of a source claim does not make the claim trustworthy. Vendor identifiers, class codes, firmware properties, and reported capabilities MUST NOT be treated as proof of device behavior or authorization.
+
+The generic Userspace discovery view SHOULD omit raw physical addresses and platform-private details unless a separate reviewed contract establishes a concrete need and safe exposure policy. Device Management should receive the validated identification, resource type, size/constraints, and other matching facts it needs; access still requires explicit Kernel authorization.
+
+#### 3.4 Snapshot and change-notification semantics
+
+Published discovery descriptors MUST be immutable snapshots. A material change produces a new snapshot/revision rather than mutating a descriptor already observed by a consumer.
+
+Snapshot revision and Device Generation serve different purposes:
+- **Device Generation** distinguishes Device Instance incarnations and prevents stale-reference reuse.
+- **Producer Snapshot Revision** orders a producer's discovery-state publications and allows a consumer to detect missed or out-of-order change notifications.
+
+A producer MUST provide a way for an authorized consumer to obtain a current snapshot. If a consumer detects a revision gap, stale ordering, or otherwise uncertain event history, it MUST resynchronize from a current snapshot rather than infer the missing state. The exact transport, event format, revision width, and snapshot-query interface remain open.
+
+The discovery representation MUST remain versioned, but this decision does not freeze a serialization format, ABI, in-memory layout, or compatibility policy beyond the semantic requirements above.
+
+A discovery descriptor is never a Capability, grant, proof of binding, or proof that a hardware operation is safe. Discovery, matching, binding, and authorization remain separate as defined in Section 4.
 
 ## 4. Discovery, matching, binding, and authority are separate
 
@@ -175,11 +210,22 @@ If revocation or teardown cannot prove quiescence, the Kernel and owning subsyst
 - **HW-008:** Revocation and teardown do not permit resource reuse until relevant CPU, interrupt, and device/DMA quiescence is established.
 - **HW-009:** Stale device generations cannot obtain or retain authority over a replacement instance.
 - **HW-010:** Unknown hardware or reclamation state causes denial and/or quarantine, never optimistic reuse.
+- **HW-011:** Device Identity is owner-scoped; Device Generation distinguishes incarnations and MUST NOT be reused or wrapped into validity.
+- **HW-012:** Device Locator, Device Identity, Device Generation, Resource Identity, Handle, Capability, and Ownership remain distinct concepts.
+- **HW-013:** Discovery descriptors are immutable, versioned snapshots that distinguish Kernel-validated facts from untrusted source claims and grant no authority.
+- **HW-014:** Producer Snapshot Revision detects discovery-publication gaps and is distinct from Device Generation; uncertain event history requires snapshot resynchronization.
+- **HW-015:** Resource identities remain owned by their respective resource-owning subsystems; Device-to-resource associations do not transfer ownership or authority.
 
 ## 11. Required verification themes
 
 When implementation is separately authorized, tests should cover at minimum:
 - discovery descriptor malformed-range and invalid-topology rejection;
+- owner-scope separation prevents ambiguous Device Identity references across producers;
+- removal and rediscovery at the same locator cannot make an old generation valid again;
+- generation exhaustion or unsafe advancement retires the affected identity rather than wrapping into reuse;
+- published descriptors are immutable, and material changes produce new revisions;
+- a consumer detects a missing/out-of-order producer revision and resynchronizes from a current snapshot;
+- untrusted source claims cannot be promoted into Kernel-validated safety facts;
 - discovery/matching/binding without a grant cannot access hardware;
 - stale device generation cannot obtain a grant after removal/replacement;
 - grant scope and rights prevent access outside the assigned resource;
@@ -221,10 +267,10 @@ If a future device-specific proposal appears to conflict with a frozen AC-03, AC
 
 ADR-36 and ADR-37, elaborated by AC-12, establish the architecture-level grant representation, delegation default, revocation boundary, and common quiescence proof obligation. The following details remain open:
 
-- canonical device/resource identity and generation format;
-- discovery descriptor schema, trust labels, serialization, and Userspace delivery channel;
+- exact owner-scope and local-identity encoding, generation width/encoding, and resource-specific identity formats;
+- discovery descriptor field schema, serialization, compatibility policy, and Userspace delivery channel (the semantic trust, snapshot, and revision requirements are established above);
 - exact bus enumeration ownership split between Platform Layer and bus-specific Kernel mechanisms;
-- hotplug notification and event ordering;
+- hotplug notification transport, event payload format, and detailed event ordering (snapshot revision and resynchronization semantics are established above);
 - resource-specific Capability rights taxonomy and any justified delegation/expiry exception to AC-12 defaults;
 - concrete grant/revocation API and internal binding/record representation, without changing the accepted Capability-plus-lifecycle-record boundary;
 - exact MMIO mapping API, page granularity, cacheability, memory type, ordering, and register access rules;
