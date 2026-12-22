@@ -269,28 +269,84 @@ Any future implementation proposal must include tests for at least:
 
 These are future verification requirements, not evidence that the mechanisms currently exist.
 
-## 11. Open architecture decisions
+## 11. Proposed default resolutions
 
-The following remain intentionally undecided and require explicit architecture review or narrower resource-specific contracts:
+The following defaults are selected as the least-complex choices consistent with ADR-05/06/13/17/18/24, ADR-32–ADR-35, and AC-01/03/05/06/07/11. They are proposed contract resolutions, not frozen interfaces. Resource-specific contracts may refine them but MUST preserve the cross-contract invariants.
 
-1. Whether a Hardware Resource Grant is represented as a Capability, a Capability subtype, a resource-owned authorization record, or a composition.
-2. Canonical grant identity, generation, and stale-handle protection.
-3. Rights taxonomy and whether rights are hierarchical, composable, or resource-specific.
-4. Whether grants are immutable after activation or support constrained rights reduction/extension.
-5. Whether grants expire, require renewal, or are revoked only by explicit lifecycle events.
-6. Exact subject/target cardinality and whether one grant may cover multiple related resources.
-7. Whether any delegation is ever permitted, and if so, its constraints and revocation propagation.
-8. Revocation linearization point and concurrent-operation semantics.
-9. Exact separation between revocation completion, quiescence completion, and grant release in externally visible results.
-10. Which subsystem owns the durable grant record and recovery ledger for each resource class.
-11. Timeout, retry, reset, and terminal quarantine policy.
-12. Required quiescence evidence for MMIO, port I/O, interrupts, DMA/IOMMU, and device-specific queues.
-13. How direct mappings are revoked safely on the first single-core platform and how the contract evolves for SMP.
-14. Audit/diagnostic event format, retention, and privacy boundaries.
+### 11.1 Grant identity
 
-No choice among these alternatives is implied by this proposal.
+- The target is identified by the owning subsystem's typed resource identity and generation; AC-11 remains responsible for the device/resource identity contract.
+- A grant has a distinct opaque identity for lifecycle correlation. It is subsystem-local, not a global Resource ID.
+- Reusable internal slots require generation/staleness protection. A grant identity MUST NOT silently resolve to a different live grant after reuse.
+- Grant identity is never authority; authorization is validated independently under AC-01/AC-07.
 
-## 12. Status and authorization
+### 11.2 Rights model
+
+Rights are resource-specific. Common semantic categories from AC-01 (such as use, read, write, control, transfer, and derive) may be reused where meaningful, but AC-12 does not impose a universal bitmask or assume that similarly named rights have identical effects across resource classes. Each resource contract defines exact operations and effects.
+
+### 11.3 Mutability after activation
+
+An Active grant is immutable in subject, target generation, rights, and scope. No in-place rights extension or target substitution is permitted. A narrower authority is created through an explicitly authorized derivation where the resource contract supports it, or by revoking the old grant and issuing a new one. Any replacement must avoid an interval of unintended overlapping authority and must preserve AC-01 derivation/revocation semantics.
+
+### 11.4 Expiry and lifetime
+
+There is no default wall-clock expiry or lease-renewal protocol. Grants remain valid until an explicit lifecycle trigger requires revocation, such as unbind, removal, subject loss, policy revocation, or a safety event. A resource-specific contract MAY require bounded expiry when the threat model or hardware semantics justify it; expiry must use a defined monotonic time source and fail closed if expiry cannot be enforced. Expiry MUST NOT be used as a substitute for quiescence or release.
+
+### 11.5 Subject and target cardinality
+
+One grant is bound to exactly one subject execution identity and one typed target resource instance/generation. Its scope may describe multiple bounded subranges or operations within that single target when the resource contract requires it. A grant MUST NOT span unrelated devices or target generations. This limits blast radius and makes revocation/recovery ownership unambiguous.
+
+### 11.6 Delegation
+
+Delegation is denied by default. No implicit delegation or inheritance occurs. A resource contract MAY explicitly permit derivation only when the source authority has the corresponding AC-01 right and the derived authority is no broader in target, rights, scope, or lifetime. Move/transfer remains distinct from derivation and must follow AC-01's atomic transfer semantics. A driver restart or replacement never inherits a prior grant.
+
+### 11.7 Revocation serialization
+
+For mediated operations, revocation linearizes when the Kernel atomically changes the grant's authoritative state/epoch so that subsequent authority validation fails. Validation must occur close to each sensitive effect as required by AC-01. An effect whose commit linearized before revocation may stand; an effect attempting to commit after revocation linearizes MUST fail.
+
+This rule does not claim that direct mappings, interrupt routes, or device-side DMA permissions have already been withdrawn. Those paths require separate withdrawal and quiescence proof before release.
+
+### 11.8 Observable lifecycle results
+
+The contract distinguishes at least these semantic outcomes without assigning ABI numbers or structure layouts:
+
+- **Denied:** request did not create usable authority.
+- **Active:** grant is committed and usable within its defined scope.
+- **RevocationInitiated:** new mediated uses are denied and teardown has begun; quiescence is not implied.
+- **QuiescenceEstablished:** all resource-specific proof obligations have completed; this is not by itself a device-destruction result.
+- **Released:** grant bookkeeping and all grant-created access paths are reconciled; dependent resource reclamation may proceed only under its owning contract.
+- **Quarantined:** safety or reclamation could not be established; the grant/resource identity and required state remain retained.
+
+An API may report progress asynchronously, but it MUST NOT collapse RevocationInitiated, QuiescenceEstablished, and Released into one ambiguous success result.
+
+### 11.9 Lifecycle record ownership
+
+The resource-owning Kernel subsystem owns the authoritative grant lifecycle record, resource-specific state, quiescence evidence, and recovery ledger. The Capability Core owns authority validation and Capability lineage/revocation mechanics where applicable. The Driver Framework coordinates common driver lifecycle; Device Subsystems define stop/drain/reset semantics; Userspace Device Management owns policy. No global Grant Manager or mandatory global registry is introduced.
+
+This separation avoids duplicating resource truth in a generic manager while keeping authority enforcement centralized and resource semantics local.
+
+### 11.10 Timeout, retry, and terminal quarantine
+
+Each resource-specific wait and recovery attempt must be bounded. A timeout is an incomplete result, never permission to force release. Retries are explicit, idempotent where possible, and preserve the original grant/resource identity and all uncertain references. The resource-owning subsystem decides whether another safe recovery attempt is possible; Userspace policy may request or schedule recovery but cannot declare the resource safe.
+
+If quiescence remains unprovable, quarantine may persist indefinitely. No generic retry count, reset sequence, or automatic forced-release policy is imposed across device classes.
+
+### 11.11 Audit and diagnostics
+
+Diagnostics use bounded metadata only: opaque grant/subject/target identities and generations, operation class, lifecycle transition, reason class, result, timestamp, and correlation identity. Raw register values, DMA payloads, user buffers, secrets, and arbitrary device data are excluded by default. Access to diagnostic records and retention are controlled by the relevant audit/service contract; AC-12 does not define a global logging service or wire format.
+
+## 12. Remaining high-impact architecture decisions
+
+Only the following questions remain open because they materially affect authority representation or hardware safety and cannot be resolved responsibly by a generic lifecycle contract:
+
+1. **Grant representation:** whether the grant is directly a resource-scoped Capability, a Capability-backed reference to a resource-owned lifecycle record, or another composition. AC-01 already requires unforgeable Kernel-validated Capabilities for resource authority, but choosing the exact object/record relationship affects Capability Core and resource-subsystem boundaries. This requires explicit architecture review.
+2. **Direct-access revocation mechanism:** exact first-platform behavior for revoking MMIO/port-I/O access, including mapping withdrawal, architecture ordering, and the transition from the single-core design to SMP. This requires platform/architecture evidence and must not be guessed at the generic contract layer.
+3. **Resource-specific quiescence evidence:** exact stop/drain/acknowledgement/reset and DMA/IOMMU/interrupt completion rules for each resource class. These belong in narrower device/platform contracts and require hardware-specific validation.
+
+The defaults in Section 11 do not decide these three questions by implication. Any proposal that resolves them must include cross-contract review and, where required, an ADR.
+
+## 13. Status and authorization
+
 
 - AC-12 is **Proposed** and not frozen.
 - AC-11 remains **Proposed** and retains its own open discovery and hardware-access decisions.
