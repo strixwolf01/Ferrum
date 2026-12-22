@@ -281,3 +281,77 @@ ADR-36 and ADR-37, elaborated by AC-12, establish the architecture-level grant r
 - per-device-family exceptions and measured performance thresholds.
 
 These details require narrower device/platform contracts and, where they change an accepted trust or authority boundary, explicit architecture review before implementation. This document does not authorize implementation, freeze AC-05, or change the current first-slice scope.
+
+
+## 14. Proposed default resolutions for discovery and hardware-control integration
+
+The following defaults close recurring architecture-level gaps without selecting bus-specific protocols, public APIs, or hardware register semantics. They are proposed directions for review, not accepted ADRs or frozen contract text. A narrower platform/device contract may refine them only while preserving Sections 1–13 and the accepted ADRs.
+
+### 14.1 Enumeration ownership and publication
+
+- The Platform Layer owns firmware-derived platform topology and platform-wide discovery facts. A bus-specific Kernel enumerator owns discovery of instances on that bus and the owner scope for the Device Identities it issues.
+- Platform discovery and bus enumeration are cooperating producers, not a single universal enumerator. The Platform Layer supplies validated platform context; a bus enumerator interprets its own bus topology and publishes its own Device Instances.
+- Firmware tables and device-reported values are inputs, not authority. Each producer validates structural bounds, arithmetic, topology relationships, and resource constraints before publishing facts as Kernel-validated.
+- Enumeration is idempotent with respect to a currently observed instance. A locator is only a discovery key within its bus/topology context; it is never promoted into a cross-subsystem identity.
+- Device-to-resource associations are published as references to independently owned resources. The enumerator does not acquire lifecycle ownership of PMM, VMM, Interrupt Core, or DMA resources merely by discovering or describing them.
+- No global enumeration lock, registry, or universal Device Object is required. Cross-producer topology references must identify their owner scope and generation.
+
+### 14.2 Hotplug and discovery change delivery
+
+The default model is a producer-owned snapshot plus a bounded change-notification stream:
+
+1. Each discovery producer exposes an authorized way to obtain its current immutable snapshot and a bounded way to subscribe to change notifications.
+2. A notification identifies the producer instance and the revision at which the change became visible. It is a change hint, not an authority token and not a complete replacement for the snapshot.
+3. Notifications may be coalesced. The consumer must query the current snapshot when it needs authoritative state.
+4. The producer's revision is monotonic within one producer incarnation. If the producer restarts and its revision sequence is reinitialized, the new producer incarnation must be distinguishable from the previous one.
+5. The subscription/snapshot handshake must provide a revision watermark so that a consumer cannot silently miss a change between taking its initial snapshot and subscribing.
+6. Queues are bounded. Overflow, revision gaps, producer restart, or uncertain ordering marks the consumer view stale and requires full resynchronization; events are never silently treated as a durable event log.
+7. Device Management owns its cached policy view, not the Kernel's authoritative discovery state. A stale Userspace cache cannot authorize a binding or grant.
+
+Exact IPC endpoint shape, wire encoding, queue limits, and event names remain implementation-contract details.
+
+### 14.3 Binding coordination default
+
+The default binding flow is:
+
+`Unbound → CandidateSelected → Preparing → GrantPending → Active → Quiescing → Unbound`
+
+Exceptional outcomes are `Rejected`, `Failed`, and `Quarantined`. This is a semantic lifecycle, not a required enum or ABI.
+
+- Device Management owns driver matching, selection, desired binding policy, and policy-driven replacement.
+- Driver Framework owns common registration/contract negotiation and the mechanics of preparing, activating, quiescing, and detaching a binding.
+- Device Subsystems own device-specific compatibility, operation, reset, and recovery semantics.
+- The Kernel independently validates every grant and resource assignment. A successful match, prepared binding, or Userspace approval is never authority.
+- A binding becomes Active only after the required Kernel grants are committed and the Driver Framework has completed the required preparation.
+- The default is one exclusive active driver binding per independently assignable device function. Shared or multi-driver access is permitted only where a device-class contract explicitly defines safe partitioning, arbitration, and independent grant scopes. This is not a claim that every physical device has only one function.
+- Unbind and replacement follow AC-11/AC-12 revocation and quiescence. A new driver instance receives fresh authority; it never inherits the prior instance's grants.
+
+The exact actor permitted to submit a grant request on behalf of a selected driver remains an explicit security decision: every request must authenticate the requester, name the exact subject Execution Domain and target generation, and be independently authorized by the Kernel. Device Management policy alone is not sufficient. See the owner-review items in the companion design-resolution document.
+
+### 14.4 User-mode interrupt delivery default
+
+- The Kernel owns interrupt-source configuration, routing, masking, dispatch, and storm containment.
+- Hard interrupt context performs only bounded Kernel work. It does not invoke Userspace code, block, wait for a driver, or run device-family policy.
+- User-mode drivers receive bounded notifications through a Kernel-managed event/IPC mechanism after the interrupt has been safely acknowledged, masked, or otherwise placed into the device-specific state required by the interrupt contract.
+- Notifications may be coalesced and are hints that work may be pending. The driver must drain the device-specific completion/event state using its granted resources; one notification is not a promise of one device event.
+- A driver acknowledgement is not proof of interrupt-source quiescence. The Kernel retains final authority over masking, in-flight delivery, source reuse, and teardown.
+- Device-specific acknowledgement, level/edge semantics, moderation, and storm policy remain with the applicable interrupt-controller and device contracts.
+
+This selects a safe delivery direction, not a concrete interrupt ABI or controller protocol.
+
+### 14.5 MMIO and x86 port-I/O defaults
+
+- MMIO is the preferred direct-access mechanism when the device/platform contract supports it. The Kernel validates the resource range and mapping constraints and grants only the required resource scope. The generic discovery view does not expose raw physical addresses by default.
+- Mapping permissions, memory type/cacheability, ordering, access widths, and page-granularity exposure must be specified by the platform/device contract. A grant cannot promise finer isolation than the actual mapping mechanism provides; if page-granularity mapping exposes adjacent resources, the Kernel must reject the mapping or use a safer mediated path.
+- x86 port I/O is Kernel-mediated per operation by default. Direct Userspace port-I/O delegation is not part of the baseline and requires a separate x86-specific contract and explicit security review.
+- Neither MMIO nor port-I/O grants transfer resource ownership. Revocation follows ADR-37 and AC-12.
+
+### 14.6 DMA and bus mastering default
+
+- Untrusted DMA/bus mastering is denied unless the Kernel can establish and verify IOMMU or equivalent platform containment for the relevant device/function and memory.
+- A DMA grant is distinct from an MMIO grant and must bind the device identity/generation, isolation context, permitted buffers/ranges, direction, and lifetime.
+- DMA buffers remain pinned and accounted for while device access is possible. Teardown requires device-side stop/drain evidence plus IOMMU unmap and IOTLB completion where applicable.
+- If isolation, requester identity, device stop, or invalidation completion is uncertain, DMA remains denied and affected memory/resources remain quarantined.
+- Devices that cannot be isolated independently because the platform groups requesters must be treated as one isolation unit until a narrower platform contract proves safe separation.
+
+Exact IOMMU ownership, requester grouping, DMA API, cache-coherency protocol, reset behavior, and hardware evidence remain platform/device-specific and are not solved by this generic default.
