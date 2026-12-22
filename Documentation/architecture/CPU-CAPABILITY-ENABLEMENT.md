@@ -1,47 +1,123 @@
 # WP-13 — CPU Capability Enablement Design
 
-**Work package:** `WP-13 — CPU Capability Enablement Design`  
-**Status:** `PROPOSED — DESIGN ONLY (NOT ACCEPTED, NOT IMPLEMENTED)`  
-**Date:** `2026-12-21`  
-**Compiler-policy baseline:** `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f` (parent `31c1b72dc8e0735ec58498c66eb657dfd37b7fd6`, CI run `50789045269` passing)  
-**WP-13 design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (branch `dev`)  
+**Work package:** `WP-13 — CPU Capability Enablement Design`
+**Status:** `PROPOSED — DESIGN ONLY (NOT ACCEPTED, NOT IMPLEMENTED)`
+**Date:** `2026-12-22`
+**Repository baseline audited:** `1cd14356a3cce372a94b1043c46531e4022e9a69` (branch `dev`; `main` unchanged at `d32d2feeafd7b194daceb6570b844ddf8a556ead`)
+**Prior design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (compiler-policy baseline `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f`, CI run `50789045269`; WP-11 deferred follow-ups added at `41f0d0720f3ec2db045cd32f813f87a23f9924d6`)
+**Package shape:** One integrated design package with one independent architecture review and one owner acceptance gate (no sub-WPs or split tracks).
 **Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **WP-13 scope notice:** This is a design-only work package. It does not enable any global FP/SIMD target feature, remove or weaken the current crate-root compile-time guard, introduce `target-cpu=native`, modify accepted WP-10 implementation code, start or alter WP-11/WP-12, authorize implementation work, or freeze any new contract or ADR. WP-13 remains proposed until independent architecture review and explicit owner acceptance.
+> **WP-13 scope notice:** This is a **design-only** work package (`PROPOSED — DESIGN ONLY`). It authorizes **zero** CPU-feature implementation, does **not** enable any global FP/SIMD target feature, does **not** remove, weaken, or bypass the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs`, does **not** introduce `target-cpu=native`, does **not** implement the MMX audit script, does **not** modify accepted WP-00–WP-12 code or WP-14 scope, and does **not** modify or freeze any architecture contract (`AC-01`–`AC-12`, `FREEZE-01`) or accepted ADR (`ADR-01`–`ADR-42`). Implementation requires a separate explicitly authorized mission after independent architecture review and owner acceptance.
 
 ---
 
-## 1. Architectural goals and non-goals
+## 1. Architectural objectives, invariants, and non-goals
 
-### Goals
+### 1.1 Objectives
 
-- Establish a safe, verifiable design that lets Ferrum **maximize the use of supported x86_64 CPU capabilities** while guaranteeing that no feature-dependent instruction executes before:
-  1. the compiler is explicitly permitted to emit it for an isolated code region,
-  2. the running CPU advertises it via CPUID,
-  3. required control registers and extended-state configuration (`CR0`, `CR4`, `XCR0`, `MXCSR`) are initialized,
-  4. per-CPU readiness is published, and
-  5. per-Thread / per-execution-context state ownership and save/restore semantics are active.
-- Keep the distributable generic Kernel baseline safe for early boot and the documented minimum x86_64 baseline without relying on host-specific settings (`target-cpu=native`).
-- Provide a deterministic migration path off the current **temporary crate-wide global restriction** in `crates/ferrum-kernel/src/bin/kernel.rs`.
-- Define a reproducible evidence strategy for `mmx`, which is LLVM codegen-only on the pinned toolchain.
+Ferrum's long-term policy is to utilize supported x86_64 CPU capabilities safely while guaranteeing that **no feature-dependent instruction executes before all ten independent prerequisites hold**:
 
-### Non-goals
+1. **Compiler permission:** the compiler/assembler is explicitly permitted to emit the instruction for an isolated code region (never silently via global flags or `target-cpu=native`).
+2. **Hardware support:** the running CPU advertises the feature via `CPUID` (never inferred from the build host or `cfg(target_feature = ...)`).
+3. **Control-register readiness:** required architectural control registers (`CR0`, `CR4`) are configured and read back.
+4. **Extended-state readiness:** `XCR0` (when `XSAVE` is enabled), `MXCSR`, and `MXCSR_MASK` are validated and initialized.
+5. **Per-CPU publication:** readiness metadata and state descriptors are published on the owning CPU with documented memory ordering (`Release`/`Acquire`).
+6. **Per-Thread ownership and isolation:** every Thread permitted to execute FP/SIMD instructions owns an aligned, deterministically initialized state buffer with complete allocation rollback and zero-on-free reclamation.
+7. **Context-switch correctness:** outgoing/incoming FP/SIMD state is eagerly saved and restored across every preemptive and cooperative switch.
+8. **Exception and interrupt safety:** `#UD`, `#NM`, `#MF`, `#XM`, HardIRQ, `NMI` (`IST2`), `#DF` (`IST1`), `#MC` (`IST3`), and panic/fatal paths behave deterministically without assuming unowned state.
+9. **Runtime dispatch eligibility:** dispatch slots select an optimized tier only after prerequisites 1–8 are verified.
+10. **Verified baseline fallback:** if any prerequisite is absent, unsupported, oversized, or fails initialization, execution remains on a functionally equivalent lower tier (ultimately `Baseline`).
 
-- Implementing CPU feature discovery, `XSAVE`/`FXSAVE` state buffers, or runtime dispatch in this review.
-- Enabling global `x87`, `SSE*`, `AVX*`, or `AVX-512` target features in `.cargo/config.toml`.
-- Claiming that `mmx` is disabled merely because `rustc --print cfg` omits it.
-- Treating `AVX-512` as a current implementation requirement (it is analyzed for future compatibility only).
-- Reopening accepted WP-10 design/implementation; changing the WP-11/WP-12 delivery path; or implementing CPU capability enablement as part of this design package.
+### 1.2 Alignment with existing invariant IDs
+
+WP-13 introduces **no** conflicting invariant IDs. Requirements map to existing identifiers from accepted contracts:
+
+- **`AC-06` (`06-boot-platform-scheduler.md`):** `BOOT-001`, `BOOT-002`, `IRQ-001`, `SCHED-001`, `SCHED-002`, `SCHED-003`.
+- **`AC-07` (`07-userspace-abi-security.md`):** `ABI-001`, `ABI-002`, `ABI-003`, `SEC-001`, `SEC-002`, `REC-001`, `REC-002`, `RES-001`.
+- **`AC-02` (`02-process-execution.md`):** `PROC-003`, `PROC-004`, `PROC-005` (non-DMA), `DOM-002`.
+- **`AC-03` (`03-memory.md`):** `MEM-005`, `MEM-007` (non-DMA).
+- **`AC-09` (`09-p0-closure.md`):** `SYS-001`, `SYS-002`, `SYS-003`.
+- **WP-06 / WP-08 / WP-10 design invariants:** `WP06-01`–`WP06-12`, `WP08-04`, `WP08-06`, `WP08-08`, `WP10-01`–`WP10-04`.
+
+### 1.3 Non-goals and strict exclusions
+
+- Implementing CPUID discovery, `CR0`/`CR4`/`XCR0` initialization, `XSAVE`/`FXSAVE` buffers, runtime dispatch, or `scripts/check-kernel-no-mmx.py` in WP-13.
+- Enabling global `x87`, `MMX`, `SSE*`, `AVX*`, or `AVX-512` target features or `target-cpu=native` in `.cargo/config.toml`.
+- Removing, weakening, or bypassing the crate-root guard in `crates/ferrum-kernel/src/bin/kernel.rs`.
+- Treating `AVX-512` as a current implementation requirement (analyzed for future compatibility only).
+- Claiming `mmx` is disabled solely because `rustc --print cfg` omits it.
+- Replacing Ferrum's Rust-first Kernel with a mixed-language C/Assembly architecture.
+- Modifying accepted WP-00–WP-12 behavior, WP-14 scope (`Documentation/changes/WP-14-DESIGN.md`), frozen contracts, or accepted ADRs (`ADR-01`–`ADR-42`).
+- Implementing the two unrelated WP-11 review follow-ups tracked in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13).
+
+### 1.4 Relationship to WP-14
+
+`Documentation/changes/WP-14-DESIGN.md` (§3) explicitly states that WP-13 remains separate and deferred. WP-14 may perform only the narrow runtime checks strictly required for APIC/TSC platform readiness; it **must not** lift the global FP/SIMD compile-time guard, enable global target features, implement `XSAVE`/FP/SIMD Thread state, or claim completion of WP-13. During future implementation, any shared `CPUID` helper design should avoid duplicating leaf-`0x01` reads between APIC/TSC probing and WP-13's `CpuSnapshot` extension.
 
 ---
 
-## 2. Current-state audit and exact compiler evidence
+## 2. Verified current-state repository audit
 
-### 2.1 Toolchain and build configuration
+Audited directly against branch `dev` at commit `1cd14356a3cce372a94b1043c46531e4022e9a69`.
 
-- **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `LLVM 23.1.5`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`
-- **Target:** `x86_64-unknown-none`
-- **Cargo config (`.cargo/config.toml`):**
+### 2.1 Kernel binary, boot path, and exception/NMI/panic paths
+
+| File | Current verified behavior | Relevance / gap for WP-13 |
+|---|---|---|
+| `crates/ferrum-kernel/src/bin/kernel.rs` (L24–37) | Crate-root `#[cfg(any(target_feature = ...))] compile_error!(...)` blocks `x87`, `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`, `avx`, `avx2`. Lines 20–23 note `mmx` is LLVM codegen-only (`rust-lang/rust#162235`). | Restricts the **entire crate's** global target features, not just early boot. **Gap:** `avx512f` is omitted from this list. |
+| `crates/ferrum-kernel/src/bin/kernel.rs` (L702–3007) | Boot sequence: `EARLY_COM1.init()` → `publish_from_limine_requests(None)` → `cpu::ensure_nx_enabled()` → `gdt_tss::validate_kernel_gdt_and_tss()` → `install_boot_gs()` → `idt::install_final_idt()` → PIC/PIT/monotonic clock (`sti`, 3 ticks, `cli`) → `KERNEL_PMM.init_from_contract()` → stage BootModule → `KERNEL_VMM.init_kernel_space()` → WP-11 `install_runtime_gdt()` → `install_wp10_cpu_local()` → `enable_syscall_msrs()` → `IPC.init()` → `SCHED.init()` → spawn `/boot/diag-service.elf`. | **Zero** FP/SIMD initialization anywhere in boot (`CR0.MP/EM/TS/NE`, `CR4.OSFXSR/OSXMMEXCPT/OSXSAVE`, `XCR0`, `XGETBV`/`XSETBV`, `FXSAVE`/`XSAVE`, `MXCSR`, `FCW`). |
+| `crates/ferrum-kernel/src/bin/kernel.rs` (L254–290, L454–507, L691–699, L3009–3022) | `ferrum_exception_dispatch`: `#PF` user-copy recovery or `TerminateUser` (`CS & 3 == 3`) or `FatalKernel`. `ferrum_exception_fatal` calls `sync::enter_fatal()`, formats hex/dec into `[u8; 64]`, calls `emit_fatal_and_halt`. `ferrum_nmi_emergency` calls lock-free `NMI_EMERGENCY.record_nmi()` → `terminal_halt()`. `panic` formats into `[u8; 23]` → `emit_fatal_and_halt`. | Zero FP/SIMD usage in any fatal/NMI/panic path. **Gap:** `TerminateUser` calls `THREADS.request_exit` + `finish_exit` + `handoff_to_scheduler(Exited)` **without** calling `procs.exit_process_with_ipc(...)` to tear down Process/Domain/AddressSpace. |
+| `crates/ferrum-kernel/src/bin/kernel.rs` (L200–231, L610–639, L657–688) | `user_runtime::apply_switch_plan_and_switch(plan)` updates `CR3` → `TSS.rsp0` → `CpuLocal` → `ferrum_context_switch` for `user_runtime::THREADS`. Separately, `ferrum_irq_maybe_preempt` and `ferrum_thread_trampoline_rust` (`test-wp08-sched`/`test-wp09-ipc`) switch `KERNEL_THREADS` (Kernel-only, no `CR3`) by calling `KERNEL_SCHEDULER.prepare_switch(...)` + `ferrum_context_switch` directly. | **Gap:** Separate switch paths exist and `ferrum_context_switch(prev, next_rsp)` / `SwitchPlan` carry no FP/SIMD pointers. Eager FP/SIMD switching must extend `SwitchPlan` + `ferrum_context_switch` (or a shared switch helper used by both Kernel-only and User-Thread transitions). |
+
+### 2.2 Architecture layer (`crates/ferrum-kernel/src/arch/x86_64/`) and syscall entry
+
+| File | Current verified behavior | Relevance / gap for WP-13 |
+|---|---|---|
+| `cpu.rs` (L10–423) | `CpuSnapshot` holds `max_basic_leaf`, `max_ext_leaf`, `leaf1_edx`, `leaf1_ecx`, `ext1_edx`, `cr0`, `cr4`, `efer`, `rflags`. `validate_cpu_snapshot` checks `LM`, `PAE`, `MSR`, `CX8`, `CR0.PE\|PG`, `EFER.LME\|LMA`, `CR4.LA57==0`, `CR4.PCIDE==0`, `CR4.SMAP==0`, `RFLAGS.IF==0`, `NX`. `ensure_nx_enabled()` **actively writes and verifies `IA32_EFER.NXE` and `CR0.WP`**. `enable_syscall_msrs()` enforces `CR4.SMAP==0` and `lstar` bit 63. Queries **only** CPUID leaves `0`, `0x8000_0000`, `1`, `0x8000_0001`. | Does not inspect `leaf1_ecx` or FPU/MMX/FXSR/SSE/AVX/XSAVE bits; does not query leaves `0x07` or `0x0D` or execute `XGETBV`/`XSETBV`. **Doc correction:** prior §2.4 implied `CR0.WP` was only validated, whereas `ensure_nx_enabled()` writes it. **Test gap:** `cpu.rs` unit tests omit `PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, and `PagingNotActive`. |
+| `context.rs` (L17–111) | `SavedKernelContext { pub rsp: u64 }`. `init_kernel_thread_stack` builds an 8-word frame (`rflags=0x002`, `r15=gen`, `r14=idx`, `r13=arg`, `r12=entry`, `rbp=0`, `rbx=0`, `ret=trampoline`), ending with `RSP % 16 == 8` after `ret`. `ferrum_context_switch` saves/restores **only** `rbx`, `rbp`, `r12`–`r15`, `RFLAGS`. | No FP/SIMD/MXCSR save or restore. |
+| `cpu_local.rs` (L15–237) | `BootCpuLocal` (24 B, `align(16)`) installed early via `install_boot_gs`; later replaced by `CpuLocal` (80 B, `align(16)`) via `install_wp10_cpu_local`. Both carry `BOOT_CPU_LOCAL_MAGIC = 0x4645_5252_554d_4753`. | No FP/SIMD readiness flag, save mode, `xsave_size`, `enabled_xcr0`, or `in_kernel_fpu` field. Design must account for the `BootCpuLocal` → `CpuLocal` replacement window. |
+| `gdt_tss.rs` (L1–210) | `RUNTIME_GDT` (12 entries: `0x28` kcode, `0x30` kdata, `0x38` TSS, `0x48` star base, `0x53` udata, `0x5B` ucode). Single-core `set_runtime_tss_rsp0`. | Compatible; no changes required for FP/SIMD. |
+| `idt.rs` (L1–234) | All 256 gates are 64-bit Interrupt Gates (`0x8E`, DPL=0). `IST1=#DF (8)`, `IST2=NMI (2)`, `IST3=#MC (18)`. **All other vectors (`6 #UD`, `7 #NM`, `14 #PF`, `16 #MF`, `19 #XM`) use `IST0`.** | `#UD`, `#NM`, `#MF`, `#XM` share the kernel stack (via `TSS.rsp0` on Ring 3 → 0 transition). |
+| `entry.S` (L1–211) | First instruction `lidt [rip + _early_idtr]`, then `cli`/`cld`, 256 KiB entry stack (`and rsp, -16`), `push 0x2; popfq`, TSS/GDT/TR reload, `call ferrum_kernel_entry`. Does **not** touch `CR0`, `CR4`, `EFER`, `FS`, `GS`, or FP/SIMD. | Early boot is completely free of FP/SIMD instructions. |
+| `exceptions.S` (L1–260) | Saves GPRs only; conditional `swapgs` via `rdmsr 0xC000_0101` bit-63 check; `and rsp, -16` before Rust call. | Zero FP/SIMD save/restore. |
+| `syscall/syscall.S` (L1–169) & `entry.rs` (L1–107) | `_syscall_entry`: `swapgs`, switches to `gs:[16]`, pushes 144 B `SyscallFrame`, verifies magic/slot, `and rsp, -16`. `SYSRETQ` zeroes `rdi, rsi, r8, r9, r10`; `IRETQ` pops all GPRs. `_user_copy_bytes` is a pure byte-by-byte integer loop. `_user_thread_enter` enters Ring 3 via `iretq`. `sanitize_user_rflags(r) = (r & 0x08D5) | 0x0202`. | Does **not** touch XMM/YMM/x87 registers on entry or return (safe only while Kernel stays soft-float and eager per-Thread switching isolates Threads). |
+
+### 2.3 Thread, Process, Domain, Scheduler, Diagnostics, and Userspace
+
+- **`thread/mod.rs` (L132–150, L84–102, L352–432):** `ThreadSlot` stores `stack: Option<KernelStackDescriptor>` and `ctx: SavedKernelContext`, with **no** FP/SIMD save-area field. Move-only preservation structs `ThreadInitError { error, stack, address_space }` and `ReclaimedThreadResources { stack, address_space }` enforce WP-08 rollback invariants — any future FP/SIMD buffer handle **must** be added to both. `initialize_user_thread` does **not** check `frame.user_rsp % 16`.
+- **`proc/mod.rs` / `domain/mod.rs` / `sched/mod.rs`:** Staged creation (`begin_create` → `initialize_process` → `attach_domain` → `attach_thread` → `commit_process`) with `ProcessRollbackOutcome::{RolledBack, Quarantined}`. `SwitchPlan` has `{ prev_rsp_ptr, next_rsp, next_thread, next_kernel_rsp, next_cr3 }` — no FP/SIMD fields. Lock order: `VMM(10) -> PMM(20) -> PROCESS(25) -> DOMAIN_MGR(28) -> WAIT_QUEUE(30) -> TRANSFER_COORD(35) -> CAP_DOMAIN(40) -> REVOCATION(50) -> IPC_CHANNEL(52) -> IPC_RECOVERY(53) -> THREAD(55) -> SCHEDULER(60)`. All locks released before `ferrum_context_switch`.
+- **`diag/` (`buffer.rs`, `serial.rs`, `service_proto.rs`):** Confirmed **zero** FP/SIMD dependency (pure integer/byte arrays, bounded CAS retries `16`, port I/O with budget `10_000`; `NmiEmergencySlot` is lock-free, GS-free, serial-free).
+- **`ferrum-rt/` (`lib.rs`, `diag_proto.rs`, `diag_service.rs`, `ring3_integration_test.rs`):** Zero FP/SIMD source usage; integer/pointer-only syscall wrappers; `user.ld` bases at `0x00400000` and discards `.tdata*`/`.tbss*`.
+- **Other CPUID call site:** `crates/ferrum-kernel/src/boot/contract.rs:102-117` (`probe_phys_addr_width`: leaves `0x8000_0000`, `0x8000_0008`).
+
+### 2.4 Critical discrepancies and latent bugs discovered during audit
+
+| # | Severity | Finding (verified in source) | Impact on WP-13 |
+|---|---|---|---|
+| **D1** | **High** | **`crates/ferrum-kernel/src/loader/process_loader.rs:536` (field at `554`) System V AMD64 stack-alignment bug:** `user_rsp = DEFAULT_USER_STACK_BASE + DEFAULT_USER_STACK_PAGES * PAGE_SIZE - 16` yields `RSP = 0x0080_3FF0` (`RSP % 16 == 0`). `_user_thread_enter` enters `extern "C" fn _start(boot_info_ptr) -> !` via `iretq` (no return address pushed), whereas System V AMD64 ABI requires **`RSP % 16 == 8`** at function entry. | Works today only because no 16 B-aligned stack spill (`movaps`) is emitted in `_start`. Enabling SSE/AVX in Ring 3 **will fault with `#GP(0)`** unless fixed (subtract 8 or add an assembly `_start` trampoline) **before** Ring 3 FP/SIMD enablement. |
+| **D2** | **Medium** | **`avx512f` omitted from guards:** neither `crates/ferrum-kernel/src/bin/kernel.rs:24-34` nor `scripts/check-rust-target.py:37-47` forbids `target_feature = "avx512f"`. | Must be added alongside any future guard maintenance. |
+| **D3** | **Medium** | **Release kernel ELF not built or checked in CI:** `.github/workflows/ci.yml` runs `check-kernel-elf.py` only on `debug/kernel`. | Future MMX/FP artifact audit must cover **both** Debug and Release ELFs (plus userspace ELFs). |
+| **D4** | **Medium** | **Userspace build replaces `.cargo/config.toml`:** `scripts/build-uefi-image.sh:42-55` sets `RUSTFLAGS="$USER_RUSTFLAGS"`, wiping `[target.x86_64-unknown-none].rustflags` (drops `-C code-model=kernel` and `-C no-redzone=yes`, expected for CPL=3), with **neither** `check-rust-target.py` **nor** ELF audit run on `diag-service`/`ring3-integration-test`. | Supply-chain / flag-drift risk; future static checks must explicitly validate `ferrum-rt` binaries and their intended flags. |
+| **D5** | **Medium** | **Fault termination skips Process/Domain teardown (`kernel.rs:274-278`):** `TerminateUser` exits the Thread without calling `procs.exit_process_with_ipc(...)`. | Relevant when routing Ring 3 `#MF`/`#XM`/`#UD`/`#NM` faults cleanly. |
+| **D6** | **Medium** | **Separate `prepare_switch` callers (`kernel.rs:610-639`, `657-688`) switch `KERNEL_THREADS` without going through a shared FP-aware switch helper, and `SwitchPlan` / `ferrum_context_switch` carry no FP pointers.** | Eager FP/SIMD switch must extend `SwitchPlan` + `ferrum_context_switch` (Section 8.2) so both User-Thread and Kernel-only switch paths obey identical save/restore and clean-init semantics. |
+| **D7** | **Low** | **Stale comment/baseline notes:** `scripts/build-kernel.sh` retains WP-00 message; `Documentation/architecture/README.md:19`, `ARCHITECTURE.md:3`, and `IMPLEMENTATION-PLAN.md:6,195` still cite `ADR-01–ADR-31` while `DECISIONS.md:4` has accepted `ADR-01–ADR-42`. | Next available ADR number is **`ADR-43`**, not `ADR-32`. |
+
+---
+
+## 3. Verified compiler and toolchain evidence
+
+All probes below were executed directly against the pinned toolchain on `2026-12-22`.
+
+### 3.1 Pinned toolchain and Cargo configuration
+
+- `rustc --version --verbose`:
+  - `release: 1.100.1` (`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`, commit-date `2026-11-25`)
+  - `host: x86_64-unknown-linux-gnu`
+  - `LLVM version: 23.1.5`
+- `rust-toolchain.toml`: `channel = "1.100.1"`, target `x86_64-unknown-none`.
+- Host inspection tools present: `llvm-objdump` (**LLVM 23.1.8**), GNU `objdump` (**2.47.20260726**). Note minor LLVM version skew (`23.1.8` disassembler vs `23.1.5` codegen) — acceptable for x86_64 decoding, but CI should pin the disassembler version explicitly.
+- `.cargo/config.toml`:
   ```toml
   [target.x86_64-unknown-none]
   rustflags = [
@@ -50,233 +126,444 @@
       "-C", "no-redzone=yes",
   ]
   ```
-- **Effective-flag enforcement (`scripts/check-rust-target.py`):**
-  - Reads `[target.x86_64-unknown-none].rustflags` directly from `.cargo/config.toml`.
-  - Fails closed on unexpected `[build].rustflags`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS` (empty, malformed, conflicting, drifted, or containing `-C target-cpu=` / `-C target-feature=`).
-  - Empirically verified on `cargo 1.100.1`: `RUSTFLAGS=""` wipes out `[target.x86_64-unknown-none].rustflags`; `RUSTFLAGS="..."` replaces them; `CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="..."` appends to them.
-- **Current crate-root guard (`crates/ferrum-kernel/src/bin/kernel.rs`):**
-  - `#[cfg(any(target_feature = "x87", target_feature = "sse", target_feature = "sse2", target_feature = "sse3", target_feature = "ssse3", target_feature = "sse4.1", target_feature = "sse4.2", target_feature = "avx", target_feature = "avx2"))]` triggers `compile_error!`.
-  - Because this sits at the **Kernel binary crate root**, it currently restricts the **entire crate's global target features**, not merely early-boot code.
+- `Cargo.toml`: edition `2024`, `rust-version = "1.100"`, `panic = "abort"` (dev & release), release `lto = "thin"`, `codegen-units = 1`.
+- `scripts/check-rust-target.py`: enforces `rustc 1.100.1`, exact `rustflags`, rejects `[build].rustflags` and conflicting env overrides (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`) and `-C target-cpu=` / `-C target-feature=`.
+- **Stable-compiler limitation:** `rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none` fails on stable `1.100.1` (`-Z` is nightly-only). Built-in target JSON fields are therefore inferred only from observable `--print cfg`, `--print target-features`, and `--emit=llvm-ir` output, not copied verbatim from nightly JSON.
 
-### 2.2 Target feature queries (`rustc --print target-features --target x86_64-unknown-none`)
+### 3.2 `rustc --print cfg` and `rustc --print target-features`
 
-- **Features supported by rustc for `x86_64-unknown-none`:**
-  - `x87`, `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`, `avx`, `avx2`, `avx512f`, `fxsr`, `xsave`, `xsavec`, `xsaveopt`, `xsaves`.
-- **Code-generation features supported by LLVM (cannot be used in `cfg` or `#[target_feature]`):**
-  - `mmx`, `soft-float`, `sse-unaligned-mem`.
-- **`rustc --print cfg --target x86_64-unknown-none` with repository flags:**
-  - Emits only `target_feature="fxsr"`; none of `x87`, `sse*`, `avx*`, or `avx512f` are enabled.
+- **`rustc --print cfg --target x86_64-unknown-none` (no extra flags):**
+  - Emits **only** `target_feature="fxsr"` (`panic="abort"`, `target_abi=""`, `target_arch="x86_64"`, `target_endian="little"`, `target_env=""`, `target_os="none"`, `target_pointer_width="64"`, `target_vendor="unknown"`, `target_has_atomic` 8/16/32/64/ptr).
+  - None of `x87`, `mmx`, `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`, `avx`, `avx2`, or `avx512f` appear in `cfg`.
+- **`rustc --print target-features --target x86_64-unknown-none` split:**
+  - **Supported by `rustc`** (valid in `cfg` and `#[target_feature]` syntax): `adx`, `aes`, `avx`, `avx2`, `avx512f`, `avx512bw/cd/dq/vl/...`, `bmi1`, `bmi2`, `ermsb`, `f16c`, `fma`, `fxsr`, `lzcnt`, `pclmulqdq`, `popcnt`, `rdrand`, `rdseed`, `sha`, `sse`, `sse2`, `sse3`, `sse4.1`, `sse4.2`, `ssse3`, `x87`, `xsave`, `xsavec`, `xsaveopt`, `xsaves`, etc.
+  - **Code-generation features supported by LLVM ONLY** (explicitly documented by `rustc`: *"Code-generation features cannot be used in cfg or #[target_feature], and may be renamed or removed in a future version of LLVM or rustc"*): **`mmx`**, **`soft-float`**, `sse-unaligned-mem`, `fsgsbase`, `avx10.1-512`, `avx10.2-512`, `avx512bmm`.
 
-### 2.3 Function-level `#[target_feature(enable = "...")]` probe on `rustc 1.100.1`
+### 3.3 `#[target_feature(enable = "...")]` probe matrix (`rustc 1.100.1`, `--target x86_64-unknown-none`)
 
-Direct metadata-emit probe of `#[target_feature(enable = "<feat>")]` against `--target x86_64-unknown-none`:
-
-| Feature | Result | Compiler diagnostic |
+| Feature | Result | Exact diagnostic / issue |
 |---|---|---|
-| `x87` | Rejected | `error[E0658]: the target feature 'x87' is currently unstable` |
-| `mmx` | Rejected | `error: the feature named 'mmx' is not valid for this target` |
-| `sse` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `sse2` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `sse3` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `ssse3` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `sse4.1` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `sse4.2` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `avx` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `avx2` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `avx512f` | Rejected | `error: enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` |
-| `xsave` | Accepted | — |
-| `xsaveopt` | Accepted | — |
+| `x87` | **Rejected (E0658)** | `the target feature 'x87' is currently unstable` (`rust-lang/rust#150261`) |
+| `ermsb` | **Rejected (E0658)** | `the target feature 'ermsb' is currently unstable` (`rust-lang/rust#150249`) |
+| `mmx` | **Rejected (invalid)** | `the feature named 'mmx' is not valid for this target` (LLVM-only) |
+| `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2` | **Rejected (deny-by-default)** | `enabling the 'sse' target feature on the current target is unsupported due to LLVM backend issues` — `#[deny(x86_softfloat_sse)]` (`rust-lang/rust#117938`) |
+| `avx`, `avx2`, `avx512f`, `fma`, `f16c`, `aes`, `pclmulqdq`, `sha` | **Rejected (deny-by-default)** | Same `#[deny(x86_softfloat_sse)]` hard error (`rust-lang/rust#117938`) — transitive `sse` dependency |
+| `fxsr`, `xsave`, `xsaveopt`, `xsavec`, `xsaves` | **Accepted** | No warning/error |
+| `bmi1`, `bmi2`, `popcnt`, `lzcnt`, `rdrand`, `rdseed`, `adx` | **Accepted** | No warning/error (pure GPR/scalar instructions) |
 
-**Additional `rustc 1.100.1` observations:**
+### 3.4 `-C target-feature` and LLVM IR empirical findings
 
-- `-C target-feature=-mmx` emits `warning: unknown and unstable feature specified for -Ctarget-feature: mmx` (phased out per `rust-lang/rust#162235`).
-- `-C target-feature=+x87` emits `warning: unstable feature specified for -Ctarget-feature: x87` (`rust-lang/rust#162235`) and does **not** emit `target_feature="x87"` in `rustc --print cfg`.
-- `-C target-feature=+sse` emits `warning: target feature 'sse' must be disabled to ensure that the ABI of the current target can be implemented correctly` and **does** emit `target_feature="sse"` in `rustc --print cfg`.
-
-### 2.4 Existing Kernel CPU and context-switch baseline
-
-- `crates/ferrum-kernel/src/arch/x86_64/cpu.rs` (`CpuSnapshot`, `CpuCapabilities`, `validate_cpu_snapshot`) validates only mandatory baseline features (`LM`, `PAE`, `MSR`, `CX8`, `NX`, `WP`, `LA57=0`, `PCIDE=0`, `SMAP=0`, `IF=0`) and does **not** inspect FP/SIMD CPUID bits, `CR0.MP/EM/TS/NE`, `CR4.OSFXSR/OSXMMEXCPT/OSXSAVE`, or `XCR0`.
-- `crates/ferrum-kernel/src/arch/x86_64/context.rs` (`SavedKernelContext`, `ferrum_context_switch`) saves only integer callee-saved registers (`rbx`, `rbp`, `r12`–`r15`) and `RFLAGS`; it saves **no** x87, MMX, XMM, YMM, ZMM, or `MXCSR` state.
-- `crates/ferrum-kernel/src/arch/x86_64/cpu_local.rs` (`CpuLocal`) stores GS-relative per-CPU syscall/user-copy metadata; it has no FP/SIMD readiness flag or per-CPU extended-state descriptor yet.
+1. **`-C target-feature=+avx2`:** emits `warning: target feature 'sse' must be disabled to ensure that the ABI of the current target can be implemented correctly` (`rust-lang/rust#162235`, phased out toward hard error) and enables `avx`, `avx2`, `sse`–`sse4.2`, `fxsr` in `cfg`.
+2. **`-C target-feature=+soft-float` / `-soft-float`:** emits `warning: target feature 'soft-float' cannot be enabled/disabled with -Ctarget-feature: use a soft-float target instead` (`rust-lang/rust#162235`). Combining `-soft-float,+sse2` additionally warns that `soft-float` must be enabled and `sse` must be disabled for target ABI correctness.
+3. **`-C target-feature=+mmx` / `-mmx`:** emits `warning: unknown and unstable feature specified for -Ctarget-feature: mmx` (`rust-lang/rust#162235`) and **never** emits `target_feature="mmx"` in `--print cfg`.
+4. **Why `#[allow(x86_softfloat_sse)]` MUST NOT be used:** A throwaway probe compiling `#[allow(x86_softfloat_sse)] #[target_feature(enable = "sse2")] pub unsafe extern "C" fn p_sse2(a: f64, b: f64) -> f64` emitted LLVM IR containing **contradictory attributes** `"target-features"="...,-mmx,...,+soft-float,+sse,+sse2"`. Suppressing this lint is unsound and violates Ferrum's compiler-safety contract.
+5. **Default LLVM IR baseline (`p_base`):** emitted `"target-cpu"="x86-64"` and `noredzone` with `"-mmx,-aes,-avx,...,-sse,-sse2,...,-ssse3,...,+soft-float"` — confirming LLVM *currently* sets `-mmx` in the IR attribute string even though `rustc` hides `mmx` from `cfg`. This does **not** prove linked binaries lack MMX/FP instructions (see finding 6).
+6. **Inline assembly bypass proof:** `core::arch::asm!("emms", options(nostack))` compiled cleanly to `0f 77` (`emms`) on `x86_64-unknown-none` with default flags, and `fxsave64`/`fxrstor64`/`xsave64`/`xrstor64`/`xsaveopt64`/`xsavec64`/`xgetbv`/`xsetbv` all assembled cleanly inside `core::arch::asm!`. Therefore **compiler flags alone cannot guarantee absence of FP/SIMD/MMX instructions in the final ELF** — artifact-level verification (Section 10) is mandatory.
 
 ---
 
-## 3. Feature-family prerequisite matrix
+## 4. CPU feature-family prerequisite matrix
 
-Compiler permission, runtime CPUID support, architectural state configuration, and save/restore support are independent requirements.
+Features are grouped into three policy tiers: **Design Target**, **Future-Compatible Only**, and **Intentionally Unsupported / Excluded**.
 
-| Family | CPUID prerequisites | Control registers / XCR0 | State save/restore | Primary exceptions | Failure / unsupported fallback |
-|---|---|---|---|---|---|
-| **x87** | Leaf `0x01` `EDX[0]` (FPU) | `CR0.MP=1`, `CR0.EM=0`, `CR0.NE=1`; `CR0.TS=0` before use; `XCR0[0]=1` (always 1 when XSAVE enabled) | `FXSAVE`/`FXRSTOR` (512 B, 16 B-aligned) or `XSAVE*`/`XRSTOR` | `#NM` (if `TS`/`EM`), `#MF` (if `NE=1` and unmasked error) | Software integer/soft-float fallback; do not emit x87 instructions in core Kernel |
-| **MMX** | Leaf `0x01` `EDX[23]` (MMX) | Shares x87/FP tag & register file (`MM0`–`MM7` alias `ST0`–`ST7`); `CR0.EM=0`, `CR0.TS=0` | Same `FXSAVE`/`XSAVE` x87 area; requires `EMMS` before x87 reuse | `#NM` (if `TS`/`EM`), `#UD` if unsupported | Never rely on MMX in Kernel code; prefer SSE2/integer baseline |
-| **SSE / SSE2** | Leaf `0x01` `EDX[25]` (SSE), `EDX[26]` (SSE2), `EDX[24]` (FXSR) | `CR0.EM=0`, `CR0.MP=1`, `CR0.TS=0`; `CR4.OSFXSR=1`, `CR4.OSXMMEXCPT=1`; `MXCSR` initialized (default `0x1F80`); `XCR0[1]=1` when XSAVE enabled | `FXSAVE`/`FXRSTOR` (512 B, 16 B-aligned) or `XSAVE*`/`XRSTOR` | `#UD` if `OSFXSR=0` or `EM=1`, `#NM` if `TS=1`, `#XM` (masked/unmasked SIMD FP), `#GP(0)` on unaligned 16 B access when required | Generic baseline integer/soft-float implementation |
-| **SSE3 / SSSE3 / SSE4.1 / SSE4.2** | SSE2 prerequisites plus Leaf `0x01` `ECX[0]` (SSE3), `ECX[9]` (SSSE3), `ECX[19]` (SSE4.1), `ECX[20]` (SSE4.2) | Same as SSE/SSE2 (no extra XCR0 bits) | Same as SSE/SSE2 | Same as SSE/SSE2; `#UD` if CPUID bit absent | Fall back to SSE2 (if ready) or generic baseline |
-| **AVX / AVX2** | SSE/SSE2 prerequisites plus Leaf `0x01` `ECX[26]` (XSAVE), `ECX[27]` (OSXSAVE after CR4 set), `ECX[28]` (AVX); Leaf `0x07.0` `EBX[5]` (AVX2) | `CR4.OSXSAVE=1`, `XCR0[2:1]=0b11` (SSE + YMM state enabled) verified via `XGETBV(0)` | `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` (64 B-aligned buffer; size queried dynamically from Leaf `0x0D.0` `EBX`) | `#UD` if `OSXSAVE=0` or `XCR0[2]=0`; `#NM` if `TS=1`; `#XM` on unmasked SIMD FP | Fall back to SSE4.2 / SSE2 / generic baseline |
-| **AVX-512 (future only)** | AVX2 prerequisites plus Leaf `0x07.0` `EBX[16]` (AVX-512F) and required sub-features | `CR4.OSXSAVE=1`, `XCR0[7:5]=0b111` (opmask `k0–k7`, ZMM0–15 hi256, ZMM16–31) plus `XCR0[2:1]=0b11` | `XSAVE*`/`XRSTOR` with dynamically sized 64 B-aligned buffer (`Leaf 0x0D.0` `EBX`; >2.5 KiB) | Same as AVX plus `#UD` if any of `XCR0[7:5]` absent | Not a current requirement; fall back to AVX2 / SSE / baseline |
+| Family | Policy status | CPUID prerequisites | Control registers / `XCR0` | Architectural state & save/restore | Primary exceptions | Compiler support (`rustc 1.100.1` `x86_64-unknown-none`) | Fallback when unavailable |
+|---|---|---|---|---|---|---|---|
+| **x87** | Design target (Ring 3 compatibility; **not** used in Kernel core) | Leaf `0x01` `EDX[0]` (FPU) | `CR0.MP=1`, `CR0.EM=0`, `CR0.NE=1`, `CR0.TS=0`; `XCR0[0]=1` (mandatory when XSAVE enabled) | `ST0`–`ST7`, `FCW` (`0x037F`), `FSW`, `FTW`, `FIP`/`FDP`/`FOP`; saved in `FXSAVE`/`XSAVE` legacy region (512 B, 16 B-aligned for `FXSAVE`, 64 B-aligned for `XSAVE*`) | `#NM` (`TS`/`EM`), `#MF` (`NE=1` unmasked) | `#[target_feature(enable="x87")]` unstable (`E0658`, `#150261`); `-C target-feature=+x87` deprecated (`#162235`) | Software float / integer baseline; never emit x87 in Kernel core |
+| **MMX** | Legacy Ring 3 compatibility only; **banned in Kernel** | Leaf `0x01` `EDX[23]` (MMX) | Shares x87 register file & tag word (`MM0`–`MM7` alias `ST0`–`ST7`); `CR0.EM=0`, `CR0.TS=0`; requires `EMMS` before subsequent x87 use | Same legacy x87 area in `FXSAVE`/`XSAVE` (no separate `XCR0` bit) | `#NM` (`TS`/`EM`), `#UD` if unsupported | LLVM codegen-only (not in `cfg`, invalid in `#[target_feature]`, `rust-lang` removed `stdarch` MMX intrinsics; LLVM deprecating `x86_mmx`) | Integer/SSE2 baseline; Kernel ELF audited to forbid `%mm0`–`%mm7`/`emms`/`femms` |
+| **SSE / SSE2** | **Design target** (Ring 3 + isolated Kernel dispatch) | Leaf `0x01` `EDX[24]` (FXSR), `EDX[25]` (SSE), `EDX[26]` (SSE2) | `CR0.MP=1`, `CR0.EM=0`, `CR0.TS=0`, `CR0.NE=1`; `CR4.OSFXSR=1`, `CR4.OSXMMEXCPT=1`; `MXCSR` = `0x1F80 & MXCSR_MASK`; `XCR0[1]=1` when XSAVE enabled | `XMM0`–`XMM15` (16 × 128-bit) + `MXCSR` (bytes 24–27) & `MXCSR_MASK` (bytes 28–31); `FXSAVE` (512 B, 16 B-aligned) or `XSAVE*` (64 B-aligned) | `#UD` (`OSFXSR=0` or `EM=1`, or unmasked SIMD FP when `OSXMMEXCPT=0`), `#NM` (`TS=1`), `#XM` (unmasked w/ `OSXMMEXCPT=1`), `#GP` on unaligned 16 B access | `#[target_feature]` blocked by `#[deny(x86_softfloat_sse)]` (`#117938`) | Generic soft-float / integer `Baseline` |
+| **SSE3 / SSSE3 / SSE4.1 / SSE4.2** | **Design target** (dispatch tier `Sse42`) | SSE2 prereqs + Leaf `0x01` `ECX[0]` (SSE3), `ECX[9]` (SSSE3), `ECX[19]` (SSE4.1), `ECX[20]` (SSE4.2) | Same as SSE/SSE2 — **no additional `XCR0` bits or state area** | Same `FXSAVE`/`XSAVE` legacy region | Same as SSE/SSE2; `#UD` if CPUID bit absent | Same `#117938` block | Fall back to `Sse2` (if ready) or `Baseline` |
+| **AVX / AVX2** | **Design target** (dispatch tier `Avx2`) | SSE4.2 prereqs + Leaf `0x01` `ECX[26]` (XSAVE), `ECX[27]` (OSXSAVE after CR4 set), `ECX[28]` (AVX); Leaf `0x07.0` `EBX[5]` (AVX2) | `CR4.OSXSAVE=1`; `XCR0[2:0] = 0b111` (x87 + SSE + AVX/YMM) verified via `XGETBV(0)` | `YMM0`–`YMM15` upper 128-bit halves (`XCR0[2]`, component 2) + 64 B XSAVE header (`XSTATE_BV`, `XCOMP_BV`); **64 B-aligned** buffer sized dynamically from `CPUID.(0x0D,0):EBX` (typically 832 B) | `#UD` (`OSXSAVE=0` or `XCR0[2]=0`), `#NM` (`TS=1`), `#XM` on unmasked SIMD FP, `#GP` if buffer unaligned to 64 B | Same `#117938` block | Fall back to `Sse42` → `Sse2` → `Baseline` |
+| **AVX-512** | **Future-compatible only** (not required for implementation) | AVX2 prereqs + Leaf `0x07.0` `EBX[16]` (AVX-512F) + required subfeatures (`BW`/`DQ`/`VL`/`CD` etc.) | `CR4.OSXSAVE=1`; `XCR0[7:5] = 0b111` **all-or-none** (opmask `k0`–`k7`, `ZMM_Hi256`, `Hi16_ZMM`) + `XCR0[2:0] = 0b111` | Components 5/6/7; dynamic `CPUID.(0x0D,0):EBX` (typically 2688 B+); 64 B-aligned | Same as AVX + `#UD` if any of `XCR0[7:5]` absent; `#GP(0)` on `XSETBV` with partial `[7:5]` | Same `#117938` block | Fall back to `Avx2` → `Sse42` → `Sse2` → `Baseline` |
+| **3DNow!, MPX, AMX, XOP, FMA4** | **Intentionally unsupported** | N/A | Do not set corresponding `XCR0` bits (`MPX` `[4:3]`, `AMX` `[18:17]`) | Excluded from Kernel `XCR0` mask and buffer cap | `#UD` if executed | Not used | Never enabled; fail closed |
 
 ---
 
-## 4. Compiler isolation strategy and trade-offs
+## 5. Rust-first language policy and compiler isolation architecture
 
-| Approach | `rustc 1.100.1` compatibility | Instruction leakage risk | LTO / inlining risk | Early-boot / exception safety | Maintainability & testability | Verdict |
+### 5.1 Isolation strategy comparison
+
+| Strategy | `rustc 1.100.1` compatibility | Instruction leakage risk | LTO / inlining risk | Early-boot / ISR safety | Maintainability / testability | Verdict |
 |---|---|---|---|---|---|---|
-| **A. Function-level `#[target_feature(enable = "...")]` inside Kernel crate** | **Blocked:** `sse*`, `avx*`, `avx512f` are hard errors on `x86_64-unknown-none` due to LLVM backend issues; `x87` is unstable; `mmx` is invalid | Low if ABI-isolated, but cannot compile | Caller/callee inlining rules do not help if backend rejects attribute | Safe in theory | Good in theory, unusable today | **Rejected on `rustc 1.100.1`** |
-| **B. Global target-feature flags on the Kernel crate** | Possible only with target-spec/ABI warnings (`+sse`) | **Severe:** LLVM can auto-vectorize or spill into XMM/YMM anywhere, including early boot, IST/NMI, and syscall entry | N/A — entire binary tainted | **Unsafe** before CR4/XCR0 init and without full ISR/context-switch save | Easy to build, impossible to prove safe | **Rejected** |
-| **C. Separately compiled feature-specific modules / assembly units** | **Compatible today:** hand-written `global_asm!` / `.S` or isolated build units compiled with explicit per-unit flags and C-ABI entry points | **Very low:** generic Kernel crate stays soft-float; feature code lives in explicit symbol boundaries | Zero leakage across assembly boundaries; for separate Rust objects, must forbid cross-unit LTO/inlining into non-ready callers | **High:** cannot execute unless invoked through the post-init dispatch table | Moderate; requires clear ABI contracts, dynamic buffer sizing, and ELF section/symbol audits | **Recommended** |
-| **D. Dedicated optimized crates (separate `target` / `-C target-feature`)** | Compatible only if custom target spec or separate staticlib invocation avoids `soft-float` ABI mismatch | Low if strictly integer-only C ABI (no float/vector values passed in registers across boundary) | Must disable cross-crate LTO/bitcode inlining (`embed-bitcode=no` / `-Clinker-plugin-lto=no`) | High if called only via dispatch table | Higher build-system complexity; worthwhile once multiple large optimized subsystems exist | **Viable future evolution of C** |
+| **A. `#[target_feature(enable="...")]` inside `ferrum-kernel`** | **Blocked:** `sse*`, `avx*`, `avx512f`, `fma`, `aes` fail with `#[deny(x86_softfloat_sse)]` (`#117938`); `x87` unstable (`#150261`); `mmx` invalid | Low if ABI-isolated, but **cannot compile** without unsound `#[allow]` | Rust Reference forbids inlining `#[target_feature]` into weaker callers and forbids `#[inline(always)]`, irrelevant while `#117938` blocks it | Safe in theory | High in theory; unusable on `1.100.1` | **Rejected on `rustc 1.100.1`** |
+| **B. Global `-C target-feature` flags on `ferrum-kernel`** | Unsound ABI warning (`#162235`) | **Severe:** LLVM auto-vectorizes/spills into XMM/YMM anywhere (early boot, NMI, `#DF`, panic, syscall entry) | Entire binary tainted | **Unsafe** before CR4/XCR0 init and without ISR FP save | Trivial to build; impossible to prove safe | **Rejected** |
+| **C. Soft-float Rust Kernel + isolated assembly units behind integer-only C ABI** | **Compatible today:** `core::arch::global_asm!` / `.S` compiled directly with explicit instructions; zero compiler flag changes to Kernel crate | **Minimal:** core Rust stays `+soft-float`; feature code confined to named symbols | **Zero** LLVM IR/LTO/inlining leakage across raw assembly symbols | **High:** unreachable before dispatch publication; excluded from IST/early-boot/panic | Clear ABI boundary; requires ABI tests + ELF disassembly audit | **SELECTED** |
+| **D. Separately compiled Rust crates (custom JSON target `"rustc-abi": "x86-softfloat"` or non-softfloat staticlib)** | High build complexity; non-softfloat staticlib risks SysV ABI mismatch unless strictly integer-only C ABI; custom JSON requires nightly-parity target maintenance | Low if integer-only C ABI and no float/vector params | **Must** forbid cross-crate LTO/bitcode inlining (`-C embed-bitcode=no` / disable ThinLTO across boundary) | High if dispatch-gated | Better for large future SIMD kernels (e.g., crypto) once justified | **Future evolution of C** (not needed initially) |
+| **E. C compilation units** | Requires pinning a C compiler (`clang`/`gcc`) in CI & build scripts | Same as C/D plus C undefined-behavior risk | Must disable LTO/cross-lang inlining | Same as C/D | Adds second language toolchain with no safety advantage over C or D | **Rejected** (violates Rust-first policy) |
 
-### Recommended architecture
+### 5.2 Rust-first exception justification (per mandatory policy)
 
-Use **Approach C** (a **generic soft-float Kernel baseline** plus **explicitly isolated, separately compiled / assembly-implemented feature routines** behind a **post-init runtime dispatch boundary**):
+**Rust remains the primary language** for all CPUID parsing, capability validation, tier selection, dispatch tables, `CpuLocal` metadata, Thread lifecycle/ownership, allocation rollback, exception classification, and host unit tests.
 
-1. Keep the core `ferrum-kernel` crate compiled on the generic soft-float `x86_64-unknown-none` baseline so early boot, panic, NMI, `#DF`, `#PF`, and syscall entry stubs can **never** contain compiler-emitted FP/SIMD instructions.
-2. Place optimized routines (e.g., bulk memory copy/zero, checksums, future crypto/accel kernels) in dedicated integer-ABI compilation units (initially explicit assembly modules; later optionally separate staticlib crates if justified and ABI-safe).
-3. Enforce strict boundary rules:
-   - Integer/pointer-only C ABI arguments across the dispatch boundary (no `f32`/`f64`/SIMD values in signatures).
-   - No cross-boundary LTO or inlining into baseline code.
-   - Guarded execution context: callers either operate in a Kernel FP-state-saved context or only execute inside an explicit `kernel_fpu_begin()` / `kernel_fpu_end()` scoped guard that tracks ownership and prevents preemption/reentrancy into nested FP users.
-4. Re-evaluate Approach A only after upgrading to a Rust/LLVM release that resolves the `x86_64-unknown-none` `#[target_feature]` backend restriction.
+The **only** proposed non-Rust components are narrowly scoped **x86_64 assembly stubs** (no C code):
 
----
-
-## 5. Runtime CPUID and dispatch model
-
-1. **Extend `CpuSnapshot` / `CpuCapabilities` (additive, non-breaking):**
-   - Query `CPUID` leaves `0x01`, `0x07` (subleaf `0`), and `0x0D` (subleaf `0`) during CPU validation (never infer support from `cfg(target_feature = ...)`).
-   - Record raw hardware support separately from OS-enabled readiness:
-     - `hw_features`: bits advertised by CPUID (`x87`, `mmx`, `fxsr`, `sse`–`sse4.2`, `xsave`, `xsaveopt`, `avx`, `avx2`, `avx512f`).
-     - `os_enabled_xcr0`: value read via `XGETBV(0)` **only after** `CR4.OSXSAVE=1` is confirmed.
-     - `xsave_area_size`: runtime byte size from `CPUID.(0x0D, 0):EBX` (bounded against a maximum Kernel-supported allocation cap; unsupported oversized extensions remain disabled in `XCR0`).
-     - `enabled_tier`: monotonic enum (`Baseline`, `Sse2`, `Sse42`, `Avx2`, future `Avx512`).
-2. **One-time immutable dispatch publication:**
-   - Initialize an immutable dispatch table of function pointers (`fn(*mut u8, *const u8, usize)` etc.) **after** CR0/CR4/XCR0 initialization completes on the CPU.
-   - Before publication (early boot, panic, fatal path), all entries point to the generic baseline implementations.
-   - Publish with `Release` ordering (matching `CpuLocal` publication conventions); readers observe `Acquire` or read after the init barrier.
-3. **Rule:** A dispatch slot may select tier `T` **only if** `hw_supported(T) && os_enabled(T) && state_buffer_ready(T)`. Any failure in init or buffer sizing falls back cleanly to the highest verified lower tier (ultimately `Baseline`).
+1. **Exact requirement:** (a) privileged extended-state instructions (`FXSAVE64`/`FXRSTOR64`, `XSAVE64`/`XRSTOR64`/`XSAVEOPT64`/`XSAVEC64`, `XGETBV`/`XSETBV`, `FNINIT`/`LDMXCSR`/`STMXCSR`, `EMMS` only if AMD pointer-clear needed), (b) save/restore sequencing inside `ferrum_context_switch`, and (c) optional future SIMD leaf routines (e.g., AVX2/SSE2 bulk copy/zero) behind the dispatch boundary.
+2. **Why ordinary Rust cannot satisfy it:** (a) `rustc 1.100.1` has no safe/stable intrinsics for `FXSAVE`/`XSAVE`/`XSETBV`/`LDMXCSR` on `x86_64-unknown-none` and **blocks** `#[target_feature(enable = "sse*"/"avx*")]` via `#[deny(x86_softfloat_sse)]` (`rust-lang/rust#117938`) and `x87` via `E0658` (`#150261`); (b) suppressing `#[allow(x86_softfloat_sse)]` emits contradictory `+soft-float,+sse,+sse2` LLVM IR (Section 3.4); (c) `ferrum_context_switch` is already a naked assembly boundary.
+3. **Why a pure Rust wrapper alone is insufficient:** A safe Rust wrapper *does* own invariants, validation, and guard lifetimes (e.g., `KernelFpuGuard`, `FpuSaveArea`), **wrapping** the minimal assembly leaf instructions — it just cannot express the blocked SIMD/system instructions without inline/global asm on `1.100.1`.
+4. **Smallest reasonable exception:** Short, branchless/bounded, documented assembly leaf routines inside existing `arch/x86_64/` (`context.rs`/`.S` and an isolated `fpu_ops.S` when a dispatch pilot is authorized). Zero C files, zero external toolchains.
+5. **ABI & calling-convention boundary:**
+   - System V AMD64 **integer/pointer-only** C ABI (`extern "C"`): args in `rdi, rsi, rdx, rcx, r8, r9`, return in `rax`/`rdx` only. **No `f32`/`f64`/vector/SIMD parameters or return values across the boundary.**
+   - Stack 16-byte aligned at `call` site (`RSP % 16 == 8` on callee entry); **no red-zone usage**; no dynamic stack allocation.
+   - Callee-saved GPRs (`rbx, rbp, r12–r15`) preserved; **AVX/VEX-tier routines (`enabled_tier >= Avx2`) only** execute `vzeroupper` before returning to avoid AVX-to-SSE transition penalties (SSE-only routines must **never** emit `vzeroupper`, which raises `#UD` on non-AVX CPUs such as `qemu64`/`Nehalem`).
+   - For state-save/restore stubs: `rdi` points to a validated, properly aligned (`16` or `64` B) `FpuSaveArea`; `rdx:rax` carries the verified `XCR0` component mask.
+6. **Preventing compiler optimization & LTO leakage:** Raw assembly symbols contain no LLVM IR bitcode, so ThinLTO (`lto = "thin"` in release profile) **cannot** inline or hoist SIMD instructions out of them into soft-float Rust callers. Keep `global_asm!` / standalone `.S` functions with explicit `.type`/`.size` ELF symbols and `no-redzone` discipline.
+7. **Auditing, testing, and maintenance:** Each isolated symbol is allowlisted **by exact symbol name** in the proposed artifact-audit script (Section 10), verified on both Debug and Release ELFs, tested via host state-model tests plus QEMU multi-CPU-model execution (`qemu64`, `Nehalem`, `Haswell`), and re-evaluated if a future Rust/LLVM upgrade resolves `#117938`.
 
 ---
 
-## 6. FP/SIMD state lifecycle
+## 6. Runtime CPUID discovery, dispatch publication, and fallback contract
 
-1. **Discovery:** Read CPUID leaves `0x01`, `0x07.0`, `0x0D.0` with `IF=0`.
-2. **Control-register initialization (per CPU):**
-   - Set `CR0.MP = 1`, `CR0.EM = 0`, `CR0.NE = 1`, `CR0.TS = 0`.
-   - If `FXSR` + `SSE`: set `CR4.OSFXSR = 1`, `CR4.OSXMMEXCPT = 1`, and initialize `MXCSR` to `0x1F80` (all SIMD exceptions masked by default).
-   - If `XSAVE` + `AVX`: set `CR4.OSXSAVE = 1`, compute `target_xcr0 = XCR0_X87 | XCR0_SSE | (if avx { XCR0_AVX } else { 0 })` (masked to supported bits from `CPUID.(0x0D,0):EAX`), verify buffer size `<= MAX_SUPPORTED_XSAVE_SIZE`, write via `XSETBV(0)`, and re-read via `XGETBV(0)` to confirm exact match.
-3. **Per-CPU readiness publication:** Record `fpu_ready`, `save_mode` (`None` / `Fxsave` / `Xsave` / `Xsaveopt`), `xsave_size`, and `enabled_xcr0` in `CpuLocal`.
-4. **Thread state ownership:**
-   - Each Thread that may execute Userspace or Kernel-FP code owns an aligned, zeroed-on-init FP/SIMD save area (16 B-aligned for `FXSAVE`, 64 B-aligned for `XSAVE*`).
-   - Initial state is deterministic and clean (`FCW=0x037F`, `MXCSR=0x1F80`, zeroed registers) to prevent cross-Thread information leaks.
-5. **Save/restore policy:** See Section 7.
-6. **Exception handling:**
-   - `#NM` (vector 7): fatal Kernel bug if triggered while `kernel_fpu` is inactive; never silently clear `CR0.TS` in arbitrary interrupt/NMI context.
-   - `#MF` (vector 16) / `#XM` (vector 19): route Ring 3 faults to Thread termination/fault reporting; treat unmasked Kernel `#MF`/`#XM` as fatal.
-   - `#UD` (vector 6): fail closed as before (indicates dispatch/readiness bug if hit in Kernel code).
-7. **Thread creation and destruction:**
-   - Allocate/reserve the aligned FP/SIMD buffer atomically during staged Thread creation (WP-08 rollback rules apply if allocation fails).
-   - Release/zero the buffer only after the Thread is fully descheduled and no CPU holds its live state.
-8. **Failure and unsupported-feature fallback:**
-   - If `XSAVE` buffer exceeds cap or `XSETBV` fails, disable the higher tier and fall back to `FXSAVE`/SSE2 or `Baseline` without aborting boot.
+### 6.1 CPUID discovery model (`IF=0`, never inferred from `cfg`)
+
+Extend `CpuSnapshot` additively (preserving all existing WP-02/WP-10 checks) to query:
+
+| Leaf / Subleaf | Guard before query | Registers / bits captured | Malformed / unsupported handling |
+|---|---|---|---|
+| `0x00` | Always | `EAX` = `max_basic_leaf` | Require `>= 1` (existing check) |
+| `0x01` | `max_basic_leaf >= 1` | `EDX`: `FPU[0]`, `MMX[23]`, `FXSR[24]`, `SSE[25]`, `SSE2[26]`; `ECX`: `SSE3[0]`, `SSSE3[9]`, `SSE4_1[19]`, `SSE4_2[20]`, `XSAVE[26]`, `OSXSAVE[27]`, `AVX[28]` | Missing bits mark feature absent; inconsistent combo (e.g., `SSE2 && !SSE`, `SSE && !FXSR`, `AVX && !XSAVE`) forces tier downgrade to highest internally consistent subset |
+| `0x07`, `ECX=0` | `max_basic_leaf >= 7` | `EBX`: `AVX2[5]`, `AVX512F[16]` (informational only; not enabled) | If `max_basic_leaf < 7`, treat leaf as all-zero (`AVX2=false`, `AVX512F=false`) |
+| `0x0D`, `ECX=0` | `max_basic_leaf >= 0x0D && leaf1_ecx.XSAVE` | `EAX` (`xcr0_supported_lo`), `EDX` (`xcr0_supported_hi`), `EBX` (`xsave_size_current`), `ECX` (`xsave_size_max_all`) | **Never query `XGETBV(0)` until `CR4.OSXSAVE=1` is written and confirmed via readback (and `CPUID.01H:ECX.OSXSAVE==1`).** If `xsave_size_current < 576` (512 legacy + 64 header) or `> xsave_size_max_all` or overflows/inconsistent, treat `XSAVE` as unusable and fall back to `FXSAVE` |
+| `0x0D`, `ECX=1` | `max_basic_leaf >= 0x0D && leaf1_ecx.XSAVE` | `EAX`: `XSAVEOPT[0]`, `XSAVEC[1]`, `XGETBV1[2]`, `XSAVES[3]` (informational) | All-zero if unsupported; `XSAVEOPT` selected only when bit 0 is 1 |
+| `0x0D`, `ECX=n` (`n=2..`) | Only for bits actually proposed in `target_xcr0` | `EAX` (size), `EBX` (offset), `ECX[0]` (user=0 vs supervisor=1), `ECX[1]` (compacted align flag) | Verify `ECX[0] == 0` and **`offset + size <= xsave_size_max_all` (`ECX`)** (checked add) *before* `XSETBV`, because `EBX` (`xsave_size_current`) reflects only the *pre-`XSETBV`* `XCR0` (typically `576` B). Re-verify `offset + size <= xsave_size_current` (`EBX`) *after* `XSETBV`. |
+| Vendor string (`0x00` `EBX,EDX,ECX`) | Always | `is_amd` boolean (`AuthenticAMD`) | Used solely for AMD `FIP`/`FDP`/`FOP` leak mitigation (Section 7.3) |
+
+**Separation of raw hardware vs. OS readiness:** `CpuCapabilities` keeps `hw_features` (immutable raw CPUID bits) strictly separate from `os_enabled_xcr0` (verified via `XGETBV(0)`), `xsave_area_size`, `save_mode` (`None | Fxsave | Xsave | Xsaveopt`), and `enabled_tier` (`Baseline | Sse2 | Sse42 | Avx2`, future `Avx512`).
+
+### 6.2 Immutable dispatch-table publication and eligibility rule
+
+```text
+enum DispatchTier { Baseline = 0, Sse2 = 1, Sse42 = 2, Avx2 = 3 /* future: Avx512 = 4 */ }
+```
+
+- **Strict eligibility rule:** A dispatch table slot selects tier `T` **if and only if**:
+  `compiler_isolated(T) && hw_consistent(T) && arch_regs_ready(T) && xcr0_verified(T) && state_buffer_policy_ready(T)`.
+- **Pre-publication default:** The static dispatch table starts initialized at compile time with **all function pointers bound to `Baseline`** (pure soft-float Rust). Early boot, panic, fatal, NMI, `#DF`, and `#MC` paths therefore execute safely even if dispatch is accidentally read before init.
+- **One-time publication:** After `CR0`/`CR4`/`XCR0`/`MXCSR` verification succeeds on the BSP, construct the complete immutable table (or fill non-active buffer), execute `Release` fence / `AtomicPtr::store(..., Ordering::Release)` to swap the active dispatch pointer once (`PUBLISHED` bit transitions `0 -> 1` monotonically). Readers load with `Ordering::Acquire` (or read directly after the init barrier). No partial table mutation is ever visible.
+- **Failure fallback:** Any inconsistency, `XSETBV` error, or oversized `XSAVE` requirement leaves the table on the highest verified lower tier (ultimately `Baseline`), records a bounded diagnostic event (metadata only, per `SEC-002`), and **never** aborts baseline boot for an optional feature.
+- **Future SMP compatibility:** On future AP bring-up, each AP independently runs discovery + control-register init and computes its `ap_tier`. The system-wide dispatch table uses the **intersection** (minimum common tier across all online CPUs), or stays `Baseline` until all CPUs advertise homogeneous readiness — preventing cross-CPU `#UD` on Thread migration. (No SMP or AP startup is implemented here.)
 
 ---
 
-## 7. Thread context-switch implications
+## 7. Control registers, `XCR0`, `MXCSR`/`FCW`, and FP/SIMD state lifecycle
 
-### Eager vs. lazy state switching
+### 7.1 `CR0` / `CR4` / `XCR0` initialization sequence (single-core, `IF=0`)
+
+1. **Preconditions:** `IF == 0`, **`CpuLocal` installed** (i.e., after `install_wp10_cpu_local`, because `BootCpuLocal` remains FP-free and does not carry `fpu_ready`), `CpuSnapshot` populated (Section 6.1), and static 64 B-aligned clean-init template buffer allocated/zeroed.
+2. **`CR0` (always when FP/SIMD enablement runs):**
+   - Set `CR0.MP` (bit 1) = `1` (`WAIT`/`FWAIT` obey `TS`).
+   - Clear `CR0.EM` (bit 2) = `0` (disable x87 emulation; required for SSE/x87).
+   - Clear `CR0.TS` (bit 3) = `0` (eager switching — never lazy).
+   - Set `CR0.NE` (bit 5) = `1` (internal `#MF` delivery, never legacy external FERR#).
+   - Preserve `CR0.PE`, `CR0.PG`, `CR0.WP`, and unrelated bits; read back and verify exact masked match.
+3. **`CR4` (only if `FXSR && SSE && SSE2`):**
+   - Set `CR4.OSFXSR` (bit 9) = `1`.
+   - Set `CR4.OSXMMEXCPT` (bit 10) = `1` (route unmasked SIMD FP exceptions to `#XM`, not `#UD`).
+   - Read back and verify; if unavailable or readback fails, leave `save_mode = None`, `enabled_tier = Baseline`, and **skip Steps 4–5** (`fpu_ready = 0`).
+4. **`MXCSR` & `MXCSR_MASK` discovery (ONLY if Step 3 succeeded and `CR4.OSFXSR == 1` read back):**
+   - Execute `FXSAVE64` into a temporary 16 B-aligned stack/static scratch buffer (zeroed first).
+   - Read `MXCSR_MASK` from offset `0x1C` (bytes 28–31). Per Intel SDM Vol. 1 Ch. 11, if `MXCSR_MASK == 0` (legacy CPUs), default `mxcsr_mask = 0xFFBF`.
+   - Compute `default_mxcsr = 0x1F80 & mxcsr_mask` (all SIMD FP exceptions masked, round-to-nearest-even, `FZ=0`, `DAZ=0`, sticky flags `0`). **Never** execute `LDMXCSR` with bits outside `mxcsr_mask` (causes `#GP`).
+   - Execute `LDMXCSR default_mxcsr`.
+   - **Only if `FPU[0] == 1`:** execute `FNINIT` (`FCW = 0x037F`: all x87 exceptions masked, 64-bit precision, round-to-nearest).
+   - Populate the static 64 B-aligned clean-init template buffer (Section 7.3) *before* publishing `fpu_ready = 1`.
+5. **`CR4.OSXSAVE` & `XCR0` (only if Step 4 succeeded AND `XSAVE && AVX`):**
+   - Set `CR4.OSXSAVE` (bit 18) = `1`; read back `CR4` **and** re-query `CPUID.01H:ECX.OSXSAVE` (bit 27). Clear `CR4.OSXSAVE` (verify readback) and fall back to `FXSAVE` if either is 0.
+   - Compute `target_xcr0 = (XCR0_X87 | XCR0_SSE | XCR0_AVX) & xcr0_supported` where `XCR0_X87 = 1 << 0`, `XCR0_SSE = 1 << 1`, `XCR0_AVX = 1 << 2`.
+   - Validate architectural `XCR0` rules **before** `XSETBV` (avoiding `#GP(0)` and silent SSE-unsaved states):
+     - `target_xcr0 & XCR0_X87 != 0` (clearing bit 0 is illegal).
+     - **`target_xcr0 & XCR0_SSE != 0`** (without bit 1, `XSAVE` would skip saving `XMM` registers!).
+     - If `target_xcr0 & XCR0_AVX != 0`, then `target_xcr0 & XCR0_SSE != 0`.
+     - AVX-512 bits `[7:5]` are **excluded** in the current target (if ever enabled later, enforce **all-or-none** plus `XCR0[2:1]=0b11`).
+     - No reserved or unsupported bits set.
+   - Execute `XSETBV(ECX=0, EDX:EAX=target_xcr0)`.
+   - Execute `XGETBV(ECX=0)` and verify exact match `== target_xcr0`. On mismatch, reset `XCR0 = XCR0_X87` (while `OSXSAVE=1`), clear `CR4.OSXSAVE` (verify readback `0`), and fall back to `FXSAVE`.
+   - **Re-query `CPUID.(0x0D, 0):EBX`** (now reflects *currently enabled* `XCR0`!) and verify `576 <= xsave_size <= MAX_SUPPORTED_XSAVE_SIZE` and each enabled component's `offset + size <= xsave_size`.
+   - If `xsave_size > MAX_SUPPORTED_XSAVE_SIZE`: attempt falling back `target_xcr0 = XCR0_X87 | XCR0_SSE`, re-verify size via `CPUID.(0x0D,0):EBX`; if still incompatible, reset `XCR0 = XCR0_X87`, clear `CR4.OSXSAVE` (verify readback `0`, disabling AVX), and fall back to `FXSAVE`/`Sse2` (or `Sse42` if SSE4.2 present).
+6. **Select `save_mode`:**
+   - If Step 5 (`XSAVE` + `AVX`) verified and `CPUID.(0x0D,1):EAX[0]` (`XSAVEOPT`) = 1 → `SaveMode::Xsaveopt`.
+   - Else if Step 5 verified → `SaveMode::Xsave`.
+   - Else if Step 4 (`CR4.OSFXSR=1`) verified (including `XSAVE && !AVX` CPUs) → `SaveMode::Fxsave`.
+   - Else → `SaveMode::None` (`Baseline` only).
+
+### 7.2 `XSAVE` vs `XSAVEOPT` vs `XSAVEC` vs `XSAVES` & buffer-cap policy
+
+| Instruction | Format | Optimizations | Complexity & decision |
+|---|---|---|---|
+| `FXSAVE64` | Fixed 512 B, 16 B-aligned | None | Mandatory fallback when `XSAVE` absent; cannot save `YMM`/`ZMM` |
+| `XSAVE64` | Uncompacted, 64 B-aligned, fixed layout per `XCR0` | None | Baseline XSAVE when `XSAVEOPT` absent (e.g., older CPUs/virtualizers) |
+| **`XSAVEOPT64`** | Uncompacted, 64 B-aligned, same layout as `XSAVE64` | **Init (`XINUSE`) + Modified (`XMODIFIED`)** | **RECOMMENDED when advertised** (`Haswell` sets `xsaveopt=true`). Skips writing unchanged state components on eager switch with zero format/compaction complexity |
+| `XSAVEC64` | Compacted, 64 B-aligned (`XCOMP_BV[63]=1`) | Init only (**no modified optimization**) | Deferred: `Haswell` under QEMU 11.1.3 sets **`xsavec=false`**; adds variable-offset decoding complexity for future Userspace/signal/ptrace inspection |
+| `XSAVES64` | Compacted + supervisor (`IA32_XSS`) | Init + Modified | Deferred: `Haswell` sets **`xsaves=false`**; no supervisor extended states (e.g., PT/CET/PKRU) are used today |
+
+- **Buffer sizing rule:** Never hardcode 512 B or 832 B for `XSAVE*`. Always size from runtime `CPUID.(0x0D, 0):EBX` (after `XSETBV`), rounded up to a 64-byte multiple (and page-multiple if backed by PMM frame extents).
+- **Recommended `MAX_SUPPORTED_XSAVE_SIZE` cap:** **`4096` bytes** (exactly 1 × 4 KiB `PAGE_SIZE`, bounding allocation to **1 frame per FP-owning Thread** while accommodating `x87+SSE+AVX` (~832 B) *and* future AVX-512 (~2688 B) without changing the allocation unit!).
+  - *Alternative considered:* `1024 B` (fits `AVX` ~832 B, rejects future `AVX-512`); `2048 B` (awkward sub-page cap, still rejects `AVX-512`); unbounded (rejected — violates `RES-001` bounded allocation).
+  - *Cap choice is listed in Section 16 for explicit owner confirmation.*
+
+### 7.3 Per-Thread FP/SIMD ownership, clean init, and AMD leak mitigation
+
+- **Who gets an FP/SIMD state buffer:**
+  - **User Threads** (`DomainKind::User`): allocate an aligned FP/SIMD buffer during staged Thread creation **only when** `save_mode != SaveMode::None`.
+  - **Kernel-only Threads** (`DomainKind::KernelWorker` / idle): **no** FP/SIMD buffer allocated by default (`fpu_state: None`). Attempting FP/SIMD outside an explicit `KernelFpuGuard` is a Kernel bug.
+- **Alignment & backing:** `Fxsave` requires **16 B** alignment (512 B); `Xsave`/`Xsaveopt` require **64 B** alignment (`xsave_size <= 4096 B`). Backing each buffer in a dedicated 4 KiB zeroed frame extent (`PMM`) guarantees 4096 B alignment (satisfying both 16 B and 64 B), clean page-granularity ownership/zero-on-free, and exact `RES-001` accounting (`1` frame per User Thread; global ceiling **`MAX_THREADS = 32`** in `thread/mod.rs:19` caps worst-case total at **`32 × 4 KiB = 128 KiB`**, well below `MAX_PROCESSES=16 × MAX_THREADS_PER_PROCESS=8`).
+- **Deterministic clean initial state (prevents cross-Thread leaks):**
+  - Zero the entire buffer.
+  - Write `FCW = 0x037F` at offset `0x00` (bytes 0–1).
+  - Write `FTW` abridged = `0x00` at offset `0x04` (in `FXSAVE` abridged format, 1 bit/register where **`0` = empty**, `1` = valid — distinct from legacy `FSAVE`'s `0xFFFF`).
+  - Write `MXCSR = default_mxcsr` (`0x1F80 & mxcsr_mask`) at offset `0x18` (bytes 24–27) and `MXCSR_MASK = mxcsr_mask` at offset `0x1C` (bytes 28–31).
+  - For `XSAVE*`, header `XSTATE_BV` (offset `512`) = `0` (all components in architectural init state) and `XCOMP_BV` (offset `520`) = `0` (standard/uncompacted format).
+- **AMD64 `FIP`/`FDP`/`FOP` leak mitigation (CVE-2006-1056 / XSA-52):**
+  - On affected AMD processors (those without `CPUID.07H.0:EBX[13]` `FDP_EXCPTN_ONLY` / `XSAVEERPTR` handling — consult primary AMD APM/errata prior to implementation), `FXRSTOR`/`XRSTOR` skip overwriting `FIP`, `FDP`, and `FOP` when no pending unmasked x87 exception exists (`FSW.ES == 0`). When `is_amd == true` and restoring a User Thread's state, execute the established **`fnclex; emms; fildl [dummy_zero]`** clearing sequence ***before*** `FXRSTOR64`/`XRSTOR64` (note: this leaves `FIP`/`FDP` pointing at the Kernel stub/zero slot if the incoming state has `FSW.ES == 0`, a minor KASLR observation documented as a residual note; `fnclex`/`emms`/`fildl` appear only inside this allowlisted assembly stub).
+- **Staged creation & WP-08 rollback (`WP08-04`, `PROC-003`):**
+  - Pre-allocate `fpu_state: Option<FpuStateHandle>` (move-only, owning the backing `FrameExtentHandle` + metadata) in the caller alongside `kstack` and `as_pin` (matching today's `initialize_user_thread` signature at `process_loader.rs:557-564`), and add `fpu_state` to `ThreadSlot`, **`ThreadInitError`**, and **`ReclaimedThreadResources`**.
+  - On failure during `initialize_user_thread` (or caller pre-allocation), fail closed returning `Err(ThreadInitError { error, stack, address_space, fpu_state })` so the caller reclaims every already-allocated resource with exact PMM conservation.
+  - On Thread destruction (`reclaim_exited` / `abort_uncommitted`), **only after** the Thread is descheduled and no CPU holds its live state: zero the entire buffer (preventing residual register leakage into recycled frames) and return the `FrameExtentHandle` to PMM (or quarantine on uncertain teardown per `LIFE-003` / WP-08 rules).
+
+### 7.4 Per-CPU readiness model (`BootCpuLocal` → `CpuLocal` handoff)
+
+Because `kernel.rs` installs `BootCpuLocal` (24 B) early and later replaces `IA32_GS_BASE` with `CpuLocal` (80 B) in `install_wp10_cpu_local`:
+
+- `BootCpuLocal` stays FP-free (pre-init; always `Baseline`).
+- Add `#[repr(C)]` fields to `CpuLocal` (updating compile-time offset assertions in `cpu_local.rs`):
+  - `fpu_ready: u8` (`0` = not ready, `1` = published)
+  - `fpu_save_mode: u8` (`0=None, 1=Fxsave, 2=Xsave, 3=Xsaveopt`)
+  - `fpu_enabled_tier: u8` (`0=Baseline, 1=Sse2, 2=Sse42, 3=Avx2`)
+  - `in_kernel_fpu: u8` (`0` = inactive, `1` = active `KernelFpuGuard`)
+  - `xsave_area_size: u32` (`0` when `None`, `512` when `Fxsave`, else runtime `CPUID.(0x0D,0):EBX`)
+  - `enabled_xcr0: u64` (`0` when `None`/`Fxsave`, else verified `XGETBV(0)`)
+  - `mxcsr_mask: u32`
+  - `is_amd_cpu: u8`
+  - `_fpu_pad: [u8; 3]`
+- **Publication rule:** Populate all metadata fields and the clean-init template buffer with `fpu_ready = 0` first, complete `CR0`/`CR4`/`XCR0`/`MXCSR` init and verification, then publish `fpu_ready = 1` with `Release` ordering (single-core `IF=0` today; atomic `Release`/`Acquire` preserves SMP correctness).
+
+---
+
+## 8. Context switching and execution boundaries
+
+### 8.1 Eager vs. lazy switching evaluation
 
 | Criterion | Eager switching (save/restore on every switch) | Lazy switching (`CR0.TS=1` + `#NM` trap) |
 |---|---|---|
-| Complexity & auditability | Low — deterministic path inside `ferrum_context_switch` | High — tricky ownership, SMP shootdown, and `#NM` reentrancy bugs |
-| Modern x86_64 performance | Fast with `XSAVEOPT` (skips unmodified state components) | Historically avoided copies, now often *slower* due to `#NM` trap cost and speculative-execution hazards |
-| Security (state isolation) | Strong — outgoing Thread's registers never linger across switch | Requires extra care to prevent cross-Thread register leaks and FPU side channels |
-| SMP future readiness | Clean — state is always in Thread's memory when descheduled | Requires cross-CPU IPI flush before migrating a Thread |
+| Complexity & auditability | Low — single deterministic path in context switch | High — tricky `#NM` reentrancy, ownership races, SMP shootdowns |
+| Modern x86_64 performance | Fast with `XSAVEOPT` (skips unmodified components) | Historically cheaper, now often *slower* due to `#NM` trap overhead |
+| Security / side channels | Strong — outgoing Thread's registers never remain live across switch | Vulnerable to speculative-execution leaks (**LazyFP, CVE-2018-3665**) |
+| Future SMP readiness | Clean — state is always flushed to Thread memory when descheduled | Requires cross-CPU IPI flush before migrating a Thread |
 
-**Recommendation:** Use **eager switching** (matching modern Linux/seL4 guidance).
+**Decision: Eager switching** (consistent with Linux 4.6+ / post-CVE-2018-3665 guidance and `SCHED-001`/`SCHED-002`).
 
-- Extend `SavedKernelContext` (or the Thread control block referenced by `ferrum_context_switch`) with an optional aligned FP/SIMD state pointer/slot.
-- Only save/restore when `fpu_ready` is published and the outgoing/incoming Thread owns an FP/SIMD state buffer.
-- Never touch FP/SIMD state in `init_kernel_thread_stack` beyond initializing the memory buffer to clean architectural defaults.
-- Preserve existing `IF=0` / no-lock invariants of `ferrum_context_switch`.
+### 8.2 Exact context-switch ordering and invariants
 
----
+- **Prerequisites:** `IF == 0`, all Kernel locks released (`active_locks == 0`, `WP08-06`), `preempt_count` invariant preserved.
+- **Switch ABI extension (finding D6):** Extend `SwitchPlan` (`sched/mod.rs`) with `prev_fpu_ptr: *mut u8` (nullable) and `next_fpu_ptr: *const u8` (nullable) — both pointing into the immutable Kernel higher-half map (so switching `CR3` never unmaps them) — and extend `ferrum_context_switch` to accept those pointers (or invoke a shared `switch_fpu_state(prev_ptr, next_ptr)` stub from **both** `user_runtime::apply_switch_plan_and_switch` and the Kernel-only `KERNEL_THREADS` switch callers `ferrum_irq_maybe_preempt` / `ferrum_thread_trampoline_rust`).
+- **Switch order (outgoing `prev` → incoming `next`):**
+  1. **Capture `prev_fpu_ptr` and `next_fpu_ptr` BEFORE modifying `CpuLocal` or `CR3`.**
+  2. Switch `CR3` (if `next_cr3` differs) and update `TSS.rsp0` / `CpuLocal` Thread slot & gen (existing order).
+  3. If `CpuLocal.fpu_ready == 1`:
+     - **Assert `CpuLocal.in_kernel_fpu == 0`** (switching while holding a `KernelFpuGuard` is a fatal Kernel bug — `no-block-while-locked` / non-preemptible rule).
+     - **Save outgoing:** if `prev_fpu_ptr` is non-null, execute `FXSAVE64` / `XSAVE64` / `XSAVEOPT64` with `rdx:rax = enabled_xcr0`. (No-op if `prev` is a Kernel-only Thread with `None`.)
+     - **Restore incoming:** if `next_fpu_ptr` is non-null, execute AMD `fnclex; emms; fildl [dummy_zero]` clear if `is_amd_cpu`, then `FXRSTOR64` / `XRSTOR64` with `rdx:rax = enabled_xcr0`.
+     - If `next_fpu_ptr` is null (entering Kernel-only / idle Thread), restore from the static 64 B-aligned immutable **clean-init template buffer** (initialized in §7.1 Step 4 *before* `fpu_ready = 1`) so zero outgoing User Thread data remains resident in hardware registers.
+  4. Execute integer callee-saved register switch (`rbx`, `rbp`, `r12`–`r15`, `RFLAGS`) and `ret`.
+- **Failure behavior:** Because buffers are pre-allocated during staged Thread creation and already aligned/verified, save/restore cannot fail due to OOM. A `#GP` or `#NM` inside the switch stub indicates a corrupted alignment/CR0/XCR0 invariant and fails closed as `FatalKernel`.
+- **Future SMP migration:** Because `prev`'s full FP/SIMD state is written to `prev.fpu_state` **before** `prev` is marked eligible to run on another CPU, migration requires zero cross-CPU IPI flush.
 
-## 8. Early-boot and exception-path safety requirements
+### 8.3 Ring 3, Syscall, Interrupt, and Scoped Kernel FP-Use Policy
 
-- **Before `fpu_ready`:** No FP/SIMD instruction may execute in `_start`, `entry.S`, GDT/IDT/TSS setup, early serial/COM1, PMM, VMM, or `CpuSnapshot` validation.
-- **Interrupts and exceptions (`exceptions.S`, IST1–IST3):**
-  - Hard-IRQ, `#NMI` (IST2), `#DF` (IST1), and fatal panic handlers must **never** assume FP/SIMD state is saved or usable.
-  - Because the generic Kernel crate remains soft-float, normal Rust interrupt handlers cannot accidentally emit XMM/YMM instructions.
-- **Ring 3 `SYSCALL` / `SYSRETQ` / `IRETQ`:**
-  - Once Userspace is permitted to use FP/SIMD, Ring 3 owns its live registers; Kernel syscall code (soft-float) leaves them untouched unless it calls an explicit `kernel_fpu_begin()`-guarded routine (which must save/restore the Thread's Ring 3 state and disallow nesting/blocking).
-- **Preemption & `no-block-while-locked`:** A Kernel routine holding `kernel_fpu_begin()` must run with preemption disabled (or save/restore cleanly on switch) and must never block while holding an un-owned FP region.
-
----
-
-## 9. MMX verification strategy
-
-Because `rustc 1.100.1` exposes `mmx` only as an **LLVM code-generation feature** (not in `rustc --print cfg` and not controllable via stable `-C target-feature=-mmx`):
-
-- Absence of `target_feature="mmx"` in `rustc --print cfg` is **not** evidence that MMX is absent from emitted machine code.
-- **Proposed reproducible verification mechanism:** Add a CI-runnable static ELF disassembly audit script (e.g., `scripts/check-kernel-no-mmx.py`) invoked on both debug and release `x86_64-unknown-none` Kernel ELFs:
-  1. Inspect all executable `PT_LOAD` / `.text*` sections using a pinned disassembler (`objdump -d` / `llvm-objdump -d`).
-  2. Scan decoded mnemonics for the MMX/x87-register instruction families (`emms`, `femms`, `movd`/`movq` targeting `%mm0`–`%mm7`, `padd*`/`psub*`/`pmul*`/`pand*`/`por*`/`pxor*`/`psll*`/`psrl*`/`psra*`/`pack*`/`punpck*`/`pcmp*` with `%mm` operands, and `maskmovq`/`movntq`/`pavg*`/`pmax*`/`pmin*`/`psadbw`/`pshufw`/`pmovmskb`/`pextrw`/`pinsrw` with `%mm` operands).
-  3. Fail CI if any decoded instruction references `%mm0`–`%mm7` or `emms`/`femms` outside an explicitly reviewed allowlist (empty for the current soft-float Kernel).
-  4. Document clearly that this verifies **the built artifact** (not a compiler flag guarantee) and must be re-run on every Kernel build profile and optimization level.
-- **Limitation:** Disassembly audits verify statically reachable instructions in the checked ELF, not dynamically loaded code or future JITs (neither of which exist in Ferrum).
+| Execution context | FP/SIMD permitted? | Ownership & reentrancy rule |
+|---|---|---|
+| **Ring 3 (Userspace)** | Yes (when `fpu_ready == 1` and Thread owns `fpu_state`) | Owns live hardware registers while running. Initial state clean (`FCW=0x037F`, `MXCSR=0x1F80 & mask`). **Prerequisite:** fix `process_loader.rs:536` (`RSP % 16 == 8`!). |
+| **`SYSCALL` / `SYSRETQ` / `IRETQ`** | Kernel stub: **No** (soft-float) | Ring 3 registers remain untouched across soft-float syscall execution. **No register scrub needed on return to the same Thread** because Kernel never touches them; cross-Thread isolation is guaranteed by eager switch (and clean-init restore when switching to `None`). |
+| **Scoped Kernel FP (`KernelFpuGuard`)** | Yes, **only** inside `kernel_fpu_begin()` → `kernel_fpu_end()` | **Strict contract:** (1) Requires `fpu_ready == 1`; (2) refuses HardIRQ, NMI, `#DF`, `#MC`, Fatal contexts (`WP06` checks); (3) **non-reentrant** — rejects nested `kernel_fpu_begin()` with error/panic (`in_kernel_fpu == 1`); (4) disables preemption (`preempt_count += 1`) — **cannot block, sleep, allocate waitably, user-copy, or schedule** while held; (5) **Kernel routines inside `KernelFpuGuard` must not use x87** (avoids AMD `FIP`/`FDP`/`FOP` leak on return to Ring 3; only allowlisted SSE/AVX routines); (6) if current Thread owns `fpu_state`, saves it into `fpu_state` on `begin` and restores it on `end` (executing `vzeroupper` **only** when `enabled_tier >= Avx2`); if current Thread has `None`, restores clean-init template on `end` (preventing Kernel data leaking later); (7) RAII `Drop` restores state even on early error return (panics abort under `panic="abort"`). |
+| **HardIRQ (`0x20`–`0x2F`)** | **No** | Soft-float only; must not acquire `KernelFpuGuard` or assume FP/SIMD state. |
+| **NMI (`IST2`), `#DF` (`IST1`), `#MC` (`IST3`), Panic/Fatal** | **No** | Lock-free, GS-independent (for NMI), zero FP/SIMD dependency. |
 
 ---
 
-## 10. Test and QEMU verification plan
+## 9. Early-boot and exception safety contract
 
-1. **Host unit tests (no FP/SIMD execution required):**
-   - Pure `CpuSnapshot` / `validate_fp_capabilities` tests covering missing `FXSR`, missing `XSAVE`, missing `OSXSAVE`, mismatched `XCR0`, oversized `xsave_area_size`, and tier-fallback matrices (`Baseline` / `Sse2` / `Sse42` / `Avx2`).
-   - Dispatch-table publication tests verifying pre-init calls select `Baseline` and post-init calls select only verified tiers.
-   - Eager save-area lifecycle tests (clean default init, alignment checks, staged creation rollback, zero-on-free).
-2. **Static ELF checks:**
-   - Existing `scripts/check-rust-target.py` (plus `--self-test`).
-   - Proposed MMX/FP disassembly audit across debug, release, and `test-wp10-user` ELFs.
-3. **QEMU/OVMF matrix (under TCG):**
-   - `-cpu qemu64`: verify baseline/SSE2 path without AVX/XSAVE assumptions.
-   - `-cpu Nehalem`: verify SSE4.2 fallback without AVX.
-   - `-cpu Haswell`: verify `XSAVE`/`OSXSAVE`/`XCR0[2:1]=0b11` and AVX/AVX2 dispatch.
-   - Negative test: boot with a restricted CPU model lacking `XSAVE` and assert graceful fallback to `FXSAVE`/SSE2 (or `Baseline`).
-   - Context-switch stress test: two Ring 3 (or Kernel-FP-guarded) Threads writing distinct XMM/YMM patterns across preemptions, asserting zero cross-Thread state corruption.
-   - Exception tests: confirm `#NM` / `#XM` / `#UD` handling matches design.
+### 9.1 Exception behavior matrix (`#UD`, `#NM`, `#MF`, `#XM`)
 
----
+All four vectors currently use `IST0` and `_exception_common` (`idt.rs`, `exceptions.S`).
 
-## 11. Migration sequence from the current crate-wide restriction
+| Vector | Exception | Trigger conditions (Intel SDM Vol. 3A Ch. 6.15) | Ring 3 origin (`CS & 3 == 3`) | Kernel origin (`CS & 3 == 0`) |
+|---|---|---|---|---|
+| **6** | **`#UD`** (Invalid Opcode, Fault) | Unsupported instruction (e.g., AVX on `qemu64`), `CR4.OSFXSR=0`, `CR4.OSXSAVE=0` / `XCR0[2]=0`, or unmasked SIMD FP with `CR4.OSXMMEXCPT=0` | `TerminateUser` (bounded log: vector, error, RIP, Thread/Process ID; **no** payload/register secrets); full Process/Domain cleanup (fix D5) | `FatalKernel` — indicates dispatch/readiness bug; fail closed immediately |
+| **7** | **`#NM`** (Device Not Available, Fault) | x87/MMX/SSE/AVX with `CR0.TS=1`, x87 with `CR0.EM=1`, or `WAIT`/`FWAIT` with `CR0.MP=1 && CR0.TS=1` | `TerminateUser` (unexpected under eager switching with `TS=0, EM=0`) | `FatalKernel` — never silently clear `CR0.TS` in interrupt/NMI/Kernel context |
+| **16** | **`#MF`** (x87 FPU FP Error, Fault) | Unmasked x87 exception with `CR0.NE=1` | `TerminateUser` (fault reporting per WP-10/AC-07); Kernel continues normally | `FatalKernel` — Kernel must never trigger unmasked x87 FP |
+| **19** | **`#XM` / `#XF`** (SIMD FP Exception, Fault) | Unmasked SSE/AVX SIMD FP exception with `CR4.OSXMMEXCPT=1` | `TerminateUser` (record bounded fault metadata; read sanitized `MXCSR` status bits via `STMXCSR` **only if `fpu_ready == 1` / `CR4.OSFXSR == 1`** so a corrupted state cannot trigger `#UD` inside the handler; do not leak other Threads' state) | `FatalKernel` — `KernelFpuGuard` uses masked `MXCSR` defaults |
 
-1. **Architecture approval (current gate):** Review and accept this design (plus any required ADR/contract updates in Section 13).
-2. **Static audit tooling:** Implement and enable the MMX/FP ELF disassembly audit in CI while keeping the crate-root guard intact.
-3. **Capability discovery (read-only):** Extend `CpuSnapshot` / `CpuCapabilities` to read and log CPUID leaves `0x01`, `0x07.0`, `0x0D.0` without enabling `CR4.OSFXSR` / `CR4.OSXSAVE` yet.
-4. **CR0/CR4/XCR0 init & `CpuLocal` readiness:** Initialize FP/SIMD control registers and publish `fpu_ready` + `xsave_size` + `enabled_xcr0` after early boot.
-5. **Eager Thread FP/SIMD state management:** Add aligned save-area ownership and `FXSAVE`/`XSAVEOPT` eager save/restore in `ferrum_context_switch` (verified under QEMU multi-CPU-model tests).
-6. **Isolated dispatch pilot:** Add one non-critical optimized routine in an isolated assembly/compilation unit behind the post-init dispatch table, preserving the soft-float baseline on the core Kernel crate.
-7. **Re-evaluate crate-root guard:** Only if/when Rust/LLVM supports safe `#[target_feature]` on `x86_64-unknown-none` and per-function isolation is proven leakage-free, revisit relaxing the crate-root guard in a separate reviewed change.
+### 9.2 Baseline-safe execution paths (must never depend on FP/SIMD)
+
+The following paths **must remain pure generic soft-float** regardless of hardware capabilities or dispatch tier:
+1. `_start`, `entry.S`, early IDT/GDT/TSS setup.
+2. `EARLY_COM1`, `DIAG_BUFFER`, `NmiEmergencySlot`, panic handler, `ferrum_exception_fatal`.
+3. `publish_from_limine_requests`, `probe_and_validate_cpu`, `ensure_nx_enabled`.
+4. `KERNEL_PMM`, `KERNEL_VMM`, `CAP`, `IPC`, `PROCESS`, `DOMAIN`, `THREAD`, `SCHED` core logic.
+5. `exceptions.S` (`_exception_common`, `_nmi_entry`, `_irq_common`) and `syscall.S` (`_syscall_entry`, `_user_copy_bytes`).
+6. All `IST1` (`#DF`), `IST2` (`NMI`), and `IST3` (`#MC`) handlers.
+
+**Why soft-float Rust alone is insufficient:** As proven in Section 3.4, inline assembly (`core::arch::asm!("emms")`) and externally linked objects bypass Rust/LLVM target-feature checks. Therefore static ELF verification (Section 10) is required in addition to compiler flags.
 
 ---
 
-## 12. Explicit unresolved questions and risks
+## 10. MMX and FP/SIMD machine-code artifact audit design
 
-- **Maximum supported `XSAVE` area cap:** What fixed upper bound should Ferrum enforce for `CPUID.(0x0D,0):EBX` (e.g., 1024 B for AVX vs. 4096 B for future AVX-512) to preserve bounded Kernel allocation?
-- **`XSAVEOPT` vs. `XSAVE` vs. `XSAVEC`:** Whether `XSAVEOPT` is always preferred when advertised, and whether `XSAVEC` compaction is worth the extra layout complexity for Userspace-exposed state.
-- **Userspace `MXCSR` / x87 exception policy:** Whether Ring 3 Threads start with all FP/SIMD exceptions masked (`0x1F80` / `0x037F`) and how `#XM`/`#MF` should be reported via WP-10 fault handling.
-- **Rust/LLVM timeline:** Upstream resolution of `#[target_feature(enable = "sse*")]` on `x86_64-unknown-none` and deprecation of `-C target-feature=-mmx` / `+x87` (`rust-lang/rust#162235`).
-- **SMP synchronization:** Per-CPU `CR0`/`CR4`/`XCR0` initialization consistency when AP bring-up is added (single-core only today).
-- **Risk — `target-feature` leakage via dependencies:** Any future third-party crate or build script must not bypass `scripts/check-rust-target.py` or silently link prebuilt SIMD objects.
-- **Risk — QEMU TCG fidelity:** TCG emulation validates functional state switching and fault routing, not physical-hardware microarchitectural side channels or exact `#MC`/`#XM` corner timing.
+> **Design only:** Do **not** implement `scripts/check-kernel-no-mmx.py` until separately authorized.
+
+### 10.1 Scope and disassembler strategy
+
+- **Artifacts audited (every build profile):**
+  1. `target/x86_64-unknown-none/debug/kernel`
+  2. `target/x86_64-unknown-none/release/kernel` (fixes finding D3!)
+  3. Userspace ELFs: `diag-service`, `ring3-integration-test` (fixes finding D4!)
+- **Sections scanned:** Every `PT_LOAD` segment with `PF_X` set (executable code — not merely `.text`, catching custom sections such as `.text.*` or `.init`).
+- **Disassembler selection & pinning:**
+  - **Primary (CI):** `llvm-objdump -d --triple=x86_64 --x86-asm-syntax=att --disassemble-zeroes` with version pinned and printed in audit output (matches LLVM's encoding tables; currently host `23.1.8`, codegen `23.1.5` — pin matching version in CI).
+  - **Differential cross-check (optional/local):** GNU `objdump -d -M intel` (`libopcodes`), catching decoder disagreements.
+  - **Future Rust-native option:** `iced-x86` (pure Rust, exact register/instruction-group metadata, zero regex fragility on text formatting).
+
+### 10.2 Detection rules, allowlist, and CI behavior
+
+- **Forbidden outside explicit allowlist (check both AT&T `%reg` and Intel `reg` forms when cross-checking):**
+  - **MMX:** any operand referencing `%mm0`–`%mm7` / `mm0`–`mm7`, plus `emms`, `femms`, `movntq`, `maskmovq`.
+  - **x87 (baseline Kernel sections):** `fld*`, `fst*`, `fadd*`, `fsub*`, `fmul*`, `fdiv*`, `fninit`, `finit`, `fclex`, `fnclex`, `fild*`, `fist*`, `fxch`, `fwait`, `wait`, `fnstcw`, `fnstsw`, `fnstenv`, `fnsave`, `frstor`, `fcmov*`, `fcom*`, `fucom*`, `fprem*`, `fchs`, `fabs`, `frndint`, `fscale`, `fsqrt`, `fsin`, `fcos`, `fptan`, `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`, `ffree`, `fnop`, `fdecstp`, `fincstp` (note: `emms`/`fninit`/`fnclex`/`fildl` permitted *only* inside explicitly named state-management symbols once implemented).
+  - **SSE/AVX/AVX-512 (baseline Kernel sections):** any instruction referencing `%xmm*`/`xmm*`, `%ymm*`/`ymm*`, `%zmm*`/`zmm*`, `%k0`–`%k7`/`k0`–`k7`, or `fxsave*`/`fxrstor*`/`xsave*`/`xrstor*`/`xgetbv`/`xsetbv`/`ldmxcsr`/`stmxcsr`/`vldmxcsr`/`vstmxcsr`/`vzeroupper`/`vzeroall`.
+- **Explicit allowlist policy:**
+  - Currently **empty** for the soft-float Kernel and WP-10/WP-11 baseline binaries.
+  - After future FP/SIMD implementation, allowlist entries are **exact `(binary, section, symbol_name, allowed_class)` tuples** reviewed in code review — never wildcard sections or unreviewed files.
+- **CI failure behavior:** Any forbidden instruction outside the allowlist, undecodable byte sequence (`(bad)` / `.byte` in executable code), missing ELF segment, or missing/unpinned disassembler **fails CI non-zero**.
+- **False-positive / false-negative analysis:**
+  - *False positives:* embedded literal data tables in `.text` decoded as opcodes (mitigated by enforcing strict W^X/`.rodata` separation in `linker.ld` and checking `SYM` boundaries).
+  - *False negatives:* embedded data in a `PF_X` segment desynchronizing linear sweep past subsequent real instructions, unreachable dead bytes skipped if misaligned, or instructions inside un-audited external static archives not linked into the inspected ELF.
+  - *What it **proves**:* the inspected static ELF executable segments contain no decoded MMX/x87/SSE/AVX/AVX-512 instructions outside reviewed symbol boundaries.
+  - *What it **cannot** prove:* dynamically generated code (JIT — absent in Ferrum), runtime hardware behavior, `CR0`/`CR4`/`XCR0` correctness, or absence of side channels.
 
 ---
 
-## 13. Required ADR or contract changes
+## 11. Verification and test matrix (Host, Static, and QEMU/OVMF)
 
-No frozen contract or accepted ADR is modified by this review. Before implementation begins, the following reviews are required:
+### 11.1 Verified QEMU 11.1.3 CPU model probes (`qemu-11.1.3-1.fc45`, `-machine q35 -accel tcg`)
 
-- **`AC-06` (Execution / Thread / Exception boundaries):** Clarify Thread FP/SIMD save-area ownership, eager context-switch obligation, and `#NM`/`#MF`/`#XM` handling rules (currently hardware details remain open in `AC-06`).
-- **`AC-07` (Syscall entry/return / Userspace ABI):** Document whether Ring 3 may use x87/SSE/AVX freely across `SYSCALL`/`SYSRETQ`, and define initial `MXCSR` / `FCW` values for new Userspace Threads.
-- **New ADR (proposed):** Consider adding an ADR recording Ferrum's choice of (a) generic soft-float Kernel baseline + isolated runtime-dispatched units, (b) eager FP/SIMD context switching, and (c) dynamic `XSAVE` sizing with bounded cap and baseline fallback.
+Empirical results from QMP `query-cpu-model-expansion` (`type: "static"` and `"full"`) on `2026-12-22`:
 
+| Feature | `qemu64` | `Nehalem` | `Haswell` |
+|---|---|---|---|
+| `fpu` / `mmx` / `fxsr` | `true` / `true` / `true` | `true` / `true` / `true` | `true` / `true` / `true` |
+| `sse` / `sse2` / `pni` (SSE3) | `true` / `true` / **`true`** | `true` / `true` / `true` | `true` / `true` / `true` |
+| `ssse3` / `sse4.1` / `sse4.2` / `popcnt` | `false` / `false` / `false` / `false` | `true` / `true` / `true` / `true` | `true` / `true` / `true` / `true` |
+| `avx` / `avx2` / `fma` / `f16c` | `false` / `false` / `false` / `false` | `false` / `false` / `false` / `false` | **`true` / `true` / `true` / `true`** |
+| `xsave` / `xsaveopt` | `false` / `false` | `false` / `false` | **`true` / `true`** |
+| `xsavec` / `xsaves` / `xgetbv1` | `false` / `false` / `false` | `false` / `false` / `false` | **`false` / `false` / `false`** |
+| `bmi1` / `bmi2` / `aes` / `pclmulqdq` | `false` / `false` / `false` / `false` | `false` / `false` / `false` / `false` | `true` / `true` / `true` / `true` |
+| `avx512f` | `false` | `false` | `false` |
+| `smep` / `fsgsbase` / `rdrand` / `nx` / `syscall` | `false`/`false`/`false`/`true`/`true` | `false`/`false`/`false`/`true`/`true` | `true`/`true`/`true`/`true`/`true` |
+
+**Actual QEMU 11.1.3 TCG boot warnings:**
+- `qemu64`: **no** unsupported-feature warnings.
+- `Nehalem`: **no** unsupported-feature warnings.
+- `Haswell`: warns TCG does **not** support `pcid` (`01h.ECX[17]`), `tsc-deadline` (`01h.ECX[24]`), `hle` (`07h.0.EBX[4]`), `invpcid` (`07h.0.EBX[10]`), and `rtm` (`07h.0.EBX[11]`). **No** warnings for `sse4.2`, `avx`, `avx2`, `xsave`, `xsaveopt`, `fma`, `f16c`, `bmi1`, `bmi2`, `aes`, or `pclmulqdq`.
+
+*(Note: TCG gained AVX/AVX2/F16C/FMA3 emulation in QEMU 7.2. TCG validates functional instruction semantics and state save/restore — it does **not** model microarchitectural timing or speculative side channels such as LazyFP CVE-2018-3665.)*
+
+### 11.2 Test matrix
+
+| ID | Layer | Invariant(s) | Setup | Stimulus | Expected result | Failure condition | Evidence required |
+|---|---|---|---|---|---|---|---|
+| **T-H01** | Host | `BOOT-001`, `WP02-23` | Synthetic `CpuSnapshot` | Missing `FXSR`, `SSE2`, or `AVX && !XSAVE` | `validate_fp_capabilities` returns consistent downgraded tier | Panic or illegal tier selected | Passing `cargo test` |
+| **T-H02** | Host | `BOOT-001` | `max_basic_leaf < 0x07` or `< 0x0D` | Run capability parser | Leaves treated as zero; never reads unguarded leaf | Out-of-range/assumed bit set | Passing `cargo test` |
+| **T-H03** | Host | `RES-001` | Synthetic `CPUID.0D.0` | `xsave_size = 511`, `4097`, or `> xsave_size_max_all` | `XSAVE` rejected; falls back to `FXSAVE`/`Sse2` or `Baseline` | Accepts invalid/oversized buffer | Passing `cargo test` |
+| **T-H04** | Host | `ABI-003` | Synthetic `XCR0` validator | `XCR0=0`, `AVX && !SSE`, partial `AVX-512` (`[7:5] != 0b111`), reserved bit | Rejected before `XSETBV` | Would trigger `#GP(0)` | Passing `cargo test` |
+| **T-H05** | Host | `WP08-04`, `PROC-003` | Staged `initialize_user_thread` | Inject PMM failure on FP buffer allocation | `Err(ThreadInitError)` preserves `stack`, `address_space`; PMM conservation exact | Leaked frame or runnable Thread | Passing fault-injection test |
+| **T-H06** | Host | `SEC-001`, `MEM-005` | `FpuSaveArea` init & reclaim | Init clean buffer; dirty bytes; destroy | Initial `FCW=0x037F`, `MXCSR=0x1F80 & mask`, `XSTATE_BV=0`; zeroed on free | Non-zero residual or misalignment | Passing `cargo test` |
+| **T-H07** | Host | `SCHED-002` | Dispatch table model | Read before publication vs after `Release` | Pre-init returns `Baseline`; post-init returns only verified tier | Early non-baseline call | Passing `cargo test` |
+| **T-H08** | Host | `WP06`, `IRQ-001` | `KernelFpuGuard` model | Nested `begin()`, HardIRQ/NMI context, block attempt | Rejected/panics deterministically; restores prior state | Reentrancy or blocking allowed | Passing `cargo test` |
+| **T-H09** | Host | `WP02-23` | `cpu.rs` gap closure | `PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, `PagingNotActive` snapshots | Each rejected with exact `CpuError` | Any unchecked path passes | Passing `cargo test` |
+| **T-S01** | Static | `ABI-002` | CI + local | `scripts/check-rust-target.py` (+ `--self-test`), incl. `avx512f` | Rejects drifted flags & forbidden features | Any bypass accepted | CI log |
+| **T-S02** | Static | `SEC-001`, `IRQ-001` | Debug + Release kernel + `ferrum-rt` ELFs | `scripts/check-kernel-no-mmx.py` (proposed) | Zero `%mm0`–`%mm7`/`emms`/unlisted SIMD outside allowlist | Any unlisted instruction or `(bad)` | CI log + tool version |
+| **T-S03** | Static | `ABI-001` | Release build | `check-kernel-elf.py` on **both** Debug and Release ELFs (fixes D3) | W^X, entry, IDT, alignment valid | Release unchecked or fails | CI log |
+| **T-Q01** | QEMU/OVMF | `BOOT-001`, `SCHED-001` | `-cpu qemu64` | Boot production `kernel-image` | `FXSAVE`/`Sse2` tier (no `XSAVE`/`AVX`/`SSE4.2`); WP-11/12 pass | `#UD`, panic, or wrong tier | Serial marker + log |
+| **T-Q02** | QEMU/OVMF | `BOOT-001` | `-cpu Nehalem` | Boot production `kernel-image` | `FXSAVE`/`Sse42` tier (no `XSAVE`/`AVX`) | `#UD` or false `AVX` | Serial marker + log |
+| **T-Q03** | QEMU/OVMF | `BOOT-001` | `-cpu Haswell` | Boot production `kernel-image` | `XSAVEOPT`/`Avx2` tier, `XCR0[2:0]==0b111`, verified size `<=4096` | `#GP`, `#UD`, or `XSAVEC` assumed | Serial marker + log |
+| **T-Q04** | QEMU/OVMF | `RES-001` | `-cpu Haswell,-xsave` (or synthetic cap test) | Boot kernel | Graceful fallback to `FXSAVE`/`Sse42` (or `Sse2`/`Baseline`), zero abort | Boot abort or `#UD` | Serial marker + log |
+| **T-Q05** | QEMU/OVMF | `PROC-003`, `SCHED-001` | `-cpu Haswell` (and `qemu64`) | Two User Threads write distinct XMM/YMM patterns across preemptions | Zero cross-Thread register corruption | Pattern mismatch | Ring 3 test exit 0 |
+| **T-Q06** | QEMU/OVMF | `ABI-003`, `SEC-001` | `-cpu qemu64` / `Haswell` | Ring 3 triggers `#XM` (unmasked div-by-zero) & `#UD` (disabled op) | `TerminateUser` with bounded metadata; Kernel & other Threads survive | Kernel panic or hung Domain | Serial marker + log |
+| **T-Q07** | QEMU/OVMF | `SYS-001`, `ABI-003` | `-cpu qemu64` | Ring 3 executes `movaps` on entry stack after D1 fix | No `#GP(0)` (`RSP % 16 == 8` at `_start`) | `#GP(0)` on entry | Ring 3 test exit 0 |
+
+**Explicitly unverified / physical-hardware-only:** microarchitectural side channels (LazyFP CVE-2018-3665, MDS/TAA), AMD `FIP`/`FDP`/`FOP` physical errata (CVE-2006-1056), `#MC` injection, real Intel/AMD `XSAVEOPT` latency, and `AVX-512` execution.
+
+---
+
+## 12. Proposed contract deltas (`AC-06`, `AC-07`) and proposed `ADR-43`
+
+> **PROPOSED — NOT ACCEPTED.** No frozen contract (`AC-06`, `AC-07`, `FREEZE-01`) or accepted ADR (`ADR-01`–`ADR-42`) has been modified. Per `FREEZE-01` §6, reopening a frozen contract requires owner acceptance when an architectural fact, security obligation, or required feature warrants it.
+
+### 12.1 Proposed `AC-06` deltas (`06-boot-platform-scheduler.md`)
+
+- **Classification:** *Required for complete design + owner approval needed* (`AC-06` currently leaves the CPU feature matrix explicitly open).
+- **Proposed additions:**
+  1. **§5 (CPU feature policy):** State that compiler permission, hardware `CPUID` support, `CR0`/`CR4`/`XCR0`/`MXCSR` initialization, per-CPU publication, and per-Thread state ownership are five distinct gates; optional features fall back to the generic soft-float `Baseline`; `target-cpu=native` is forbidden; before dispatch publication, every path remains on `Baseline`.
+  2. **§6 (Interrupt safety):** Explicitly classify `#NM` (7) in Kernel context as fatal (no lazy switching); HardIRQ, NMI (`IST2`), `#DF` (`IST1`), `#MC` (`IST3`), and panic/fatal handlers never assume FP/SIMD availability; scoped Kernel FP use requires non-reentrant, preemption-disabled `KernelFpuGuard` forbidding blocking and nesting.
+  3. **§8 (Scheduler contract):** Record eager FP/SIMD save/restore as an obligation of every switch involving a Thread with an FP/SIMD state buffer (and clean-init restore when switching to a Kernel-only Thread), preserving `IF=0` / lock-free switch invariants (`SCHED-001`, `SCHED-002`).
+- **Remains implementation-level / future-compatible:** Exact `fpu_ops.S` symbol names, future SMP intersection mechanics, and `XSAVEC`/`XSAVES`/`AVX-512` opt-in.
+
+### 12.2 Proposed `AC-07` deltas (`07-userspace-abi-security.md`)
+
+- **Classification:** *Required for complete design + owner approval needed* (`AC-07` §5 `ABI layering` is partially frozen: only its subsections `Syscall entry and return constraints` and `Fault-contained user-memory access` are frozen per `FREEZE-01` §2; other sections are proposed).
+- **Proposed additions:**
+  1. **§5 (`Syscall entry and return constraints` — proposed addendum):** Ring 3 Threads on FP/SIMD-capable CPUs own x87/SSE/AVX (within OS-enabled `XCR0`) across `SYSCALL`/`SYSRETQ`/`IRETQ`; soft-float Kernel stubs do not clobber them; any future Kernel-side FP operation must save/restore the calling Thread's state via `KernelFpuGuard`. Initial Ring 3 entry stack obeys System V AMD64 alignment (`RSP % 16 == 8` at `_start` entry).
+  2. **§6 (Runtime / Thread bootstrap — proposed):** New Userspace Threads start with deterministic clean FP/SIMD state (`FCW=0x037F`, `MXCSR=0x1F80 & MXCSR_MASK`, zeroed vector registers; AMD `FIP`/`FDP`/`FOP` mitigation applied).
+  3. **§8/§9 (Fault reporting — proposed):** Ring 3 `#MF`, `#XM`, `#UD`, and `#NM` faults route to bounded `TerminateUser` fault containment with metadata-only diagnostics (`SEC-002`), triggering full Process/Domain teardown.
+- **Remains future-compatible:** Userspace signal/exception delivery for recoverable `#XM`/`#MF` (if ever added), `PT_TLS` / `FS_BASE`, and ABI stabilization (`ABI-002`).
+
+### 12.3 Proposed `ADR-43` content (next free number after accepted `ADR-01`–`ADR-42`)
+
+> **Proposed title:** `ADR-43 — Soft-float Kernel Baseline, Isolated Dispatch, Eager FP/SIMD Switching, and Bounded XSAVE Sizing`
+> **Status:** `PROPOSED — NOT ACCEPTED` (NOT added to `DECISIONS.md`)
+
+1. **Context:** On pinned `rustc 1.100.1` / `LLVM 23.1.5` targeting `x86_64-unknown-none`, `#[target_feature(enable = "sse*"/"avx*")]` is blocked by `#[deny(x86_softfloat_sse)]` (`rust-lang/rust#117938`), `x87` is unstable (`#150261`), `mmx` is LLVM codegen-only (`#162235`), and global SIMD flags would taint early-boot, interrupt, NMI, and panic paths.
+2. **Decision (proposed):**
+   - Keep the core `ferrum-kernel` crate compiled on the generic soft-float `x86_64-unknown-none` baseline (`no-redzone`, static relocation, kernel code model, no `target-cpu=native`).
+   - Isolate any optimized SIMD Kernel routines in separately compiled integer-only C-ABI assembly units (or future ABI-clean staticlib crates with cross-unit LTO disabled) behind a one-time `Release`/`Acquire`-published immutable runtime dispatch table with `Baseline` fallback.
+   - Adopt **eager** per-Thread FP/SIMD context switching using `XSAVEOPT64` → `XSAVE64` → `FXSAVE64` → `None`, with clean-init state restoration for Kernel-only transitions and AMD `FIP`/`FDP`/`FOP` leak mitigation.
+   - Enforce dynamic `CPUID.(0x0D, 0):EBX` sizing with a bounded page-aligned cap (`4096` B recommended) and non-reentrant, preemption-disabled `KernelFpuGuard` for any Kernel-side FP/SIMD routine.
+   - Enforce artifact-level ELF disassembly auditing for MMX/FP/SIMD across Debug, Release, and Userspace ELFs.
+3. **Consequences:** Preserves early-boot/NMI/`#DF`/panic safety and LazyFP resistance; incurs one-page (4 KiB) per FP-owning User Thread and a small eager save/restore cost (minimized by `XSAVEOPT`); avoids C toolchain dependencies; keeps `AVX-512` future-compatible without committing to it now. Revisit `#[target_feature]` only after a future Rust/LLVM release resolves `#117938`.
+
+---
+
+## 13. Failure, rollback, recovery, security analysis, and implementation sequencing
+
+### 13.1 Failure, rollback, and recovery matrix
+
+| Failure scenario | Deterministic behavior | Recovery / fallback |
+|---|---|---|
+| `FXSR` or `SSE2` absent in `CPUID.01H` | Leave `CR4.OSFXSR=0`, `save_mode=None`, `fpu_ready=0` | Stay on `Baseline`; boot proceeds normally |
+| `XSAVE`/`OSXSAVE` absent, inconsistent, or `XSETBV` unavailable | Clear/skip `CR4.OSXSAVE` | Fall back to `FXSAVE` (`Sse42` or `Sse2`) |
+| `CPUID.(0x0D,0):EBX > MAX_SUPPORTED_XSAVE_SIZE` | Attempt `XCR0 = x87\|SSE`; if still invalid, skip `XSAVE` | Fall back to `FXSAVE`/`Sse42`/`Sse2` or `Baseline` |
+| `XGETBV(0)` readback mismatch after `XSETBV` | Do not publish `XSAVE` readiness | Fall back to `FXSAVE` or `Baseline`; log bounded metadata error |
+| PMM exhaustion allocating Thread `fpu_state` | Return `Err(ThreadInitError)` preserving `stack` + `address_space` | Caller rolls back Process/Domain cleanly; exact PMM conservation (`WP08-04`) |
+| Thread teardown / uncertain reclaim | Zero buffer before freeing; if teardown incomplete, **quarantine** extent | Frame never re-enters free pool while uncertain (`LIFE-003`) |
+| Nested or blocking `KernelFpuGuard` | Panic / fatal Kernel invariant violation (never corrupts state silently) | Controlled halt + bounded diagnostic capture (`REC-001`) |
+| Ring 3 `#MF`, `#XM`, `#UD`, `#NM` | Contain via `TerminateUser` + full Process/Domain cleanup | Kernel and sibling Processes keep running |
+| Kernel `#MF`, `#XM`, `#UD`, `#NM` | `FatalKernel` | Controlled halt + bounded diagnostic capture |
+
+### 13.2 Security analysis and residual risks
+
+- **Cross-Thread state leaks:** Mitigated by eager switching, deterministic clean-init (`FCW=0x037F`, `MXCSR=0x1F80 & mask`, `XSTATE_BV=0`), clean-init template restore when entering Kernel-only Threads, and zero-on-free before frame reuse.
+- **LazyFP (CVE-2018-3665):** Eliminated by design (no `CR0.TS=1` lazy switching).
+- **AMD `FIP`/`FDP`/`FOP` leak (CVE-2006-1056 / XSA-52):** Mitigated by vendor-gated clearing sequence before Ring 3 `FXRSTOR`/`XRSTOR`.
+- **Supply-chain / `target-feature` drift:** Residual risk if future crates or build scripts override `RUSTFLAGS` (like current `build-uefi-image.sh:42-55` for `ferrum-rt`). Mitigated by extending `check-rust-target.py` (incl. `avx512f`) and auditing **built ELF artifacts**.
+- **Syscall return register contents:** Safe only while Kernel stays soft-float and eager switch isolates Threads. If a `KernelFpuGuard` routine runs inside a syscall, `Drop` **must** restore the calling Thread's saved state (or clean-init template).
+- **QEMU TCG vs. physical hardware:** Functional emulation only; microarchitectural side channels (MDS/TAA/Zenbleed-class), exact `#MC` timing, and physical silicon errata require future bare-metal testing.
+
+### 13.3 Implementation sequencing (only after separate owner authorization)
+
+1. **Pre-enablement hardening (prerequisites):** Fix `process_loader.rs:536` `RSP % 16 == 8` alignment (**D1**); add `avx512f` to `kernel.rs` & `check-rust-target.py` (**D2**); add Release ELF check to CI (**D3**); validate `ferrum-rt` build flags (**D4**); ensure `TerminateUser` runs full Process/Domain teardown (**D5**); extend `SwitchPlan` + `ferrum_context_switch` ABI so both User-Thread and Kernel-only switch paths share FP-aware switching (**D6**); fill `cpu.rs` unit-test gaps (`PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, `PagingNotActive`).
+2. **Artifact audit tooling:** Implement and enable `scripts/check-kernel-no-mmx.py` on Debug, Release, and `ferrum-rt` ELFs while keeping the crate-root guard intact.
+3. **Read-only CPUID extension:** Extend `CpuSnapshot` / `CpuCapabilities` for leaves `0x01`, `0x07.0`, `0x0D.0/.1/n`, and vendor string — no control-register writes yet.
+4. **`CR0`/`CR4`/`XCR0`/`MXCSR` init & `CpuLocal` publication:** Initialize hardware state (after `install_wp10_cpu_local`), initialize the 64 B-aligned clean-init template buffer, read back, verify, and publish `fpu_ready`.
+5. **Eager Thread FP/SIMD state management:** Add pre-allocated `FpuStateHandle` to `ThreadSlot`, `ThreadInitError`, `ReclaimedThreadResources`, clean-init, zero-on-free, AMD `fnclex; emms; fildl` clear, and eager switch across extended `SwitchPlan` + `ferrum_context_switch`; run full QEMU matrix (`qemu64`, `Nehalem`, `Haswell`, restricted no-`XSAVE`).
+6. **Isolated dispatch pilot:** Add one non-critical integer-ABI assembly routine (e.g., bulk memory copy/zero) behind the immutable `Release`/`Acquire` dispatch table plus `KernelFpuGuard`, keeping core `ferrum-kernel` soft-float.
+7. **Future crate-root guard re-evaluation:** Revisit only if a future Rust/LLVM release resolves `rust-lang/rust#117938` and passes full leakage audits.
 
 ---
 
@@ -299,3 +586,56 @@ The following items were identified during the independent WP-11 implementation 
 - **Acceptance evidence:** Assert exact PMM accounting/counter conservation, retained handle identity and ownership, and that no live or unreclaimed frame extent is silently dropped. Verify recovery or continued quarantine behavior according to the final reclaim contract.
 
 These are independent VMM/PMM resource-ownership hardening tasks. They should be assigned to a dedicated future implementation package or explicitly scheduled work item when their implementation is authorized; they must not be pulled into WP-13's CPU design deliverables by implication.
+
+---
+
+## 15. Resolved analysis of prior open questions
+
+| Prior open question | Alternatives evaluated | Recommendation & rationale | Confidence / owner approval |
+|---|---|---|---|
+| **1. Maximum `XSAVE` area cap** | 1024 B (AVX only); 2048 B (sub-page); **4096 B (1 page)**; unbounded | **`4096` B (`PAGE_SIZE`)** — enforces `RES-001` bounded allocation, fits `x87+SSE+AVX` (~832 B) *and* future `AVX-512` (~2688 B) with 1 frame/Thread and natural 4 KiB alignment (no sub-page allocator needed). | High; **owner approval requested** (policy limit) |
+| **2. `XSAVE` vs `XSAVEOPT` vs `XSAVEC`** | `XSAVE` only; **`XSAVEOPT` preferred + `XSAVE` fallback**; `XSAVEC` | **`XSAVEOPT` preferred, `XSAVE` fallback, `FXSAVE` fallback; defer `XSAVEC`/`XSAVES`.** `XSAVEOPT` adds init+modified optimization with zero compaction layout complexity; QEMU 11.1.3 `Haswell` advertises `xsaveopt=true`, `xsavec=false`, `xsaves=false`. | High; engineering decision (low risk) |
+| **3. User `MXCSR` / x87 exception policy** | Unmasked traps; **all masked (`0x1F80 & mask`, `0x037F`) + `TerminateUser` on explicit unmask** | **Masked defaults + `TerminateUser` on unmasked `#XM`/`#MF`** — matches System V ABI / IEEE-754 default expectations and WP-10 fault containment; avoids surprising traps in Ring 3 runtimes. | High; **owner approval requested** (part of `AC-07` delta) |
+| **4. Rust/LLVM target-feature limitations** | `#[allow(x86_softfloat_sse)]`; global flags; **Approach C (isolated asm)**; C units | **Approach C** — verified empirically that `#[allow]` emits contradictory `+soft-float,+sse,+sse2` IR (`#117938`). Track upstream `#117938`, `#150261`, `#162235` on toolchain upgrades. | Very high; forced by pinned `rustc 1.100.1` |
+| **5. Future SMP initialization consistency** | Per-CPU independent tiers; **homogeneous minimum-tier intersection** | **Homogeneous intersection** — each AP runs full discovery/init; dispatch tier equals the minimum verified tier across online CPUs (keeps migration `#UD`-free with zero IPI complexity). Single-core only today. | High; future-compatible (no SMP yet) |
+
+---
+
+## 16. Minimal owner decisions required
+
+Only genuinely high-impact architectural/contract decisions require owner approval before a future implementation mission is authorized:
+
+| # | Decision | Recommended choice | Alternatives | Consequence of each |
+|---|---|---|---|---|
+| **OD-1** | Accept **`ADR-43`** architecture (soft-float Kernel + isolated integer-ABI asm dispatch + eager switching) | Accept `ADR-43` as proposed in §12.3 | Wait for Rust/LLVM `#117938` fix; or permit global SIMD / C units | Accepting enables safe single-core implementation without weakening early-boot/NMI safety. Waiting stalls SIMD indefinitely; global flags/C break safety or Rust-first policy. |
+| **OD-2** | Authorize proposed **`AC-06` and `AC-07` deltas** (§12.1–12.2), incl. masked `MXCSR`/`FCW` defaults and `TerminateUser` fault routing | Authorize bounded addenda (leaving `AVX-512`/signals deferred) | Defer Ring 3 FP/SIMD indefinitely; or deliver POSIX signals first | Authorizing lets Ring 3 use SSE/AVX safely with deterministic containment. Deferring keeps Ring 3 integer-only; signals expand scope sharply. |
+| **OD-3** | Set **`MAX_SUPPORTED_XSAVE_SIZE`** cap | **`4096` bytes** (1 page/Thread) | `1024` B (AVX only); `2048` B | `4096` B avoids sub-page allocator complexity and stays `AVX-512`-ready at 4 KiB/User Thread (max **`128 KiB`** across global ceiling `MAX_THREADS = 32` in `thread/mod.rs:19`). `1024` B saves no memory if backing by 4 KiB frames and blocks future `AVX-512`. |
+| **OD-4** | Authorize **separate implementation mission** after accepting WP-13 (including D1–D6 prerequisites) | Authorize separately from WP-14 (or explicitly schedule D1/D3/D4 first) | Leave WP-13 design-only | Keeps WP-13 strictly design-only until owner explicitly lifts implementation gate. |
+
+---
+
+## 17. Authoritative references and provenance
+
+### Verified directly in this environment (`2026-12-22`)
+- **Pinned toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `LLVM 23.1.5`, `target x86_64-unknown-none` (`--version --verbose`, `--print cfg`, `--print target-features`, `#[target_feature]` metadata probes, `--emit=llvm-ir`, inline `asm!` object probe).
+- **Disassemblers:** `llvm-objdump` (`LLVM 23.1.8`), GNU `objdump` (`2.47.20260726`).
+- **QEMU:** `qemu-system-x86_64` `11.1.3` (`qemu-11.1.3-1.fc45`) via QMP `query-cpu-model-expansion` (`static` & `full`) and `-accel tcg -S` boot warnings.
+- **Rust issue references echoed directly by `rustc 1.100.1`:** `rust-lang/rust#117938` (`x86_softfloat_sse`), `rust-lang/rust#150261` (`x87`), `rust-lang/rust#150249` (`ermsb`), `rust-lang/rust#162235` (`-C target-feature` phase-out warnings).
+
+### External authoritative specifications
+- **Intel® 64 and IA-32 Architectures Software Developer's Manual (SDM)** (Order Nos. `253665`/`325462`): Vol. 1 Ch. 8 (x87, `FCW=0x037F`), Ch. 9 (MMX/`EMMS`), Ch. 10–11 (SSE/SSE2, `MXCSR=0x1F80`, `MXCSR_MASK` offset `0x1C`, `0xFFBF` legacy fallback), Ch. 13 (`XSAVE` feature set: 13.1–13.6, `XSAVE`/`XRSTOR`/`XSAVEOPT`/`XSAVEC`/`XSAVES`, 64 B alignment, `XCR0` rules, `XCOMP_BV[63]`); Vol. 2A (`CPUID` leaves `0x01`, `0x07.0`, `0x0D.0/.1/n`; `XGETBV`/`XSETBV`); Vol. 3A Ch. 2.5 (`CR0`/`CR4`), Ch. 6.15 (`#UD`=6, `#NM`=7, `#MF`=16, `#XM`=19).
+- **AMD64 Architecture Programmer's Manual, Vol. 2: System Programming** (Pub. No. `24593`): `FXSAVE`/`FXRSTOR`, `FFXSR` (`EFER[14]`), and non-saving `FIP`/`FDP`/`FOP` behavior (**CVE-2006-1056**, **CVE-2013-2076** / Xen **XSA-52**).
+- **The Rust Reference — Code generation attributes (`target_feature`)** (`doc.rust-lang.org/reference/attributes/codegen.html`), **RFC 2045**, **RFC 2396** (`target_feature_11`, Rust 1.86+), Rust PR `#136146` (`"rustc-abi": "x86-softfloat"`).
+- **LLVM `x86_mmx` deprecation / Rust `stdarch` MMX removal**; **QEMU `target/i386/cpu.c`** (TCG AVX/AVX2/F16C/FMA3 since QEMU 7.2).
+
+### Comparative OS notes (non-normative)
+- **Linux (`arch/x86/kernel/fpu/`):** eager switching default since Linux 4.6; reinforced by **LazyFP (CVE-2018-3665)**; `kernel_fpu_begin()`/`end()` non-reentrant, preempt-disabled; dynamic `CPUID.0DH` `fpstate` sizing.
+- **FreeBSD:** explicit `fpu_kern_enter()`/`fpu_kern_leave()` guards.
+- **seL4:** CVE-2018-3665 motivated explicit capability-bound FPU object design discussions (Pre-RFC `seL4_TCB_BindFPU`) to eliminate implicit lazy-trap leaks.
+
+### Items explicitly flagged for primary-PDF / upstream check prior to implementation
+1. Exact latest Intel SDM revision month/year and Ch. 13.7–13.11 subsection numbering (differs across older vs. newer SDM editions).
+2. Intel SDM Vol. 1 Ch. 12 title (SSE3–SSE4) and exact `CPUID.07H.0` `EBX`/`ECX`/`EDX` bits for future `AVX-512` subfeatures beyond `AVX2` (`EBX[5]`) and `AVX512F` (`EBX[16]`).
+3. Exact AMD64 APM Vol. 2 revision date and section numbers for `FFXSR`/`XSAVE`/`MXCSR` in the latest PDF.
+4. Built-in `x86_64-unknown-none` nightly target JSON verbatim text (stable `rustc 1.100.1` blocks `-Z unstable-options --print target-spec-json`).
+5. Exact LLVM 20–23 PR/commit finalizing `x86_mmx` removal and exact FreeBSD/seL4 mainline source caps.
