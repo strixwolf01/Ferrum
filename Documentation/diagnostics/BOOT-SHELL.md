@@ -1,0 +1,33 @@
+# Boot and Kernel Diagnostic CLI Shell
+
+**Status:** Planned future stage after WP-13; not designed, implemented, or authorized for implementation.
+
+## Purpose
+
+Provide a very small command-line interface for boot-time and Kernel diagnostics, repeatable self-tests, and useful QEMU/OVMF debugging. This is a diagnostic and development facility, not a general-purpose user shell.
+
+## Intended scope
+
+Planning-level outcomes:
+- bounded line input and output;
+- a minimal command parser with a small allow-list;
+- read-only summaries of validated boot state and available Kernel diagnostic state;
+- explicit commands for registered self-tests and diagnostic routines;
+- deterministic pass/fail output suitable for serial logs and automated tests;
+- clear separation between production-safe diagnostics and test-only commands.
+
+The shell must not imply unrestricted Kernel memory editing or arbitrary register mutation. It must not be required for normal boot or panic reporting.
+
+## Decisions intentionally left open
+
+- Kernel diagnostic context versus a tiny Userspace process;
+- serial-only first transport versus later console/input support;
+- command registration, authorization, and test-only command gating;
+- output framing and CI capture;
+- which Kernel subsystems expose safe inspection or self-test commands.
+
+These choices belong to a later architecture decision stage. See [POST-13-A in the Hybrid roadmap](../architecture/docs/HYBRID-ROADMAP.md#post-13-a--basic-boot-and-kernel-diagnostic-cli-shell).
+
+## Verification expectations
+
+The eventual stage should include parser boundary tests, malformed and oversized input rejection, authorization tests, bounded output, deterministic command results, and QEMU/OVMF transcripts. At least one Kernel self-test should be invocable through the shell before the stage is considered complete.

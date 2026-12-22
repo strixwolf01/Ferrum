@@ -1,0 +1,67 @@
+# Ferrum Hybrid Architecture — Subsystem Responsibility Map
+
+**Status:** Architecture consolidation for review.  
+**Normative inputs:** Accepted ADR-01–ADR-31 and the explicitly scoped frozen contracts.  
+**Decision effect:** None. This map restates accepted boundaries, identifies documentation ownership, and marks unresolved details; it does not create new architecture decisions or authorize implementation.
+
+## 1. How to read this map
+
+Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolated Userspace services and a hybrid driver model. “Kernel” and “Userspace” describe trust and execution boundaries, not a requirement that every subsystem be a separate process or crate.
+
+- **Accepted:** responsibility follows an accepted ADR or frozen contract.
+- **Proposed:** a candidate decomposition that still requires architecture review.
+- **Deferred:** intentionally outside the current first vertical slice.
+- **Implemented:** only when supported by implementation and verification records; a documentation entry alone never establishes this status.
+
+## 2. Responsibility matrix
+
+| Subsystem | Primary responsibility | Boundary / ownership | Current documentation | Status |
+|---|---|---|---|---|
+| Boot | Firmware handoff, adapter, normalized Boot Contract, early memory ownership | Boot layer publishes validated facts; Kernel consumes normalized contract | [Boot](../../boot/README.md), AC-06 | First-slice implementation exists |
+| Architecture Layer | CPU/ISA mechanisms, entry/exit, low-level context operations | Kernel; architecture-specific, not platform policy | [Architecture-specific](../../arch/README.md), AC-06 | First-slice scope |
+| Platform Layer | Firmware/platform discovery, topology, timers and interrupt-controller discovery | Kernel platform mechanisms; ACPI is not a generic HAL responsibility | [Firmware and Platform](../../firmware/README.md), ADR-23 | Accepted boundary; broader work deferred |
+| Interrupt Core | Interrupt mechanics, dispatch, bounded deferred handoff | Kernel mechanism; device-specific meaning remains with device subsystems | AC-06 | First-slice scope |
+| Physical Memory Manager | Physical frame inventory, allocation, accounting and safe reclamation | Kernel; physical-frame identity and state remain PMM-owned | [Memory](../../memory/README.md), AC-03 | First-slice implementation exists |
+| Virtual Memory Manager | Address Spaces, page tables, mappings and invalidation | Kernel; mapping lifetime and authority are explicit | [Memory](../../memory/README.md), AC-03 | First-slice implementation exists |
+| Process Manager | Process creation, management and lifecycle | Kernel; distinct from execution and resource identity | [Process model](../../process/README.md), AC-02 | First-slice implementation exists |
+| Thread Manager and Scheduler | Thread execution state, scheduling and context transitions | Kernel; Thread is independently schedulable | [Scheduler](../../scheduler/README.md), AC-02/06 | First-slice implementation exists |
+| Capability / Security | Authority validation, rights/scope, revocation and security reference checks | Kernel-enforced mechanism; Handle is not authority | [Security](../../security/README.md), AC-01/07 | First-slice implementation exists |
+| IPC Core | Bounded inter-domain communication, completion and transfer mechanics | Kernel mechanism; not a universal I/O broker | [IPC](../../ipc/README.md), AC-04 | First-slice implementation exists |
+| I/O Manager | Generic request lifecycle, queueing, completion and cancellation mechanics | Kernel; no device-family or filesystem/network policy | [I/O Manager](../../io-manager/README.md), ADR-11/20, AC-05 | Accepted responsibility; detailed contract proposed/deferred |
+| Device Subsystems | Device-family semantics and resource-specific operations | Kernel or Userspace according to reviewed driver placement; no universal Device Object | [Driver model](../../driver-model/README.md) | Accepted direction; details deferred |
+| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Shared Kernel-enforced authority boundary; execution may be user or kernel mode | [Driver API](../../driver-api/README.md), ADR-04/21, AC-05 | Accepted minimal direction; detailed contract proposed/deferred |
+| Service Supervisor | Service startup/monitoring coordination and failure reporting | Userspace policy; does not automatically own all service resources | [Service model](../../services/README.md), ADR-16 | Accepted role; restart/recovery semantics deferred |
+| Device Management | Device discovery/binding policy and coordination with driver services | Candidate Userspace service; privileged operations remain Kernel-authorized | [Device management](../../device-management/README.md) | Proposed decomposition |
+| Storage Management | Storage discovery, volume policy and coordination | Candidate Userspace service; device/driver mechanics remain below | [Filesystems and storage](../../filesystems/README.md) | Proposed decomposition |
+| Filesystem | Namespace, file/directory semantics, caching and persistence policy | Primarily Userspace service; Kernel supplies only reviewed primitives | [Filesystems](../../filesystems/README.md), ADR-03/16 | Accepted placement direction; API deferred |
+| Networking | Protocol stack, sockets/policy and network service behavior | Primarily Userspace services; Kernel supplies bounded mechanisms and device access | [Networking](../../networking/README.md), ADR-03/16 | Accepted placement direction; API deferred |
+| Graphics / Compositor | Display composition, windowing and graphics policy | Userspace services; device access via reviewed driver boundary | Future Userspace documentation | Deferred |
+| Input | Input policy, device aggregation and event distribution | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
+| Audio | Audio policy, mixing and application-facing interfaces | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
+| Session / Application Runtime | User sessions, launch policy and application environment | Userspace | Future Userspace documentation | Deferred |
+| Diagnostic CLI | Restricted command interpreter for boot/Kernel inspection and repeatable tests | Placement and transport remain open; see [planned shell stage](../../diagnostics/BOOT-SHELL.md) | Diagnostics | Future stage after WP-13; not designed or implemented |
+
+## 3. Cross-cutting boundary rules
+
+1. **Mechanism versus policy:** Kernel enforces authority, isolation, bounded resource use, and hardware safety. Userspace services own higher-level policy where the accepted architecture places it there.
+2. **IPC versus I/O:** IPC is inter-domain communication. I/O Manager is generic device-I/O request lifecycle machinery. Neither replaces the other.
+3. **Driver framework versus device semantics:** the common driver contract defines lifecycle and request mechanics; device-family protocols remain in their own subsystems.
+4. **Ownership versus dependency:** a service dependency does not make the dependent service the lifecycle owner of another resource.
+5. **Driver execution mode:** user-mode drivers are preferred when practical; kernel-mode drivers require a concrete technical justification. The detailed policy remains open.
+6. **Resource identity:** identity, Handle, Capability, and lifecycle ownership remain distinct. No universal Device Object or mandatory global Resource Registry is introduced by this map.
+7. **DMA and interrupts:** no driver may infer DMA, bus-mastering, or interrupt authority from discovery alone. The required grant, quiescence, and revocation contracts remain to be designed and reviewed.
+
+## 4. Explicitly unresolved (decision-stage inputs)
+
+This map intentionally does not choose:
+- exact I/O Manager request representation or whether it is one subsystem or a small set of cooperating components;
+- the Device Management / Service Supervisor split and their exact authority;
+- driver registration, discovery, binding, loading, isolation, and failure policy;
+- kernel-mode driver admission and trust requirements;
+- DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics;
+- interrupt delivery to user-mode drivers;
+- storage discovery, block request API, cache ownership, and filesystem service decomposition;
+- network device integration, protocol layering, socket/API compatibility, and packet ownership;
+- diagnostic shell execution context, console transport, command set, and authorization.
+
+These items are collected for later explicit decisions. They must not be inferred from this responsibility map.

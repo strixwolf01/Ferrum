@@ -1,14 +1,14 @@
 # Ferrum Kernel — Architecture Overview
 
-**Status:** Baseline derived from accepted ADR-01–ADR-29.  
-**Product:** General-purpose operating system; desktop is the first serious target.  
+**Status:** Baseline derived from accepted ADR-01–ADR-31 and the scoped contract freeze records.  
+**Product direction:** General-purpose operating system; desktop is a possible long-term target.  
 **Kernel:** Modular Hybrid Kernel with resource-centric design and capability-based security.
 
 ## 1. Architectural identity
 
 Ferrum Kernel is the only project identity. “Ferrum” names the Kernel itself. The current development effort focuses on the Kernel and the components needed to validate it incrementally. A complete operating system is a possible long-term outcome, not the current product claim. See [ADR-29](ADR-29-ferrum-kernel-identity.md).
 
-Ferrum retains a substantial kernel-mode executive while supporting user-mode services and both user-mode and kernel-mode drivers. Windows NT is a structural reference for modular executive organization, not a template to copy.
+Ferrum retains a substantial Kernel-mode executive while supporting Userspace services and both user-mode and kernel-mode drivers. Windows NT is a structural reference for modular executive organization, not a template to copy.
 
 Guiding principles:
 - Maximum Capability, Minimum Complexity.
@@ -18,27 +18,39 @@ Guiding principles:
 - Reclaim resources only when safety/quiescence is established.
 - Virtual-first, reproducible validation.
 
-## 2. Kernel and user-space boundaries
+## 2. Kernel and Userspace boundaries
 
 ### Kernel-mode executive
-- Memory Manager
-- Process and Thread Manager
-- Scheduler
-- narrowly scoped Object/Handle Manager
-- Security Reference Monitor and capability validation
-- IPC core
-- limited I/O Manager
-- interrupt and architecture/platform mechanisms
+
+Accepted executive responsibilities include:
+- Memory Manager;
+- Process and Thread management;
+- Scheduler;
+- narrowly scoped Object/Handle Manager;
+- Security Reference Monitor and capability validation;
+- IPC core;
+- limited I/O Manager;
+- Architecture, Platform, Interrupt, and narrow HAL mechanisms.
 
 The Object Manager must not impose a universal object header, method table, or resource representation. The I/O Manager owns generic request/queue/completion mechanics, not filesystem, network, or device-specific policy.
 
-### User-mode services
-Candidate services include filesystem, networking, graphics/compositor, audio, input, device management, session management, service supervision, and application runtime. These are modular roles, not a requirement to implement every service in the first milestone.
+### Userspace services
 
-The Service Supervisor coordinates startup and monitoring; it does not automatically own every service resource. Services communicate through IPC and explicit capabilities. POSIX compatibility, if later needed, is a separate layer.
+Accepted architecture places higher-level policy and broad OS facilities in modular Userspace services. Candidate service families include:
+- service supervision and lifecycle coordination;
+- device management and device-family policy;
+- storage management and filesystems;
+- networking and protocol services;
+- graphics/compositor, input, and audio;
+- session management and application runtime.
+
+These are architectural roles, not a claim that the services exist today. Service communication uses IPC and explicit capabilities. The Service Supervisor coordinates startup and monitoring; it does not automatically own every service resource.
 
 ### Drivers
-Support both user-mode and kernel-mode drivers through a common minimal contract. Prefer user mode where isolation is practical; allow kernel mode when hardware constraints, latency, trust, or performance justify it. Kernel controls hardware access and authority. Device-family semantics remain in device subsystems.
+
+The accepted direction supports both user-mode and kernel-mode drivers through a common minimal contract. Prefer user mode where isolation is practical; allow kernel mode when hardware constraints, latency, trust, or performance justify it. Kernel controls hardware access and authority. Device-family semantics remain in device subsystems.
+
+The [Hybrid subsystem responsibility map](HYBRID-SUBSYSTEM-MAP.md) expands these boundaries without choosing unresolved implementation details.
 
 ## 3. Resource, identity, and authority
 
@@ -54,22 +66,22 @@ Use typed identity and generation protection where identifier reuse could create
 
 ## 4. Process, execution, and memory
 
-The accepted direction distinguishes Process management/lifecycle from Thread CPU execution. Address Space is a memory resource, and capability authority must have a clearly defined security scope. The Process–Execution Domain relationship is defined by accepted ADR-17: Process is the management/lifecycle entity, Execution Domain is the authority boundary, Thread is the CPU execution unit, and Address Space is a separate memory resource.
+The accepted direction distinguishes Process management/lifecycle from Thread CPU execution. Address Space is a memory resource, and capability authority has a clearly defined security scope. The Process–Execution Domain relationship is defined by accepted ADR-17: Process is the management/lifecycle entity, Execution Domain is the authority boundary, Thread is the CPU execution unit, and Address Space is a separate memory resource.
 
 Memory architecture is layered:
 1. Physical Memory Manager — physical frame accounting/allocation.
 2. Virtual Memory Manager — address spaces and page tables.
 3. Mapping mechanisms — mapping lifetime, permissions, invalidation.
 4. Resource-specific memory representations.
-5. User-space services — higher-level allocation policy where appropriate.
+5. Userspace services — higher-level allocation policy where appropriate.
 
 Kernel enforces mapping safety, W^X/NX where applicable, and conservative reclamation. Ownership and mapping authority are distinct. Do not assume one universal Memory Object; see accepted ADR-19.
 
 ## 5. IPC and I/O
 
-IPC uses bounded message transfer, asynchronous endpoints, explicit shared memory where appropriate, notifications, and capability-controlled access. The design makes no universal exactly-once delivery promise. Cancellation, transfer, and partial completion need explicit contracts.
+IPC owns inter-domain communication through bounded message transfer, asynchronous endpoints, explicit shared memory where appropriate, notifications, and capability-controlled access. The design makes no universal exactly-once delivery promise. Cancellation, transfer, and partial completion need explicit contracts.
 
-I/O Manager owns generic I/O request lifecycle mechanics. Device subsystems own device-specific operations and semantics. IPC is not the I/O Manager's transport layer; I/O Manager is not a universal message broker. See accepted ADR-20.
+I/O Manager owns generic I/O request lifecycle mechanics. Device subsystems own device-specific operations and semantics. IPC is not the I/O Manager's transport layer; I/O Manager is not a universal message broker. See ADR-11, ADR-20, and AC-05.
 
 ## 6. Scheduling
 
@@ -83,11 +95,11 @@ Ownership transfer is explicit. Preserve or quarantine resources when teardown/r
 
 ## 8. Hardware, boot, and ABI
 
-Initial target: x86_64 + UEFI, with Limine behind a replaceable boot adapter and an independent boot contract. Use QEMU/OVMF for early validation.
+Initial target: x86_64 + UEFI, with Limine behind a replaceable boot adapter and an independent Boot Contract. Use QEMU/OVMF for early validation.
 
 Separate Architecture Layer, Platform Layer, Interrupt Core, narrow HAL, and Device Subsystems. ACPI/platform discovery belongs to Platform responsibilities, not a catch-all HAL; see accepted ADR-23.
 
-Use a layered custom ABI separating kernel, execution, and IPC contracts. POSIX is not foundational. Keep early ABI versioned but experimental until a real end-to-end user-space slice validates it; see accepted ADR-28.
+Use a layered custom ABI separating Kernel, execution, and IPC contracts. POSIX is not foundational. Keep early ABI versioned but experimental until a real end-to-end Userspace slice validates it; see accepted ADR-28.
 
 ## 9. Development posture
 
@@ -95,8 +107,13 @@ Do not implement every listed subsystem immediately. Prefer a narrow vertical sl
 
 ## 10. Contract refinement and remaining open details
 
-The subsystem-level responsibilities and lifecycle semantics are refined in [Architecture Contract Baseline](CONTRACTS/README.md), AC-01 through AC-08. Those documents are proposed technical contracts, not frozen implementation APIs.
+The contract set has deliberately different statuses:
+- AC-01–AC-04 are frozen for the first slice.
+- AC-06 is frozen for first-slice architecture and safety boundaries; hardware details remain open.
+- AC-07 is partially frozen only for the syscall entry/return and fault-contained user-copy subset.
+- AC-05 remains proposed/deferred.
+- AC-08 is an acceptance/verification matrix, not a blanket freeze of every subsystem.
 
-The remaining work is primarily exact representation and validation: Handle encoding and slot layout; concrete syscall numbers/register assignments and structure layouts; IPC wire encodings and per-protocol size limits; resource-specific revocation and cancellation details; scheduler data structures and measurable policy parameters; CPU feature matrix; driver signing/loading policy; device-family protocols; filesystem/network/graphics/audio APIs; and ABI stabilization criteria.
+The remaining work includes exact representation and validation: driver registration and resource assignment details; cancellation and quiescence semantics; DMA/IOMMU and interrupt delivery; service supervision and restart behavior; storage and filesystem interfaces; networking and protocol APIs; graphics/audio/input service boundaries; and ABI stabilization criteria.
 
-A contract is frozen only through a separate explicit technical review. These documents do not authorize implementation.
+A contract is frozen only through a separate explicit technical review. The [Hybrid roadmap](HYBRID-ROADMAP.md) records sequencing and dependencies, not accepted implementation decisions. These documents do not authorize implementation.
