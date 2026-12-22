@@ -1,6 +1,6 @@
 # Hybrid Architecture — Default Design Resolutions
 
-**Status:** Proposed architecture defaults for owner review; not accepted ADRs, not frozen contracts, and not implementation authorization.  
+**Status:** Mixed architecture record: proposed defaults plus accepted ADR-39–ADR-42 resolutions; not a frozen contract or implementation authorization.  
 **Scope:** Remaining cross-subsystem Hybrid architecture topics identified by the responsibility map, AC-11/AC-12, and the Decision Register after ADR-38.  
 **Normative precedence:** Accepted ADRs and frozen contract scopes take precedence. This document may refine their open areas but cannot weaken or silently amend them.
 
