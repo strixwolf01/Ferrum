@@ -166,7 +166,7 @@ Public ABI and IPC schemas also remain intentionally deferred until their consum
 
 ## 12. Status
 
-This document is a proposed architecture-resolution package for owner review. It does not:
+This document is an architecture-resolution record containing both accepted decisions and proposed defaults. It does not:
 - change the accepted ADR decisions;
 - freeze AC-05, AC-11, or AC-12;
 - change the WP-00–WP-13 implementation plan;
