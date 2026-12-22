@@ -386,3 +386,32 @@ These refinements MUST preserve the architecture-level rules: authority closure 
 - AC-07 remains partially frozen only within its recorded scope.
 - AC-12 applies ADR-36 and ADR-37; it does not amend ADR-32–ADR-35 or any frozen contract.
 - AC-12 does not authorize implementation, hardware enablement, ABI stabilization, or a device-family execution-mode decision.
+
+
+## 14. Control-plane coordination defaults
+
+These defaults clarify the relationship between grants, binding, and service recovery. They do not select a grant-request ABI or the final security principal allowed to request grants on behalf of another Execution Domain.
+
+### 14.1 Requester, subject, and target are distinct
+
+Every grant request must distinguish:
+- the authenticated requester that submits the request;
+- the exact subject Execution Domain that will receive the Capability;
+- the target resource identity and generation;
+- the authority under which the requester is permitted to ask for that grant.
+
+The Kernel must independently authorize the requester and the proposed subject/target relationship. A Device Management binding decision, driver registration, service launch, or discovery record is not by itself sufficient authority. The requester cannot choose an arbitrary subject or broaden the rights of the grant. The final requester/delegation principal is an owner-review item because it defines a security boundary.
+
+### 14.2 Driver restart and replacement
+
+A driver restart creates a new execution identity. The replacement driver receives no inherited Hardware Resource Grant, Handle, or direct-access mapping from the previous instance. The old instance's grants follow the normal authority-closure, direct-path withdrawal, and quiescence process. A supervisor or Device Management service may coordinate a replacement, but cannot declare old hardware activity stopped.
+
+### 14.3 Service supervision does not own hardware recovery
+
+The Service Supervisor monitors service health, reports failures, and coordinates policy-driven restart attempts. It does not own device resources, grants, or the final quiescence decision. A restart may proceed as a software lifecycle action only when the relevant launch policy permits it; it does not authorize reuse of hardware resources still associated with a failed instance.
+
+For a service that holds hardware grants, restart eligibility is conditional on the resource-owning Kernel subsystem establishing the required safe state. If that cannot be established, the service may be restarted only in a way that does not reuse or inherit the quarantined resources; otherwise recovery remains blocked.
+
+### 14.4 No implicit recovery authority
+
+Neither Service Supervisor nor Device Management may force grant release, bypass a Kernel denial, transfer ownership after a crash, or clear quarantine based solely on a timeout or Userspace acknowledgement. Recovery is an explicit request; the resource-owning Kernel subsystem decides whether the evidence is sufficient.
