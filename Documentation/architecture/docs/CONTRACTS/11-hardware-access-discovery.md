@@ -193,7 +193,31 @@ When implementation is separately authorized, tests should cover at minimum:
 
 These are verification requirements for a future implementation, not evidence that the mechanisms currently exist.
 
-## 12. Decisions and contracts intentionally left open
+## 12. Cross-contract compatibility and precedence
+
+AC-11 is a proposed hardware-specific contract and MUST be read together with the existing contracts. It does not replace or silently amend their frozen scope.
+
+### 12.1 AC-03 — Physical and Virtual Memory
+
+AC-03 remains authoritative for physical-frame ownership, Address Space mappings, pinning, CPU translation invalidation, DMA-related memory lifetime, and reclamation. AC-11 does not introduce a second memory ownership model or a separate allocator. A direct MMIO mapping, where supported, must be created and removed through the VMM mapping/permission machinery and its architecture-required invalidation rules. A DMA buffer remains subject to AC-03 pin/reference and reclamation invariants; an IOMMU mapping is an additional device-side reference, not a substitute for CPU-side lifetime tracking. No backing frame may be reused until CPU mappings and pins, device/DMA mappings, in-flight device references, and required TLB/IOTLB invalidations are all resolved. Unknown state retains/quarantines the resource under AC-03.
+
+### 12.2 AC-06 — Boot, Platform, Interrupts and Scheduler
+
+AC-06 remains authoritative for Architecture/Platform/HAL boundaries, interrupt-vector allocation and dispatch mechanics, hard-interrupt constraints, and scheduler behavior. AC-11 addresses the device-specific authority relationship: a vector number is not authority over a physical interrupt source. Source assignment/routing and delivery eligibility require Kernel-controlled coordination with Platform, Interrupt Core, and the owning Device Subsystem. User-mode notification and device-specific acknowledgement must not move blocking or unbounded work into hard interrupt context. AC-11 does not redefine vector allocation, interrupt entry, or hard-IRQ execution rules.
+
+### 12.3 AC-07 — Userspace Services, ABI, Security and Recovery
+
+AC-07 remains authoritative for syscall entry/return, fault-contained user-copy, ABI layering, Capability enforcement at sensitive effects, and service/driver recovery principles. AC-11 does not add syscall numbers, freeze a public ABI, or permit asynchronous retention of raw user pointers. A userspace authorization decision, manifest, discovery descriptor, driver registration, or binding state is not a Kernel grant. Driver restart creates a new execution instance and does not inherit the previous instance's grants; recovery must reacquire authority through the Kernel's validated path.
+
+### 12.4 AC-05 — I/O and Driver Framework
+
+AC-05 remains authoritative for generic request identity, Accept/terminal-result semantics, buffer lifetime, cancellation races, and the common Driver Framework lifecycle. AC-11 adds hardware-specific requirements for the resource grants used by those requests. A cancellation request or terminal software request result does not by itself prove that a device stopped DMA or that an interrupt source is quiescent. Device/driver removal must satisfy both AC-05 request obligations and AC-03/AC-06/AC-11 hardware and memory quiescence conditions before resources are reclaimed.
+
+### 12.5 Conflict resolution
+
+If a future device-specific proposal appears to conflict with a frozen AC-03, AC-06, or scoped AC-07 invariant, the frozen invariant takes precedence until an explicit contract-change review approves a scoped amendment. AC-11 cannot weaken those invariants by implication. AC-05 and AC-11 remain proposed and must be kept mutually consistent as they mature.
+
+## 13. Decisions and contracts intentionally left open
 
 This proposal does not decide:
 - canonical device identity and generation format;
