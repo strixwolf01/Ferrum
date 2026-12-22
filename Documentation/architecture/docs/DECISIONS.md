@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Decision Register
 
 **Status:** Working register. Do not renumber decisions.  
-**Accepted:** ADR-01–ADR-31.  
+**Accepted:** ADR-01–ADR-32.  
 **Proposed, not accepted:** None in this register.
 
 ## Accepted decisions
@@ -105,6 +105,9 @@
 ### ADR-31 — Ferrum Kernel license: GPL-2.0-or-later
 **Accepted.** Ferrum Kernel is licensed under GNU GPL version 2 or any later version (`GPL-2.0-or-later`). This selection applies to the Kernel source in the implementation repository and does not impose GPL on independent Userspace applications. See [ADR-31](ADR-31-ferrum-kernel-license-gpl-2.0-or-later.md).
 
+### ADR-32 — I/O, Driver Framework, Device Management and Service Supervision boundaries
+**Accepted.** The Kernel I/O Manager owns only generic I/O request lifecycle mechanics, including bounded request handling, queueing, completion, and cancellation; it does not own device-family, filesystem, or network policy. The Driver Framework defines the common driver lifecycle/request contract and the Kernel enforces hardware authority and safety constraints across both user-mode and kernel-mode drivers. User-mode drivers are preferred when practical; kernel-mode placement requires a concrete technical justification. Device Management is a Userspace policy service responsible for device/driver discovery policy, matching/binding coordination, and coordination with driver services; privileged hardware operations remain Kernel-authorized. The Service Supervisor is a separate Userspace coordination service responsible for service startup, health monitoring, failure reporting, and policy-driven recovery; it does not automatically own the resources or capabilities of supervised services. This decision fixes these responsibility boundaries only. Exact bus-enumeration mechanisms, protocols, authority grants, binding state machines, kernel-driver admission, DMA/IOMMU, interrupt delivery, and recovery details remain open for subsequent contracts and decisions.
+
 ---
 
 ## Open design questions — pending detailed contracts
@@ -117,7 +120,9 @@
 - IPC wire format, IDL, and endpoint scheduling.
 - Shared-memory mapping, pinning, and transfer.
 - I/O request shape and cancellation/completion races.
-- Driver trust, loading, signing, and recovery policy.
+- Driver trust, loading, signing, kernel-mode admission, and recovery policy.
+- Device Management discovery/binding protocols, exact authority grants, and its interaction with bus-enumeration mechanisms.
+- Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership.
 - Scheduler algorithm and priority policy.
 - Filesystem format and namespace design.
 - Network stack architecture and protocol ownership.
