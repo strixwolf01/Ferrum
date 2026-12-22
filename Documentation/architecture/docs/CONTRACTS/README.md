@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Contract Baseline
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
-**Architecture baseline:** ADR-01–ADR-35 accepted, subject to each decision's stated scope.  
+**Architecture baseline:** ADR-01–ADR-36 accepted, subject to each decision's stated scope.  
 **Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
@@ -68,7 +68,7 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 
 ## Status vocabulary
 
-- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. Neither is frozen.
+- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. ADR-36 accepts the Capability-backed Grant representation boundary; AC-12 itself remains proposed and neither contract is frozen.
 - **Proposed contract:** A concrete interpretation of accepted architecture, ready for technical review but not yet frozen.
 - **Deferred:** Intentionally outside the current implementation slice; not an implicit rejection.
 - **Experiment required:** The design depends on measurements or hardware behavior that must be validated.
