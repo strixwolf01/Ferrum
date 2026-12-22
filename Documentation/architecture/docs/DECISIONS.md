@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Decision Register
 
 **Status:** Working register. Do not renumber decisions.  
-**Accepted:** ADR-01–ADR-33.  
+**Accepted:** ADR-01–ADR-34.  
 **Proposed, not accepted:** None in this register.
 
 ## Accepted decisions
@@ -111,6 +111,9 @@
 
 ### ADR-33 — Hardware Enumeration and Device Binding Boundary
 **Accepted.** Kernel-mode platform and bus-specific mechanisms own safe hardware enumeration and discovery of validated device facts, topology, and resource descriptions needed by the system. These mechanisms expose bounded, validated discovery results; discovery alone grants no device-control, interrupt, DMA, or bus-mastering authority. The Userspace Device Management service owns matching policy, driver selection, binding/unbinding coordination, and coordination with driver services. All privileged resource assignment and hardware access remain subject to explicit Kernel authorization. This decision establishes the mechanism/policy boundary only; exact bus protocols, enumeration ownership across platform layers, hotplug event delivery, device identity/generation, resource-description formats, binding state machines, and authority-grant/revocation contracts remain open.
+
+### ADR-34 — User-mode Driver by Default
+**Accepted.** Driver execution uses a user-mode-by-default policy. Drivers should execute in isolated Userspace services whenever the required hardware operations and performance constraints can be supported through the Kernel's validated interfaces. Kernel-mode driver execution is an exception and requires a documented technical justification showing why a user-mode placement is unsuitable, together with explicit review of the additional Kernel trust, failure, and maintenance impact. Both execution modes use the common Driver Framework contract; hardware authority, resource assignment, interrupt delivery, DMA/IOMMU access, and other privileged operations remain explicitly Kernel-authorized. This decision does not assign individual device families to an execution mode. It establishes the default placement policy only; exact admission criteria, isolation guarantees, IPC/API shape, performance thresholds, and per-family placement remain open for detailed contracts.
 ---
 
 ## Open design questions — pending detailed contracts
@@ -123,7 +126,8 @@
 - IPC wire format, IDL, and endpoint scheduling.
 - Shared-memory mapping, pinning, and transfer.
 - I/O request shape and cancellation/completion races.
-- Driver trust, loading, signing, kernel-mode admission, and recovery policy.
+- Driver trust, loading, signing, kernel-mode admission criteria, and recovery policy.
+- Driver execution-mode isolation guarantees, IPC/API shape, performance thresholds, and per-family placement.
 - Device Management discovery/binding protocols, exact authority grants, and its interaction with bus-enumeration mechanisms.
 - Bus/platform enumeration protocols, hotplug event delivery, device identity/generation, and validated resource-description formats.
 - Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership.
