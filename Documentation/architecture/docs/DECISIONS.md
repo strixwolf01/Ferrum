@@ -131,7 +131,7 @@
 - Process-to-Execution-Domain cardinality and lifecycle rules.
 - Handle representation, slot reuse, generations, and table ownership.
 - Resource identity/generation strategy per subsystem.
-- Resource-specific capability delegation and revocation semantics.
+- Resource-specific delegation policy where a device class needs to deviate from the AC-12 default, plus concrete per-platform/per-device access-path withdrawal, stop/drain, and quiescence mechanisms under ADR-36/ADR-37.
 - Exact system-call set and calling convention.
 - IPC wire format, IDL, and endpoint scheduling.
 - Shared-memory mapping, pinning, and transfer.
