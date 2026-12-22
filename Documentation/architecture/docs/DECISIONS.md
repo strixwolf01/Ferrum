@@ -131,6 +131,9 @@
 
 ## Open design questions — pending detailed contracts
 
+**Hybrid architecture follow-up:** Proposed default resolutions for enumeration/hotplug, binding coordination, interrupt delivery, MMIO/port-I/O, DMA containment, and service supervision are recorded in [HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md](HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md) and [REVIEW-11](REVIEW-11-HYBRID-OPEN-TOPICS.md). These are not accepted ADRs. The genuinely owner-sensitive questions remain listed below; exact hardware protocols and public interfaces remain deferred until their consuming contracts are ready.
+
+
 - Process-to-Execution-Domain cardinality and lifecycle rules.
 - Handle representation, slot reuse, generations, and table ownership.
 - Non-device resource identity/generation formats and concrete resource-specific identity strategies.
