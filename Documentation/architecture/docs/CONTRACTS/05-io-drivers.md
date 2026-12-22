@@ -105,6 +105,10 @@ Registration, discovery, matching, or binding does not itself grant hardware aut
 
 Interrupt configuration/delivery and DMA/bus-mastering/IOMMU access require explicit Kernel-authorized grants and lifecycle rules. Untrusted DMA MUST NOT be enabled unless IOMMU or equivalent platform isolation provides the required containment. Grant representation, exact MMIO/port-I/O interfaces, mapping attributes, interrupt delivery model, DMA mapping protocol, and revocation/quiescence protocol are specified only at the design boundary in [AC-11 — Hardware Access and Device Discovery](11-hardware-access-discovery.md); they are not frozen here.
 
+### 8.1 Cross-contract constraints
+
+Hardware-backed Driver operations also obey AC-03 memory ownership, pinning, Address Space mapping, invalidation, and reclamation rules; AC-06 interrupt-vector and hard-IRQ constraints; and AC-07 Capability enforcement, user-copy, and restart-without-authority-inheritance rules. AC-11 is the proposed hardware-specific companion for discovery, hardware grants, direct access, interrupt-source authority, DMA/IOMMU, and device quiescence. A terminal I/O request result or completed cancellation does not independently prove device/DMA quiescence. No backing memory or device resource may be reclaimed until all applicable AC-03/AC-06/AC-11 conditions are satisfied.
+
 ## 9. Removal, crash, restart and reset
 
 Device removal:
