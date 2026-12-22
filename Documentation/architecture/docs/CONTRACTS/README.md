@@ -22,6 +22,8 @@
 - [AC-12 Cross-contract Consistency Review 08](../REVIEW-08-AC12-CROSS-CONTRACT-CONSISTENCY.md)
 - [AC-11 Revocation Ordering Alignment Review 09](../REVIEW-09-AC11-REVOCATION-ORDERING.md)
 - [Device Identity, Generation, and Discovery Consistency Review 10](../REVIEW-10-DEVICE-IDENTITY-DISCOVERY.md)
+- [Hybrid Default Design Resolutions](../HYBRID-DEFAULT-DESIGN-RESOLUTIONS.md)
+- [Hybrid Open-Topics Review 11](../REVIEW-11-HYBRID-OPEN-TOPICS.md)
 
 ## Purpose
 
@@ -71,7 +73,7 @@ The table is deliberately kept narrow for reliable rendering on GitHub and other
 
 ## Status vocabulary
 
-- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. ADR-36 accepts the Capability-backed Grant representation boundary; ADR-37 accepts the direct-access revocation and resource-specific quiescence boundaries; ADR-38 accepts the owner-scoped Device Identity, generation protection, and discovery snapshot semantics. AC-12 itself remains proposed and neither AC-11 nor AC-12 is frozen.
+- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries; ADR-32 records the accepted I/O, Driver Framework, Device Management, and Service Supervisor responsibility boundaries; ADR-33 separates Kernel hardware enumeration from Userspace binding policy; ADR-34 establishes User-mode Driver by default; ADR-35 establishes Kernel-authorized, controlled hardware-access delegation. AC-11 is the proposed technical contract for discovery and hardware-access boundaries; AC-12 is its proposed companion for grant lifecycle semantics. ADR-36 accepts the Capability-backed Grant representation boundary; ADR-37 accepts the direct-access revocation and resource-specific quiescence boundaries; ADR-38 accepts the owner-scoped Device Identity, generation protection, and discovery snapshot semantics. ADR-38 accepts Device Identity/generation semantics. Review 11 and the Hybrid Default Design Resolutions record proposed (not yet owner-accepted) defaults for the remaining Hybrid control-plane topics; AC-11 and AC-12 themselves remain proposed and neither is frozen.
 - **Proposed contract:** A concrete interpretation of accepted architecture, ready for technical review but not yet frozen.
 - **Deferred:** Intentionally outside the current implementation slice; not an implicit rejection.
 - **Experiment required:** The design depends on measurements or hardware behavior that must be validated.
