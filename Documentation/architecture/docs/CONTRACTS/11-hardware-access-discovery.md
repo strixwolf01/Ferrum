@@ -1,0 +1,211 @@
+# AC-11 — Hardware Access and Device Discovery
+
+**Status:** Proposed technical contract; not frozen and not an implementation specification.  
+**Architecture:** ADR-23, ADR-32, ADR-33, ADR-34, ADR-35; companion to AC-05 and AC-06.  
+**Owners:** Platform Layer for enumeration mechanisms; Kernel security/authority mechanisms for grants and enforcement; Userspace Device Management for matching and binding policy; Device Subsystems and Driver Framework for device-specific operation and grant consumption.
+
+## 1. Purpose and scope
+
+This contract defines the proposed trust and responsibility boundary between hardware discovery, Userspace driver selection, and privileged hardware access.
+
+It covers:
+- validated discovery facts and device/resource descriptions;
+- separation of discovery, identity, matching, binding, and authority;
+- explicit Kernel-authorized hardware-access grants;
+- controlled direct access where a grant makes it safe and appropriate;
+- interrupt and DMA authority boundaries;
+- removal, revocation, quiescence, and uncertain-state handling.
+
+It does not select exact bus protocols, Rust APIs, syscall numbers, descriptor layouts, grant encodings, MMIO mapping attributes, port-I/O policy, interrupt delivery mechanism, IOMMU implementation, or device-family placement. Those require narrower contracts and platform validation.
+
+## 2. Responsibility model
+
+### 2.1 Kernel Platform Layer and bus enumerators
+
+Kernel platform/bus mechanisms perform the privileged or platform-specific work required to discover hardware safely. They validate the facts they publish, including applicable address/range arithmetic, topology relationships, and resource descriptions.
+
+Enumeration produces discovery information only. It MUST NOT implicitly create a driver binding, Capability, resource grant, interrupt authority, DMA authority, or bus-mastering permission.
+
+### 2.2 Userspace Device Management
+
+Device Management owns matching and policy:
+- evaluate validated discovery descriptions;
+- select a compatible driver service;
+- coordinate binding and unbinding with the Driver Framework and Device Subsystem;
+- request the resource grants required for a proposed binding;
+- coordinate policy-driven recovery and replacement.
+
+Device Management does not gain privileged hardware access by receiving a discovery description. It cannot independently authorize grants or bypass Kernel validation.
+
+### 2.3 Kernel authority enforcement
+
+The Kernel is the authoritative reference monitor for privileged hardware access. It validates the requesting execution context, target resource identity, requested rights and scope, and applicable platform safety conditions before creating or changing a grant.
+
+The Kernel owns enforcement and safety invariants, not necessarily every individual device operation. Once a bounded grant has been established, a driver MAY perform permitted operations directly within that grant where the hardware and platform contract allow it.
+
+### 2.4 Driver and Device Subsystem
+
+The Device Subsystem owns device-family semantics and policy. The Driver executes assigned operations using only its current grants. User-mode execution is the default under ADR-34; kernel-mode execution requires a documented technical justification and explicit review.
+
+## 3. Discovery description and identity
+
+A discovery description is a validated statement of observed hardware facts, not an authority-bearing object.
+
+The eventual representation is expected to distinguish, as applicable:
+- stable or platform-defined device identity;
+- instance/generation identity to distinguish removal and rediscovery;
+- parent/child topology relationships;
+- bus and function classification;
+- vendor/device/class identifiers where available;
+- resource descriptions (for example, register windows, interrupt resources, or DMA-related capabilities);
+- optional capabilities and constraints reported by firmware or the bus.
+
+The description MUST identify which fields are authoritative Kernel-validated facts and which are untrusted or advisory source data. Consumers MUST NOT treat a vendor identifier, class code, firmware property, or driver match as proof that an operation is safe.
+
+A stale description MUST NOT be sufficient to obtain a grant for a removed or replaced device instance. The exact identity and generation scheme remains open.
+
+## 4. Discovery, matching, binding, and authority are separate
+
+The proposed lifecycle separates these events:
+
+1. **Discover:** Kernel platform/bus mechanisms publish a validated description.
+2. **Match:** Userspace Device Management selects a candidate driver according to policy.
+3. **Prepare binding:** Driver Framework and Device Subsystem validate compatibility and required contract features.
+4. **Request grants:** an authorized requester asks the Kernel for the minimum required hardware/resource authority.
+5. **Authorize:** Kernel validates identity, rights, scope, platform constraints, and current device state; it may deny or narrow the request.
+6. **Activate binding:** the driver begins device operations only after required grants and lifecycle state are established.
+7. **Unbind/revoke:** new work is stopped, grants are revoked or constrained, and affected activity is brought to a proven-safe state before resources are reclaimed.
+
+A binding is a coordination/lifecycle relationship, not an authority token. A successful match or binding MUST NOT be interpreted as implicit permission to access every resource associated with the device.
+
+## 5. Hardware-access grants
+
+A hardware-access grant is an explicit Kernel-authorized delegation of narrowly scoped authority to a specific execution context for a specific device instance or resource.
+
+The eventual grant contract SHOULD make the following dimensions explicit:
+- subject: the Execution Domain or other precisely defined execution identity receiving authority;
+- target: device instance and resource identity, including generation protection;
+- rights: the operations permitted (not merely possession of a resource handle);
+- scope: address/range, function, queue, interrupt source, or other resource-specific boundary;
+- constraints: access width/alignment, direction, mode, or other hardware-specific limits where required;
+- lifetime: activation, expiry or revocation conditions, and relationship to binding/device lifecycle;
+- derivation/delegation: whether any further delegation is allowed (default should be no implicit delegation);
+- audit/diagnostic identity sufficient to report denial and revocation without exposing sensitive payloads.
+
+A grant MUST be least-privilege and bounded. It MUST NOT be inferred from discovery, driver registration, matching, binding, a raw identifier, or a Handle alone. A Handle locates an object; the grant/Capability authorizes specified operations.
+
+### 5.1 Controlled direct access
+
+ADR-35 permits controlled direct access after Kernel authorization. For example, the Kernel may map a validated MMIO range into a driver’s address space under a bounded grant. Repeated permitted register accesses may then occur directly without a syscall for each access.
+
+Such a mapping is not unrestricted device ownership. The Kernel must constrain the mapped range and applicable permissions, prevent access outside the grant, and retain a sound revocation and teardown model. Exact mapping attributes, cacheability, ordering, access widths, and architecture-specific behavior remain open.
+
+This contract does not decide whether port I/O is mediated per operation or delegated through a constrained mechanism. That choice requires an x86_64-specific contract and safety review.
+
+## 6. Interrupt authority
+
+Interrupt vector allocation, physical interrupt-source ownership/routing, and delivery to a driver are distinct concerns.
+
+A driver MUST NOT gain control of an interrupt source merely by knowing a vector number or receiving a discovery description. The Kernel retains authority over source configuration, routing, masking/disable, and delivery eligibility.
+
+The eventual contract must define:
+- how a device interrupt source is assigned to a driver/device instance;
+- how interrupt delivery is represented and authorized;
+- how event coalescing, acknowledgement, masking, and storm containment work;
+- how driver crash, unbind, device removal, and grant revocation prevent stale delivery;
+- what quiescence proof is required before source resources are reused.
+
+The exact user-mode delivery mechanism and acknowledgement protocol remain open. Hard interrupt handling remains bounded and non-blocking under AC-06.
+
+## 7. DMA and bus-mastering authority
+
+DMA is a separate and higher-risk authority than ordinary CPU register access.
+
+A driver MUST NOT enable bus mastering or cause a device to access arbitrary physical memory merely because it is bound or has an MMIO grant. DMA requires an explicit Kernel-authorized grant covering the device/function, permitted memory ranges, direction, lifetime, and teardown behavior.
+
+Untrusted DMA MUST be contained by an IOMMU or equivalent platform isolation before it is enabled. If the required isolation is unavailable or cannot be verified, the Kernel MUST deny untrusted DMA/bus-mastering authority.
+
+The eventual DMA contract must define:
+- device/function identity and isolation domain;
+- buffer pinning and mapping lifetime;
+- direction and range restrictions;
+- mapping invalidation and IOTLB completion;
+- device quiescence and in-flight transaction handling;
+- timeout, reset, and uncertain-state quarantine behavior.
+
+No memory or mapping may be reclaimed while a device may still access it. Unknown DMA state means retain/quarantine, consistent with AC-03 and AC-05.
+
+## 8. Removal, unbind, revocation, and quiescence
+
+Device removal, driver failure, unbind, and grant revocation are related but distinct events. None alone proves that hardware has stopped accessing memory or generating interrupts.
+
+The proposed safe ordering is:
+
+1. mark the device instance as removing or unavailable and reject new binding/grant admission;
+2. stop new requests and new work submission for affected grants;
+3. notify Device Management, Device Subsystem, and affected driver/client services;
+4. coordinate device-specific stop/cancel/reset behavior under the owning subsystem’s policy;
+5. disable or revoke interrupt delivery and establish the required source quiescence;
+6. stop DMA/bus mastering and establish IOMMU/device quiescence as applicable;
+7. drain in-flight CPU, interrupt, and device references;
+8. revoke/unmap grants and reclaim resources only after all relevant safety conditions are proven;
+9. quarantine any resource whose quiescence or reclamation state remains uncertain.
+
+The ordering between hardware stop, interrupt masking, DMA shutdown, reset, and IOMMU teardown is device/platform-specific and MUST be refined by the relevant device-class contract. The list above is a safety framework, not a universal register-level sequence.
+
+A driver crash MUST NOT be treated as proof that hardware activity stopped. A timeout MUST NOT silently convert an uncertain resource into a reclaimed resource.
+
+## 9. Failure and denial behavior
+
+The Kernel may deny or narrow a grant because of stale device identity, unsupported rights, invalid ranges, missing isolation, conflicting ownership, unavailable resources, or unsafe device state.
+
+Denial MUST leave the caller without the requested authority. Partial grant creation must either be rolled back safely or retained in an explicit recoverable/quarantined state; it must never leave untracked active mappings or device authority.
+
+If revocation or teardown cannot prove quiescence, the Kernel and owning subsystem MUST preserve the affected identity and resources in a state that prevents reuse. Device Management may select a recovery policy, but it cannot override Kernel safety invariants.
+
+## 10. Proposed invariants
+
+- **HW-001:** Discovery descriptions contain validated facts but grant no hardware authority.
+- **HW-002:** Device discovery, driver matching, binding, and authority grant are distinct lifecycle events.
+- **HW-003:** The Kernel is the authoritative reference monitor for privileged hardware access.
+- **HW-004:** Every hardware-access grant is explicit, bounded, least-privilege, and bound to a current device/resource identity.
+- **HW-005:** Controlled direct access is permitted only within a Kernel-authorized grant; per-operation Kernel mediation is not universally required.
+- **HW-006:** Interrupt-source authority and delivery are explicit; a vector number alone is not authority.
+- **HW-007:** DMA/bus-mastering authority is explicit and isolated; untrusted DMA is denied without verified IOMMU or equivalent containment.
+- **HW-008:** Revocation and teardown do not permit resource reuse until relevant CPU, interrupt, and device/DMA quiescence is established.
+- **HW-009:** Stale device generations cannot obtain or retain authority over a replacement instance.
+- **HW-010:** Unknown hardware or reclamation state causes denial and/or quarantine, never optimistic reuse.
+
+## 11. Required verification themes
+
+When implementation is separately authorized, tests should cover at minimum:
+- discovery descriptor malformed-range and invalid-topology rejection;
+- discovery/matching/binding without a grant cannot access hardware;
+- stale device generation cannot obtain a grant after removal/replacement;
+- grant scope and rights prevent access outside the assigned resource;
+- direct MMIO mapping cannot exceed its authorized range (where implemented);
+- grant revocation prevents new operations and safely handles in-flight activity;
+- interrupt delivery is denied without source authority and stops safely on unbind/removal;
+- untrusted DMA is denied without verified isolation;
+- IOMMU teardown or device-quiescence timeout retains/quarantines affected memory;
+- driver crash does not imply DMA quiescence;
+- partial grant setup failure leaves no untracked authority or reusable live mapping.
+
+These are verification requirements for a future implementation, not evidence that the mechanisms currently exist.
+
+## 12. Decisions and contracts intentionally left open
+
+This proposal does not decide:
+- canonical device identity and generation format;
+- descriptor schema, trust labels, serialization, and Userspace delivery channel;
+- exact bus enumeration ownership split between Platform Layer and bus-specific Kernel mechanisms;
+- hotplug notification and event ordering;
+- grant object representation, capability rights taxonomy, delegation, expiry, and revocation API;
+- exact MMIO mapping API, page granularity, cacheability, memory type, ordering, and register access rules;
+- whether/how x86 port I/O can be delegated safely;
+- interrupt-source assignment, user-mode notification, acknowledgement, masking, and storm policy;
+- DMA buffer API, IOMMU domain ownership, IOTLB synchronization, reset, and quiescence proof;
+- device reset authority and recovery-state ownership;
+- per-device-family exceptions and measured performance thresholds.
+
+These questions require explicit architecture decisions or narrower device/platform contracts before implementation. This document does not authorize implementation, freeze AC-05, or change the current first-slice scope.
