@@ -20,6 +20,7 @@
 - [First-Slice Kernel-Core Contract Freeze Review 06](../REVIEW-06.md)
 - [Hardware Access and Discovery Contract Consistency Review 07](../REVIEW-07-HARDWARE-CONTRACT-CONSISTENCY.md)
 - [AC-12 Cross-contract Consistency Review 08](../REVIEW-08-AC12-CROSS-CONTRACT-CONSISTENCY.md)
+- [AC-11 Revocation Ordering Alignment Review 09](../REVIEW-09-AC11-REVOCATION-ORDERING.md)
 
 ## Purpose
 
