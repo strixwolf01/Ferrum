@@ -28,10 +28,10 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Capability / Security | Authority validation, rights/scope, revocation and security reference checks | Kernel-enforced mechanism; Handle is not authority | [Security](../../security/README.md), AC-01/07 | First-slice implementation exists |
 | IPC Core | Bounded inter-domain communication, completion and transfer mechanics | Kernel mechanism; not a universal I/O broker | [IPC](../../ipc/README.md), AC-04 | First-slice implementation exists |
 | I/O Manager | Generic request lifecycle, bounded queueing, completion and cancellation mechanics | Kernel; no device-family, filesystem, or network policy | [I/O Manager](../../io-manager/README.md), ADR-11/20/32, AC-05 | Accepted boundary; detailed contract deferred |
-| Device Subsystems | Device-family semantics and resource-specific operations | Prefer isolated Userspace driver services; Kernel-mode placement is an exception requiring documented technical justification; no universal Device Object | [Driver model](../../driver-model/README.md), ADR-34 | Accepted default placement policy; per-family details deferred |
-| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Common contract across both modes; Userspace execution by default, Kernel-mode only by documented exception; Kernel enforces hardware authority and safety | [Driver API](../../driver-api/README.md), ADR-04/21/32/34, AC-05 | Accepted boundary and default placement policy; detailed contract deferred |
+| Device Subsystems | Device-family semantics and resource-specific operations | Prefer isolated Userspace driver services; Kernel-mode placement is an exception requiring documented technical justification; no universal Device Object | [Driver model](../../driver-model/README.md), ADR-34, proposed AC-05/AC-11 | Accepted default placement policy; per-family details deferred |
+| Driver Framework | Common registration, resource assignment, request, completion, cancellation, failure and teardown contract | Common contract across both modes; Userspace execution by default, Kernel-mode only by documented exception; Kernel enforces hardware authority and safety | [Driver API](../../driver-api/README.md), ADR-04/21/32/34/35, AC-05, proposed AC-11 | Accepted boundary and default placement policy; detailed hardware-access contract proposed |
 | Service Supervisor | Service startup, health monitoring, failure reporting, and policy-driven recovery coordination | Separate Userspace coordination service; does not automatically own supervised resources or Capabilities | [Service model](../../services/README.md), ADR-16/32 | Accepted role; detailed protocol and recovery semantics deferred |
-| Device Management | Driver matching/selection policy, binding/unbinding coordination, and coordination with driver services using validated discovery results | Userspace policy service; enumeration mechanisms and privileged hardware operations remain Kernel-authorized | [Device management](../../device-management/README.md), ADR-32/33 | Accepted responsibility boundary; detailed protocol deferred |
+| Device Management | Driver matching/selection policy, binding/unbinding coordination, and coordination with driver services using validated discovery results | Userspace policy service; enumeration mechanisms and privileged hardware operations remain Kernel-authorized | [Device management](../../device-management/README.md), ADR-32/33, proposed AC-11 | Accepted responsibility boundary; detailed protocol deferred |
 | Storage Management | Storage discovery, volume policy and coordination | Candidate Userspace service; device/driver mechanics remain below | [Filesystems and storage](../../filesystems/README.md) | Proposed decomposition |
 | Filesystem | Namespace, file/directory semantics, caching and persistence policy | Primarily Userspace service; Kernel supplies only reviewed primitives | [Filesystems](../../filesystems/README.md), ADR-03/16 | Accepted placement direction; API deferred |
 | Networking | Protocol stack, sockets/policy and network service behavior | Primarily Userspace services; Kernel supplies bounded mechanisms and device access | [Networking](../../networking/README.md), ADR-03/16 | Accepted placement direction; API deferred |
@@ -57,15 +57,15 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 
 This map intentionally does not choose:
 - exact I/O Manager request representation or whether it is one subsystem or a small set of cooperating components;
-- exact bus/platform enumeration protocols, hotplug event delivery, device identity/generation, and resource-description formats;
+- exact bus/platform enumeration protocols, hotplug event delivery, device identity/generation, and resource-description formats (collected in proposed AC-11);
 - exact Device Management authority grants, matching/binding protocols, and binding state transitions;
 - Service Supervisor control protocol, health model, restart eligibility, and recovery-state ownership;
 - driver registration, discovery, binding, loading, isolation, and failure policy;
 - hardware-access grant representation, MMIO/port-I/O interfaces, allowed operation scope, mapping attributes, cacheability and ordering rules, and revocation/quiescence semantics;
 - kernel-mode driver admission and trust requirements, including the required justification and review process;
 - per-family driver placement, isolation guarantees, IPC/API shape, and performance thresholds;
-- DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics;
-- interrupt delivery to user-mode drivers;
+- DMA/IOMMU ownership, mapping, revocation, and device-quiescence semantics (design boundary in proposed AC-11);
+- interrupt delivery to user-mode drivers (design boundary in proposed AC-11);
 - storage discovery, block request API, cache ownership, and filesystem service decomposition;
 - network device integration, protocol layering, socket/API compatibility, and packet ownership;
 - diagnostic shell execution context, console transport, command set, and authorization.
