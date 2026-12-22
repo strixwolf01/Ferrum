@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Contract Baseline
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
-**Architecture baseline:** ADR-01–ADR-29 accepted.  
+**Architecture baseline:** ADR-01–ADR-31 accepted, subject to each decision's stated scope.  
 **Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
@@ -12,7 +12,7 @@
 
 - [First Vertical-Slice Implementation Plan](../IMPLEMENTATION-PLAN.md)
 
-## Related review
+## Related reviews
 
 - [Architecture Contract Consistency Review 03](../REVIEW-03.md)
 - [P0 Contract Closure Review 04](../REVIEW-04.md)
@@ -21,33 +21,53 @@
 
 ## Purpose
 
-This document set defines the subsystem-owned contracts for Ferrum Kernel under the identity and scope rules in ADR-29. It converts the accepted architecture into subsystem-owned contracts that can be reviewed, implemented, and tested. It defines responsibility boundaries, authority checks, lifecycle states, failure behavior, and verification obligations. It intentionally does not prescribe crate layout, exact Rust APIs, syscall numbers, structure layouts, wire encodings, or arbitrary resource limits unless already established by an accepted decision. The initial x86_64 syscall register convention is proposed in AC-09.
+This document set defines the subsystem-owned contracts for Ferrum Kernel under the identity and scope rules in ADR-29. It converts accepted architecture into subsystem-owned contracts that can be reviewed, implemented, and tested. It defines responsibility boundaries, authority checks, lifecycle states, failure behavior, and verification obligations.
 
-A contract is not considered implementation-ready merely because its happy path is described. Its denial, cancellation, teardown, stale-identity, exhaustion, and uncertain-reclamation behavior must also be testable.
+It intentionally does not prescribe crate layout, exact Rust APIs, syscall numbers, structure layouts, wire encodings, or arbitrary resource limits unless already established by an accepted decision. The initial x86_64 syscall register convention is proposed in AC-09.
+
+A contract is not implementation-ready merely because its happy path is described. Its denial, cancellation, teardown, stale-identity, exhaustion, and uncertain-reclamation behavior must also be testable.
 
 ## Contract set
 
-| ID | Document | Primary ownership | Status |
+The table is deliberately kept narrow for reliable rendering on GitHub and other Markdown viewers. Ownership details are listed separately below.
+
+| ID | Contract document | Maturity |
 |---|---|---|
-| AC-00 | This index and contract rules | Architecture governance | Status register |
-| AC-01 | [Identity, Handle, Capability and Ownership](01-identity-authority.md) | Resource-owning subsystem; Execution Domain authority | Frozen for first slice |
-| AC-02 | [Process, Execution Domain and Thread](02-process-execution.md) | Process Manager / Thread Manager | Frozen for first slice |
-| AC-03 | [Physical and Virtual Memory](03-memory.md) | Physical Memory Manager / Virtual Memory Manager | Frozen for first slice |
-| AC-04 | [IPC and Synchronization](04-ipc.md) | IPC Core | Frozen for first slice |
-| AC-05 | [I/O and Driver Framework](05-io-drivers.md) | I/O Manager / Device Subsystems | Proposed / deferred |
-| AC-06 | [Boot, Platform, Interrupts and Scheduler](06-boot-platform-scheduler.md) | Boot, Architecture, Platform, Interrupt and Scheduler layers | Frozen for first slice; hardware details open |
-| AC-07 | [Userspace Services, ABI, Security and Recovery](07-userspace-abi-security.md) | Relevant service owner; Kernel enforces security invariants | Partially frozen |
-| AC-08 | [Vertical Slice and Verification Matrix](08-vertical-slice-verification.md) | Architecture review and contract owners | Acceptance plan |
-| AC-09 | [P0 Contract Closure Decisions](09-p0-closure.md) | Cross-subsystem contract owners | Decision record |
-| AC-10 | [Kernel-Core Technical Feasibility Review](10-kernel-core-feasibility.md) | Kernel architecture and subsystem contract owners | Review record |
+| AC-00 | This index and contract rules | Index / status register |
+| AC-01 | [Identity, Handle, Capability and Ownership](01-identity-authority.md) | Frozen for first slice |
+| AC-02 | [Process, Execution Domain and Thread](02-process-execution.md) | Frozen for first slice |
+| AC-03 | [Physical and Virtual Memory](03-memory.md) | Frozen for first slice |
+| AC-04 | [IPC and Synchronization](04-ipc.md) | Frozen for first slice |
+| AC-05 | [I/O and Driver Framework](05-io-drivers.md) | Proposed; deferred beyond first slice |
+| AC-06 | [Boot, Platform, Interrupts and Scheduler](06-boot-platform-scheduler.md) | Frozen for first-slice scope; hardware details remain open |
+| AC-07 | [Userspace Services, ABI, Security and Recovery](07-userspace-abi-security.md) | Partially frozen; see scoped freeze |
+| AC-08 | [Vertical Slice and Verification Matrix](08-vertical-slice-verification.md) | Acceptance and verification plan |
+| AC-09 | [P0 Contract Closure Decisions](09-p0-closure.md) | Decision record |
+| AC-10 | [Kernel-Core Technical Feasibility Review](10-kernel-core-feasibility.md) | Review record |
+
+### Contract ownership
+
+| Contract | Accountable subsystem / function |
+|---|---|
+| AC-00 | Architecture governance |
+| AC-01 | Resource-owning subsystems; Execution Domain authority enforcement |
+| AC-02 | Process Manager and Thread Manager |
+| AC-03 | Physical Memory Manager and Virtual Memory Manager |
+| AC-04 | IPC Core |
+| AC-05 | I/O Manager, Driver Framework, and Device Subsystems |
+| AC-06 | Boot Interface, Architecture Layer, Platform Layer, Interrupt Core, HAL, and Scheduler |
+| AC-07 | Relevant Userspace service owners; Kernel enforces security invariants |
+| AC-08 | Architecture review and all affected contract owners |
+| AC-09 | Cross-subsystem contract owners |
+| AC-10 | Kernel architecture and subsystem contract owners |
 
 ## Status vocabulary
 
-- **Accepted architecture:** A direction explicitly accepted in ADR-01–ADR-28.
+- **Accepted architecture:** A direction explicitly approved in the applicable ADR. ADR-29 clarifies project identity and scope; ADR-30 and ADR-31 define licensing boundaries and do not silently change technical subsystem contracts.
 - **Proposed contract:** A concrete interpretation of accepted architecture, ready for technical review but not yet frozen.
-- **Deferred:** Intentionally outside the first implementation slice.
+- **Deferred:** Intentionally outside the current implementation slice; not an implicit rejection.
 - **Experiment required:** The design depends on measurements or hardware behavior that must be validated.
-- **Frozen contract:** A scoped contract whose normative semantics are approved for a named milestone. FREEZE-01 freezes only the first-slice Kernel-core subset; it does not freeze all of AC-05 or AC-07.
+- **Frozen contract:** Scoped normative semantics approved for a named milestone. FREEZE-01 freezes only its stated first-slice Kernel-core subset; it does not freeze all of AC-05 or AC-07.
 
 ## Normative language
 
@@ -67,7 +87,7 @@ A contract is not considered implementation-ready merely because its happy path 
 7. **No universal resource object.** Shared mechanics may be reused; resource identity, state, operations, and semantics remain owned by the relevant subsystem.
 8. **Bound externally influenced work.** Queues, message sizes, resource counts, waits, and retries require explicit bounds or admission control.
 9. **Failure is a first-class result.** Partial completion, cancellation, peer loss, stale identity, and resource exhaustion must have distinguishable outcomes.
-10. **Policy remains above mechanism where safe.** Kernel validates authority and enforces safety; user services own higher-level policy.
+10. **Policy remains above mechanism where safe.** Kernel validates authority and enforces safety; Userspace services own higher-level policy.
 11. **No implicit privilege inheritance.** Kernel workers and restarted services receive only explicitly assigned authority.
 12. **No premature ABI promise.** Internal contracts may evolve until the vertical slice validates them and a separate stabilization review approves compatibility commitments.
 
