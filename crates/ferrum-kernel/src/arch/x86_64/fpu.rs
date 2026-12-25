@@ -1437,7 +1437,35 @@ pub unsafe fn switch_fpu_state(
     }
 }
 
-/// Scoped, non-reentrant, preemption-disabled Kernel FP/SIMD ownership guard (`WP-13 §9`).
+/// Captures the caller's IF state and disables maskable interrupts for the bounded
+/// architectural FP/SIMD save/restore critical section. Preemption control alone does
+/// not imply IF=0.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline(always)]
+unsafe fn capture_if_and_cli() -> bool {
+    let rflags: u64;
+    // SAFETY: Ring-0 RFLAGS read followed immediately by CLI; no memory is accessed.
+    unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem));
+    }
+    (rflags & (1 << 9)) != 0
+}
+
+/// Restores the IF state captured by the IF/CLI helper.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline(always)]
+unsafe fn restore_captured_if(was_enabled: bool) {
+    if was_enabled {
+        // SAFETY: Restores only the caller's previously enabled maskable-interrupt state.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+    }
+}
+
+/// Scoped, non-reentrant, preemption-disabled Kernel FP/SIMD ownership guard (WP-13 §9).
+/// Maskable interrupts are disabled only while saving/restoring architectural state;
+/// the caller's prior IF state is restored for the guarded computation.
 pub struct KernelFpuGuard {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     snap: FpuReadySnapshot,
@@ -1460,22 +1488,26 @@ impl KernelFpuGuard {
                     return Err(e);
                 }
             };
+        // The shared architectural save/restore helpers require IF=0. Disable
+        // interrupts independently of preemption before publishing guard ownership.
+        let caller_if_enabled = unsafe { capture_if_and_cli() };
         if FPU_CPU_STATE
             .in_kernel_fpu
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
+            unsafe { restore_captured_if(caller_if_enabled) };
             let _ = sync::preempt_enable();
             return Err(FpuError::ReentrantGuard);
         }
         if let Some(ptr) = caller_fpu_ptr {
-            // SAFETY: Alignment & context validated above; preemption disabled.
+            // SAFETY: Alignment & context validated above; IF=0 and preemption disabled.
             unsafe {
                 save_fpu_state_common(snap.save_mode, snap.enabled_xcr0, ptr);
             }
         }
         // Establish clean architectural state for Kernel FP region.
-        // SAFETY: `CLEAN_INIT_TEMPLATE` is immutable after init.
+        // SAFETY: CLEAN_INIT_TEMPLATE is immutable after init; IF=0.
         let tpl = unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 };
         unsafe {
             restore_fpu_state_common(
@@ -1484,6 +1516,7 @@ impl KernelFpuGuard {
                 snap.needs_amd_fpu_ptr_clear,
                 tpl,
             );
+            restore_captured_if(caller_if_enabled);
         }
         Ok(Self {
             snap,
@@ -1496,13 +1529,16 @@ impl Drop for KernelFpuGuard {
     fn drop(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
+            // Preserve the caller's IF state while satisfying the common restore helper's
+            // IF=0 contract. Keep the guard published until architectural state is restored.
+            let caller_if_enabled = unsafe { capture_if_and_cli() };
             let restore_ptr = match self.caller_fpu_ptr {
                 Some(p) => p as *const u8,
                 // SAFETY: Static immutable clean-init template.
                 None => unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 },
             };
             // SAFETY: Restores caller state (or clean-init template) through the common
-            // AMD-aware helper; NO VZEROUPPER after restore.
+            // AMD-aware helper with IF=0; NO VZEROUPPER after restore.
             unsafe {
                 restore_fpu_state_common(
                     self.snap.save_mode,
@@ -1510,10 +1546,11 @@ impl Drop for KernelFpuGuard {
                     self.snap.needs_amd_fpu_ptr_clear,
                     restore_ptr,
                 );
+                FPU_CPU_STATE.in_kernel_fpu.store(0, Ordering::Relaxed);
+                let _ = sync::preempt_enable();
+                restore_captured_if(caller_if_enabled);
             }
         }
-        FPU_CPU_STATE.in_kernel_fpu.store(0, Ordering::Relaxed);
-        let _ = sync::preempt_enable();
     }
 }
 
