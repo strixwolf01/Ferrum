@@ -1726,16 +1726,27 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             //    can never miss the registration (signal-before-block or wake-from-Blocked).
             let tok = WP08_WAITQ.register_waiter().expect("register waiter");
             WORKER_A_STAGE.store(1, AtOrd::Release);
-            match KERNEL_SCHEDULER
+            // Keep the waiter-to-Blocked transition atomic with respect to timer IRQs.
+            // The scheduler may publish Blocked before returning a SwitchRequired plan;
+            // IF must therefore already be clear before entering prepare_block_on_wait.
+            unsafe {
+                core::arch::asm!("cli", options(nomem, nostack));
+            }
+            let block_result = KERNEL_SCHEDULER
                 .prepare_block_on_wait(
                     &KERNEL_THREADS,
                     &WP08_WAITQ,
                     tok,
                     MONOTONIC_CLOCK.now().as_nanos(),
                 )
-                .expect("prepare block")
-            {
-                WaitBlockResult::Immediate(WaitOutcome::Woken) => {}
+                .expect("prepare block");
+            match block_result {
+                WaitBlockResult::Immediate(WaitOutcome::Woken) => {
+                    // No context switch was required; restore the Kernel Thread's IF=1 contract.
+                    unsafe {
+                        core::arch::asm!("sti", options(nomem, nostack));
+                    }
+                }
                 WaitBlockResult::Immediate(other) => {
                     emit_fatal_and_halt(
                         EVENT_STAGE,
@@ -1747,9 +1758,10 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     );
                 }
                 WaitBlockResult::SwitchRequired { plan } => {
-                    // SAFETY: Disable IF across FP switch + context_switch; scheduler unlocks before returning.
+                    // SAFETY: IF was cleared before the scheduler published Blocked; no locks are held.
+                    // Keep it clear through the eager FP/GPR switch, then restore IF=1 when this
+                    // Thread is later resumed with its saved IF=0 context.
                     unsafe {
-                        core::arch::asm!("cli", options(nomem, nostack));
                         ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
                             plan.prev_class,
                             plan.prev_fpu_ptr,
@@ -2239,6 +2251,13 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         fn thread_wait_fn(_arg: usize) -> i32 {
             // SAFETY: initialized before t_wait starts.
             let ep_b = unsafe { WP09_EP_B_COPY.expect("ep_b") };
+            // `register_waiter` can publish this Thread as Blocked before returning its plan.
+            // Disable timer IRQs before entering it, not after receiving the plan, so the
+            // Blocked publication and the following FP/GPR switch are one atomic scheduling
+            // transition from the perspective of interrupt-driven preemption.
+            unsafe {
+                core::arch::asm!("cli", options(nomem, nostack));
+            }
             let wres = IPC_MANAGER
                 .register_waiter(
                     &KERNEL_THREADS,
@@ -2250,10 +2269,15 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 )
                 .expect("register_waiter");
             let IpcWaitResult::Blocked { plan, .. } = wres else {
+                // No switch was prepared; restore the normal Kernel Thread IF=1 contract.
+                unsafe {
+                    core::arch::asm!("sti", options(nomem, nostack));
+                }
                 return -1;
             };
             WP09_WAIT_EP.store(1, Ordering::Release);
-            // SAFETY: switching away from blocked thread back to idle/bootstrap via shared FP helper (`D6`).
+            // SAFETY: IF stayed clear from before waiter registration through Blocked publication
+            // and the eager FP/GPR switch. The saved IF=0 context is resumed on wake.
             unsafe {
                 ferrum_kernel::arch::x86_64::fpu::switch_fpu_state(
                     plan.prev_class,
@@ -2262,6 +2286,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                     plan.next_fpu_ptr,
                 );
                 ferrum_context_switch(plan.prev_rsp_ptr, plan.next_rsp);
+                core::arch::asm!("sti", options(nomem, nostack));
             }
             WP09_WAIT_EP.store(2, Ordering::Release);
             0
