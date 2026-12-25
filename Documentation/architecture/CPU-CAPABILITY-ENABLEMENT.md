@@ -658,8 +658,9 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 
 ---
 
-## 16. Implementation-stage owner decision register (deferred)
-**Owner disposition:** OD-1 through OD-4 are explicitly deferred to implementation planning, per owner direction. They remain open—not accepted or rejected—and no decision is requested during this design-only review. They do not block completion of the design document. OD-4 remains a separate implementation-authorization gate; this document does **not** authorize code changes or grant implementation permission.
+## 16. Implementation-stage owner decision register
+
+**Owner disposition:** OD-1 through OD-3 remain explicitly deferred to the implementation review. They are open—not accepted or rejected—and remain owner-reserved. OD-4 was authorized by the owner's explicit WP-13 implementation mission; implementation permission is therefore granted, while implementation acceptance remains a separate owner decision.
 
 
 | # | Decision to revisit | Current proposal (not selected) | What must be evaluated at implementation time |
@@ -667,7 +668,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 | **OD-1** | Whether to accept the proposed `ADR-43` architecture | Generic soft-float Kernel, Rust `asm!` wrappers, existing context-switch low-level boundary, eager per-Thread switching | Re-check the pinned Rust/LLVM limitations, inline-assembly correctness/clobbers, artifact-audit evidence, and complete context-switch design. |
 | **OD-2** | Whether to authorize the proposed `AC-06` / `AC-07` addenda | Bounded changes for CPU feature policy, Thread FP/SIMD ownership, and fault containment | Review exact contract wording, Ring 3 feature exposure, exception handling, and compatibility with frozen `FREEZE-01` sections. |
 | **OD-3** | Select `MAX_SUPPORTED_XSAVE_SIZE` | `4096` bytes is the current provisional recommendation; `1024` B and `2048` B remain alternatives | Recalculate supported xstate components, per-Thread memory cost, allocator granularity, and actual implementation requirements. |
-| **OD-4** | Authorize a separate WP-13 implementation mission | No implementation authorization exists | Review the final design, outstanding code prerequisites D1–D6 and D8–D9, validation plan, and explicit scope before granting implementation authorization. |
+| **OD-4** | Authorize a separate WP-13 implementation mission | **Granted** by the owner's explicit WP-13 implementation mission; implementation is now complete and awaiting independent review/owner acceptance | No further authorization decision is pending. This grant does not imply WP-13 acceptance. |
 
 ---
 
@@ -696,7 +697,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 3. **AMD physical validation:** The AMD primary-source cross-check is complete for the current design: APM Volume 5 (`26569`, Rev. `3.16`) documents `FNINIT` and the `FXSAVE`/`FXRSTOR` error-pointer behavior; Family 17h OSRR (`56255`, Rev. `3.03`) documents the `XSaveErPtr` CPUID field. Validate the restore helper and `FNSTENV` observations on affected physical AMD hardware during implementation testing, before claiming hardware acceptance.
 4. **Rust target:** The built-in `x86_64-unknown-none` target is verified from the pinned Rust source tag `1.100.1` and blob `0afe7a0b68b0d8e85a7f38965da716040404eaf5`; no verbatim unstable JSON dump is required.
 5. **Comparative references:** LLVM MMX deprecation and FreeBSD/seL4 FPU notes are non-normative background only; exact upstream commit/source-cap research is not an implementation dependency.
-6. **Rust inline-assembly preflight:** The existing probe confirms the state-save/restore and XCR0 mnemonics, but not `FNINIT`/`LDMXCSR`/`STMXCSR`; compile-probe those three at the start of implementation before merging the CPU-init wrappers. This is an implementation preflight, not a design blocker. `VZEROUPPER` and explicit XMM/YMM clobber tests are needed only if the optional SIMD dispatch pilot is later pursued.
+6. **Rust inline-assembly preflight:** The implementation completed the previously outstanding `FNINIT`/`LDMXCSR`/`STMXCSR` compile probes on the pinned `rustc 1.100.1` / `x86_64-unknown-none` target and implemented them as Rust `core::arch::asm!` wrappers (see §18.1). The preflight is complete; no non-Rust implementation exception was needed. `VZEROUPPER` and explicit XMM/YMM clobber tests remain outside the selected implementation scope because the optional SIMD dispatch pilot was not pursued.
 
 ---
 
@@ -717,7 +718,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 - **D3 (`.github/workflows/ci.yml`):** Both Debug and Release Kernel ELFs are built and validated with `check-kernel-elf.py` and `check-kernel-no-mmx.py`.
 - **D4 (`scripts/build-uefi-image.sh`, `.github/workflows/ci.yml`):** Explicit `USER_RUSTFLAGS` (`-C relocation-model=static -C no-redzone=yes`, no Kernel-only `code-model=kernel`), conflicting `RUSTFLAGS` env-var checks run before Kernel and Userspace builds, and artifact audits run on `kernel`, `diag-service`, and `ring3-integration-test`.
 - **D5 (`syscall/dispatch.rs`, `kernel.rs`):** Extracted `terminate_user_process` shared by `SYS_PROC_EXIT` and `TerminateUser`; `ferrum_exception_dispatch` transitions the faulting Thread (`request_exit` + `finish_exit`) at `IF=0` before calling `terminate_user_process` so `ProcessState::Exited` and `domains_reclaimed == true` complete deterministically.
-- **D6 (`sched/mod.rs`, `kernel.rs`):** Extended `SwitchPlan` with `prev_class`, `prev_fpu_ptr`, `next_class`, `next_fpu_ptr`. Both User-Thread (`apply_switch_plan_and_switch`) and Kernel-only (`ferrum_irq_maybe_preempt`, `ferrum_thread_trampoline_rust`, `test-wp08-sched`, `test-wp09-ipc`) switch paths invoke the single shared `fpu::switch_fpu_state` helper before GPR-only `ferrum_context_switch`.
+- **D6 (`sched/mod.rs`, `kernel.rs`):** Extended `SwitchPlan` with `prev_class`, `prev_fpu_ptr`, `next_class`, `next_fpu_ptr`. Both User-Thread (`apply_switch_plan_and_switch`) and Kernel-only (`ferrum_irq_maybe_preempt`, `ferrum_thread_trampoline_rust`, `test-wp08-sched`, `test-wp09-ipc`) switch paths invoke the single shared `fpu::switch_fpu_state` helper before GPR-only `ferrum_context_switch`. Blocking transitions now clear IF **before** `prepare_block_on_wait` / `register_waiter` can publish `Blocked`, retain IF=0 across FP/GPR switching, and restore the Kernel Thread's IF=1 execution contract only after an immediate wake or when the saved context resumes.
 - **D7 (`cpu.rs`):** Added unit tests covering `PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, and `PagingNotActive`.
 - **D8 (`fpu.rs`, `process_loader.rs`, `thread/mod.rs`, `kernel.rs`):** Central `check_user_admission()` gate enforced before allocating any Process/Domain/AddressSpace/Thread/FPU resource and independently enforced inside `load_and_spawn_user_process` and `initialize_user_thread` (on `target_os = "none"`).
 - **D9 (`fpu.rs`):** Address-free AMD `FNINIT` restore preparation (`requires_amd_fninit_before_restore`) strictly gated on `AuthenticAMD` and missing `CPUID.80000008H:EBX[2]` (`XSaveErPtr`), invoked inside the single `restore_fpu_state_common` helper covering User Thread restore, clean-init restore, and `KernelFpuGuard` exit.
@@ -739,14 +740,14 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
   - `T-Q02 Nehalem`: **PASS** (`FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512`, `Wp11ServiceVerified`).
   - `T-Q03 Haswell`: **PASS** (`FpuReady mode=Xsaveopt tier=Avx2 xcr0=7 sz=832 amd=0 avx=1 avx2=1`, `Wp11ServiceVerified`).
   - `T-Q04 Haswell,-xsave`: **PASS** (`FpuReady mode=Fxsave tier=Sse42 xcr0=0 sz=512 avx=0 avx2=0`, `Wp11ServiceVerified`).
-  - `T-Q05/06 Haswell`: **PASS** (`Wp13TwoThreadIsolationOk` incl. upper `YMM[255:128]`, `Wp13FaultTeardownOk`, `Wp13ScrubReclaimOk`, `Wp13FpuVerified`).
+  - `T-Q05/06 Haswell`: **PASS** for two-Thread XMM/YMM isolation (including upper `YMM[255:128]`), the `#UD`-driven User fault/teardown path, scrub/reclaim, and FPU verification (`Wp13TwoThreadIsolationOk`, `Wp13FaultTeardownOk`, `Wp13ScrubReclaimOk`, `Wp13FpuVerified`). This is **not** evidence of live `#XM` delivery.
   - `T-Q05/06 qemu64`: **PASS** (`mode=Fxsave tier=Sse2 amd=1`, AMD `FNINIT` restore path, `Wp13FpuVerified`).
   - `T-Q09 EPYC (AuthenticAMD, XSaveErPtr=0)`: **PASS** (`mode=Xsaveopt tier=Avx2 xcr0=7 sz=832 amd=1 avx=1 avx2=1`, `Wp13FpuVerified`).
 
 ### 18.4 Known emulation and hardware-validation limitations
 
 - **`T-Q08` (`qemu64,-fxsr`) under OVMF UEFI:** Not runnable through OVMF; verified via `-d int` that OVMF itself enables `CR4.OSFXSR=1` and faults with `#UD` (`IP=0x0ebf32ec`) before Limine loads Ferrum. `SaveMode::None` (`CR0.TS=1`, `UserAdmissionDenied`) is verified by host unit tests `T-H01`, `T-H10`, and `T-H12`.
-- **Live `#XM` (vector 19) delivery under QEMU 11.1.3 TCG:** Verified via `stmxcsr` that `ldmxcsr(0x1D80)` + `divss 1.0, 0.0` updates sticky `MXCSR.ZE=1` (`0x1D84`) with `CR4.OSXMMEXCPT=1` and `ZM=0`, **without** QEMU TCG raising `#XM` (known TCG limitation). Mode 5 verifies `after_mxcsr == 0x1D84` and then raises `ud2` (`vec=6`) to exercise real Ring 3 `TerminateUser` + D5 teardown (`ProcessState::Exited`, `domains_reclaimed == true`). Real `#XM` trap delivery requires KVM or bare-metal silicon.
+- **`#XM` coverage limitation (vector 19):** QEMU 11.1.3 TCG does **not** deliver `#XM` for the exercised unmasked SIMD floating-point condition. The test verifies that `ldmxcsr(0x1D80)` + `divss 1.0, 0.0` updates sticky `MXCSR.ZE=1` (`0x1D84`) with `CR4.OSXMMEXCPT=1` and `ZM=0`; it then raises `ud2` (`vec=6`) to exercise the real Ring 3 `TerminateUser` + D5 teardown path (`ProcessState::Exited`, `domains_reclaimed == true`). Therefore this proves MXCSR flag behavior and generic User-fault teardown via `#UD`, **not** live `#XM` trap delivery. Actual `#XM` delivery remains unverified and requires KVM or bare-metal silicon.
 - **Physical AMD silicon errata (`FNSTENV` leak check):** QEMU TCG exercises the `amd=1` `FNINIT` control flow on `qemu64` and `EPYC`, but physical AMD silicon validation remains a bare-metal item.
 - **Pre-existing `SYS_PROC_EXIT` note:** `test-wp13-fpu` verified `D5` full teardown on `TerminateUser`; `SYS_PROC_EXIT` itself invokes `terminate_user_process` while `caller.thread` is still `Running` (pre-existing WP-10 behavior, leaving `ProcessState::Exiting` during the syscall body).
 
