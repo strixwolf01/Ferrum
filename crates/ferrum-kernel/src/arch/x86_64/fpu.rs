@@ -1446,7 +1446,7 @@ unsafe fn capture_if_and_cli() -> bool {
     let rflags: u64;
     // SAFETY: Ring-0 RFLAGS read followed immediately by CLI; no memory is accessed.
     unsafe {
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem));
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags);
     }
     (rflags & (1 << 9)) != 0
 }
