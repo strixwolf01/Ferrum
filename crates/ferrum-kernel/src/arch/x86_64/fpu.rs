@@ -19,6 +19,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering, compiler_fence};
 
 use crate::pmm::FrameExtentHandle;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::sync;
 
 /// Fixed byte size and required alignment for `FXSAVE64`/`FXRSTOR64`.
