@@ -17,10 +17,10 @@ This directory contains the canonical architecture and design records for Ferrum
 
 ## Decision and contract status
 
-- ADR-01–ADR-42 are accepted; see the decision register. ADR-43 is proposed in WP-13 only and has not been accepted.
+- ADR-01–ADR-43 are accepted; see the decision register.
 - AC-01–AC-04 are frozen for the first slice.
-- AC-06 is frozen for first-slice architecture and safety boundaries; hardware details remain open. WP-13 proposed addenda are not applied or accepted.
-- AC-07 is partially frozen (syscall entry/return and fault-contained user-copy subset). WP-13 proposed addenda are not applied or accepted.
+- AC-06 is frozen for first-slice architecture and safety boundaries, including the owner-approved WP-13 CPU/interrupt/FP-SIMD addenda; unrelated hardware details remain open.
+- AC-07 is partially frozen (syscall entry/return and fault-contained user-copy subset), with the owner-approved WP-13 FP/SIMD state, Ring 3 ABI, and fault-containment addenda incorporated.
 - AC-05 remains proposed/deferred.
 - AC-08 is the acceptance and verification matrix; WP-12 records first-slice evidence and its remaining partial/deferred items.
 - The implementation status is tracked separately in work-package records. These documents do not imply that a Kernel or Userspace subsystem is already implemented.
