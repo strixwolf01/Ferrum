@@ -42,7 +42,7 @@ WP-13 introduces **no** conflicting invariant IDs. Requirements map to existing 
 
 ### 1.3 Non-goals and strict exclusions
 
-- Implementing CPUID discovery, `CR0`/`CR4`/`XCR0` initialization, `XSAVE`/`FXSAVE` buffers, runtime dispatch, or `scripts/check-kernel-no-mmx.py` within the original design-only pass (subsequently authorized separately under `OD-4` and implemented; see [Section 18](#18-implementation-evidence-verification-and-od-1od-3-decision-brief)).
+- Implementing CPUID discovery, `CR0`/`CR4`/`XCR0` initialization, `XSAVE`/`FXSAVE` buffers, runtime dispatch, or `scripts/check-kernel-no-mmx.py` within the original design-only pass (subsequently authorized separately under `OD-4` and implemented; see [Section 18](#18-implementation-evidence-verification-and-owner-decision-record)).
 - Enabling global `x87`, `MMX`, `SSE*`, `AVX*`, or `AVX-512` target features or `target-cpu=native` in `.cargo/config.toml`.
 - Removing, weakening, or bypassing the crate-root guard in `crates/ferrum-kernel/src/bin/kernel.rs`.
 - Treating `AVX-512` as a current implementation requirement (analyzed for future compatibility only).
@@ -457,7 +457,7 @@ The following paths **must remain pure generic soft-float** regardless of hardwa
 
 ## 10. MMX and FP/SIMD machine-code artifact audit design
 
-> **Implementation status (`OD-4`):** `scripts/check-kernel-no-mmx.py` is implemented and active in CI across Debug and Release `kernel`, `diag-service`, and `ring3-integration-test` ELFs (see [Section 18](#18-implementation-evidence-verification-and-od-1od-3-decision-brief)).
+> **Implementation status (`OD-4`):** `scripts/check-kernel-no-mmx.py` is implemented and active in CI across Debug and Release `kernel`, `diag-service`, and `ring3-integration-test` ELFs (see [Section 18](#18-implementation-evidence-verification-and-owner-decision-record)).
 
 ### 10.1 Scope and disassembler strategy
 
@@ -658,9 +658,9 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 
 ---
 
-## 16. Implementation-stage owner decision register
+## 16. Original implementation-stage owner decision register (historical snapshot)
 
-**Owner disposition:** OD-1 through OD-3 remain explicitly deferred to the implementation review. They are open—not accepted or rejected—and remain owner-reserved. OD-4 was authorized by the owner's explicit WP-13 implementation mission; implementation permission is therefore granted, while implementation acceptance remains a separate owner decision.
+**Historical status at design time:** OD-1 through OD-3 were deferred to implementation review and were then owner-reserved. OD-4 was later authorized by the owner's explicit WP-13 implementation mission. This section records that earlier decision state only; it is superseded by the accepted outcomes in [Section 18.5](#185-consolidated-od-1od-3-owner-decision-record-accepted). WP-13 acceptance remains a separate owner decision.
 
 
 | # | Decision to revisit | Current proposal (not selected) | What must be evaluated at implementation time |
@@ -668,7 +668,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 | **OD-1** | Whether to accept the proposed `ADR-43` architecture | Generic soft-float Kernel, Rust `asm!` wrappers, existing context-switch low-level boundary, eager per-Thread switching | Re-check the pinned Rust/LLVM limitations, inline-assembly correctness/clobbers, artifact-audit evidence, and complete context-switch design. |
 | **OD-2** | Whether to authorize the proposed `AC-06` / `AC-07` addenda | Bounded changes for CPU feature policy, Thread FP/SIMD ownership, and fault containment | Review exact contract wording, Ring 3 feature exposure, exception handling, and compatibility with frozen `FREEZE-01` sections. |
 | **OD-3** | Select `MAX_SUPPORTED_XSAVE_SIZE` | `4096` bytes is the current provisional recommendation; `1024` B and `2048` B remain alternatives | Recalculate supported xstate components, per-Thread memory cost, allocator granularity, and actual implementation requirements. |
-| **OD-4** | Authorize a separate WP-13 implementation mission | **Granted** by the owner's explicit WP-13 implementation mission; implementation is now complete and awaiting independent review/owner acceptance | No further authorization decision is pending. This grant does not imply WP-13 acceptance. |
+| **OD-4** | Authorize a separate WP-13 implementation mission | **Granted** by the owner's explicit WP-13 implementation mission; implementation is complete, OD-1–OD-3 are resolved, and WP-13 awaits explicit owner acceptance | No further authorization decision is pending. This grant does not imply WP-13 acceptance. |
 
 ---
 
