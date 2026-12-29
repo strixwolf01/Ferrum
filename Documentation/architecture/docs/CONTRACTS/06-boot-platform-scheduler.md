@@ -1,7 +1,7 @@
 # AC-06 — Boot, Platform, Interrupts and Scheduler
 
 **Status:** Frozen for the first vertical-slice scope by FREEZE-01, including the owner-approved WP-13 CPU/FP/SIMD safety addenda. The exact minimum CPU feature matrix, timer selection, and unrelated policy parameters remain open.  
-**Architecture:** ADR-10, ADR-12, ADR-14, ADR-22, ADR-23, ADR-25, ADR-26, ADR-27.  
+**Architecture:** ADR-10, ADR-12, ADR-14, ADR-22, ADR-23, ADR-25, ADR-26, ADR-27, ADR-43.  
 **Owners:** Boot Interface, Architecture Layer, Platform Layer, Interrupt Core, HAL, Scheduler.
 
 ## 1. Boot contract and adapter
