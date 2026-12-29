@@ -30,7 +30,7 @@ This package establishes the common driver/I/O architecture; it does not impleme
 
 AC-05 remains Proposed, and AC-11/AC-12 remain Proposed rather than frozen implementation specifications. This WP must identify and review every required contract/ADR amendment before code relies on it. Exact IPC layouts, syscall numbers, package encodings, requester-ID formats, IOMMU APIs, and device-specific reset sequences must be selected only where the concrete validation path requires them.
 
-Before admitting any Kernel-mode driver, WP-17 must assess the platform's SMEP/SMAP availability and readiness. Kernel-mode driver admission remains blocked if required protections are unavailable or their entry/user-copy invariants are not proven; User-mode driver implementation is not blocked by this specific gate. Any SMEP/SMAP enablement must follow a separately reviewed design, including CPU feature checks, AC-flag handling, balanced `stac`/`clac` user-copy windows, and negative tests. WP-17 must not silently implement or assume these protections.
+Before admitting any Kernel-mode driver, WP-17 must assess the platform's SMEP/SMAP availability and readiness. Kernel-mode driver admission remains blocked if required protections are unavailable or their entry/user-copy invariants are not proven; User-mode driver implementation is not blocked by this specific gate. Any SMEP/SMAP enablement must follow a separately reviewed design, including CPUID feature checks, clearing AC with `clac` on Kernel entry, balanced `stac`/`clac` user-copy windows, and negative tests. WP-17 must not silently implement or assume these protections.
 
 The design must preserve:
 - discovery is not authority;

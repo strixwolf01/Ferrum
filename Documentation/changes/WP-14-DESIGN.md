@@ -65,7 +65,7 @@ Add property-based coverage for Capability validation/generation/rights invarian
 
 Make the historical documentation archive easier to navigate and less noisy while preserving project provenance.
 
-Classify current normative documents, accepted decisions/contracts, superseded drafts, research notes, and historical review artifacts clearly. Improve archive indexes and cross-links; consolidate duplicate navigation where safe; ensure archived material cannot be mistaken for current normative guidance.
+Maintain one concise, canonical "current architecture and implementation status" document that summarizes the presently implemented boundaries, accepted decisions, active proposals, and explicitly blocked/deferred capabilities. Treat detailed ADRs, contracts, implementation reports, and historical reviews as the authoritative evidence behind that summary rather than duplicating their contents. Classify current normative documents, accepted decisions/contracts, superseded drafts, research notes, and historical review artifacts clearly. Improve archive indexes and cross-links; consolidate duplicate navigation where safe; ensure archived material cannot be mistaken for current normative guidance.
 
 Do not delete accepted decision records, implementation evidence, review history, or historical source material merely to reduce size. Do not rewrite Git history. Any genuinely destructive archival removal requires a separate explicit owner decision. The canonical active documents must remain unambiguous and all maintained links must validate.
 
@@ -134,7 +134,7 @@ Malformed or unsupported ACPI data must not be trusted. The APIC path must remai
 
 If one item proves technically inseparable from a later platform dependency, first try to keep it within this same integrated WP-14 by narrowing its implementation to the minimum safe contract. Do not create child packages or silently move work into a new WP. If completion genuinely requires work beyond WP-14's bounded objective, record the exact blocker and proposed follow-up; any new WP requires explicit owner review and authorization. The preferred outcome remains completion of all five scope areas inside WP-14.
 
-SMEP/SMAP enablement is explicitly deferred from this WP's current implementation scope. Before any later enablement, CPU support and architectural prerequisites must be verified; the Kernel entry path must establish the required AC-flag invariant; user-copy operations must use narrowly scoped, balanced `stac`/`clac` windows with safe cleanup on every exit; and negative tests must prove unauthorized user-memory access is denied. Until a separately reviewed design and implementation authorization exists, Ferrum must not claim SMEP/SMAP protection. This deferral does not waive existing user-copy fault-containment requirements.
+SMEP/SMAP enablement is explicitly deferred from this WP's current implementation scope. Before any later enablement, CPUID-reported CPU support and all architectural prerequisites must be verified; Kernel entry must clear AC with `clac` before relying on Kernel memory-access protections; user-copy operations must use narrowly scoped, balanced `stac`/`clac` windows with safe cleanup on every exit; and negative tests must prove unauthorized user-memory access is denied. Until a separately reviewed design and implementation authorization exists, Ferrum must not claim SMEP/SMAP protection. This deferral does not waive existing user-copy fault-containment requirements.
 
 ## 7. Review and execution guardrails
 
