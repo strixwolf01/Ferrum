@@ -3,7 +3,7 @@
 **Status:** Planning baseline derived from FREEZE-01.  
 **Target:** First single-core x86_64 virtual-first vertical slice.  
 **Canonical repository:** [`strixwolf01/Ferrum`](https://github.com/strixwolf01/Ferrum), which contains both the Kernel implementation and its normative project documentation.  
-**Normative source:** ADR-01–ADR-42, frozen contract subset in FREEZE-01, AC-08 verification matrix. (`ADR-43` is proposed in WP-13 only and has not been accepted.)
+**Normative source:** ADR-01–ADR-43, including the owner-approved WP-13 addenda in FREEZE-01, and the AC-08 verification matrix.
 
 ## 1. Objective
 
@@ -54,7 +54,7 @@ The implementation must ensure that compiler-generated instructions cannot execu
 - Host-specific settings such as `target-cpu=native` must not silently define Ferrum's distributable Kernel baseline. The supported baseline and any optional feature sets must be explicit and reproducible.
 - MMX must not be described as enabled or disabled solely from Rust's target-feature list: on the currently pinned Rust 1.100.1 toolchain it is exposed by LLVM as a code-generation feature, not as a rustc-supported target feature. Its emitted-instruction behavior requires separate verification.
 
-The existing conservative no-`x87`/SSE/AVX compile-time guard sits at the **Kernel binary crate root** (`crates/ferrum-kernel/src/bin/kernel.rs`), so it currently imposes a **temporary crate-wide global target-feature restriction** (not merely an early-boot restriction). It is not the desired long-term CPU-feature policy and must not be removed by simply enabling global target features: the transition requires a design that isolates feature-dependent code behind reviewed dispatch boundaries, prevents it from reaching pre-initialization paths, and proves runtime CPU feature discovery and architectural-state readiness. The WP-13 implementation is recorded in [CPU-CAPABILITY-ENABLEMENT.md](../CPU-CAPABILITY-ENABLEMENT.md) (`IMPLEMENTED — AWAITING INDEPENDENT REVIEW AND OWNER ACCEPTANCE`); the global soft-float Kernel baseline and crate-root guard remain intact (extended with `avx512f`), while proposed `ADR-43`, proposed `AC-06`/`AC-07` addenda, and `OD-1`–`OD-3` remain unaccepted and owner-reserved.
+The existing conservative no-`x87`/SSE/AVX compile-time guard sits at the **Kernel binary crate root** (`crates/ferrum-kernel/src/bin/kernel.rs`), so it currently imposes a **temporary crate-wide global target-feature restriction** (not merely an early-boot restriction). It is not the desired long-term CPU-feature policy and must not be removed by simply enabling global target features: the transition requires a design that isolates feature-dependent code behind reviewed dispatch boundaries, prevents it from reaching pre-initialization paths, and proves runtime CPU feature discovery and architectural-state readiness. The WP-13 implementation is recorded in [CPU-CAPABILITY-ENABLEMENT.md](../CPU-CAPABILITY-ENABLEMENT.md) (`IMPLEMENTED — AWAITING OWNER ACCEPTANCE`). ADR-43 and the scoped AC-06/AC-07 addenda are accepted and incorporated; OD-3 fixes the XSAVE cap at 4096 bytes. The global soft-float Kernel baseline and crate-root guard (including `avx512f`) remain intact.
 
 ## 3. Work packages
 
