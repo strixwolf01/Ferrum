@@ -1,7 +1,7 @@
 # AC-07 — Userspace Services, ABI, Security and Recovery
 
 **Status:** Partially frozen by FREEZE-01: x86_64 syscall entry/return, fault-contained user-copy constraints, and owner-approved WP-13 FP/SIMD and Ring 3 safety addenda. Other sections remain proposed.  
-**Architecture:** ADR-03, ADR-04, ADR-06, ADR-15, ADR-16, ADR-24, ADR-25, ADR-28.  
+**Architecture:** ADR-03, ADR-04, ADR-06, ADR-15, ADR-16, ADR-24, ADR-25, ADR-28, ADR-43.  
 **Owners:** Each Userspace Service owns its protocol and policy; Kernel owns syscall entry, authority enforcement, and safety invariants; Supervisor owns service orchestration.
 
 ## 1. Userspace service model
