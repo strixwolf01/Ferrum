@@ -42,7 +42,7 @@ required_status = (
 )
 if required_status not in readme:
     failures.append("README.md: WP-13 status does not match the accepted closure state")
-if "OWNER-ACCEPTED" not in wp13 or "FORMALLY CLOSED" not in wp13:
+if "**Status:** ACCEPTED / CLOSED" not in wp13 or "Owner acceptance:** 2026-12-29" not in wp13:
     failures.append("Documentation/changes/WP-13.md: authoritative closure markers are missing")
 
 if failures:
