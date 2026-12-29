@@ -307,6 +307,9 @@ mod user_runtime {
     /// # Safety
     /// Caller must ensure `IF=0`, no locks are held, and `plan` came directly from `SCHED`.
     pub unsafe fn apply_switch_plan_and_switch(plan: SwitchPlan) {
+        if ferrum_kernel::irq::interrupts_enabled() {
+            super::emit_fatal_and_halt(super::EVENT_STAGE, b"switch with IF=1");
+        }
         match plan.next_cr3 {
             Some(cr3) => {
                 if cr3 == 0 || (cr3 & 0xFFF) != 0 {
@@ -352,6 +355,9 @@ mod user_runtime {
     /// Hands execution back to the Scheduler after a User Thread exits or faults.
     /// Keeps `ACTIVE` true when another User Thread is selected by the Scheduler.
     pub fn handoff_to_scheduler(outgoing_state: ThreadState) -> ! {
+        if ferrum_kernel::irq::interrupts_enabled() {
+            super::emit_fatal_and_halt(super::EVENT_STAGE, b"handoff with IF=1");
+        }
         let plan = SCHED
             .prepare_switch_plan(&THREADS, false, outgoing_state)
             .ok()
@@ -2929,6 +2935,164 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 terminal_halt();
             }
         };
+
+        // Live KernelFpuGuard runtime verification (IF=0, IF=1, nested rejection,
+        // HardIRQ rejection, and hardware save/restore buffer checks).
+        {
+            use ferrum_kernel::arch::x86_64::fpu::{
+                DEFAULT_MXCSR, DEFAULT_X87_FCW, FXSAVE_OFF_FCW, FXSAVE_OFF_MXCSR, FpuError,
+                KernelFpuGuard, MAX_SUPPORTED_XSAVE_SIZE, SaveMode, XSAVE_OFF_XSTATE_BV,
+                in_kernel_fpu, read_mxcsr_if_ready,
+            };
+            use ferrum_kernel::irq::interrupts_enabled;
+            use ferrum_kernel::sync::{enter_hard_irq, preempt_count};
+
+            #[repr(C, align(64))]
+            struct GuardBuf([u8; MAX_SUPPORTED_XSAVE_SIZE]);
+            let mut gbuf = GuardBuf([0x5Au8; MAX_SUPPORTED_XSAVE_SIZE]);
+            let expected_mxcsr = DEFAULT_MXCSR & adm.mxcsr_mask;
+
+            // Case 1: IF=0 entry with caller_fpu_ptr = None + nested rejection.
+            if interrupts_enabled() || preempt_count() != 0 || in_kernel_fpu() {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard precond failed");
+            }
+            {
+                let _g1 = KernelFpuGuard::begin(None)
+                    .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard1 failed"));
+                if interrupts_enabled() || preempt_count() != 1 || !in_kernel_fpu() {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard1 state invalid");
+                }
+                if KernelFpuGuard::begin(None).err() != Some(FpuError::ReentrantGuard)
+                    || interrupts_enabled()
+                    || preempt_count() != 1
+                    || !in_kernel_fpu()
+                {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard1 nested failed");
+                }
+            }
+            if interrupts_enabled() || preempt_count() != 0 || in_kernel_fpu() {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard1 drop failed");
+            }
+
+            // Case 2: IF=0 entry with caller_fpu_ptr = Some(gbuf).
+            {
+                let _g2 = KernelFpuGuard::begin(Some(gbuf.0.as_mut_ptr()))
+                    .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 failed"));
+                if interrupts_enabled() || preempt_count() != 1 || !in_kernel_fpu() {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 state invalid");
+                }
+                match adm.save_mode {
+                    SaveMode::Fxsave => {
+                        let fcw = u16::from_le_bytes([
+                            gbuf.0[FXSAVE_OFF_FCW],
+                            gbuf.0[FXSAVE_OFF_FCW + 1],
+                        ]);
+                        let mx = u32::from_le_bytes([
+                            gbuf.0[FXSAVE_OFF_MXCSR],
+                            gbuf.0[FXSAVE_OFF_MXCSR + 1],
+                            gbuf.0[FXSAVE_OFF_MXCSR + 2],
+                            gbuf.0[FXSAVE_OFF_MXCSR + 3],
+                        ]);
+                        if fcw != DEFAULT_X87_FCW || mx != expected_mxcsr {
+                            emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 fxsave mismatch");
+                        }
+                    }
+                    SaveMode::Xsave | SaveMode::Xsaveopt => {
+                        let xbv = u64::from_le_bytes([
+                            gbuf.0[XSAVE_OFF_XSTATE_BV],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 1],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 2],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 3],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 4],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 5],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 6],
+                            gbuf.0[XSAVE_OFF_XSTATE_BV + 7],
+                        ]);
+                        if xbv == 0x5A5A_5A5A_5A5A_5A5A || (xbv & !adm.enabled_xcr0) != 0 {
+                            emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 xsave hdr invalid");
+                        }
+                        if (xbv & 1) != 0 {
+                            let fcw = u16::from_le_bytes([
+                                gbuf.0[FXSAVE_OFF_FCW],
+                                gbuf.0[FXSAVE_OFF_FCW + 1],
+                            ]);
+                            if fcw != DEFAULT_X87_FCW {
+                                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 xsave fcw mismatch");
+                            }
+                        }
+                        if (xbv & 2) != 0 {
+                            let mx = u32::from_le_bytes([
+                                gbuf.0[FXSAVE_OFF_MXCSR],
+                                gbuf.0[FXSAVE_OFF_MXCSR + 1],
+                                gbuf.0[FXSAVE_OFF_MXCSR + 2],
+                                gbuf.0[FXSAVE_OFF_MXCSR + 3],
+                            ]);
+                            if mx != expected_mxcsr {
+                                emit_fatal_and_halt(
+                                    EVENT_STAGE,
+                                    b"wp13 guard2 xsave mxcsr mismatch",
+                                );
+                            }
+                        }
+                    }
+                    SaveMode::None => emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 none mode"),
+                }
+            }
+            if interrupts_enabled()
+                || preempt_count() != 0
+                || in_kernel_fpu()
+                || read_mxcsr_if_ready() != Some(expected_mxcsr)
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard2 drop failed");
+            }
+
+            // Case 3: IF=1 entry preserves IF=1 across body, nested rejection, and Drop.
+            // Safe because KERNEL_SCHEDULER is inactive in test-wp13-fpu.
+            // SAFETY: Single-core WP-13 test with KERNEL_SCHEDULER inactive.
+            unsafe {
+                core::arch::asm!("sti", options(nomem, nostack));
+            }
+            if !interrupts_enabled() || preempt_count() != 0 {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 sti failed");
+            }
+            {
+                let _g3 = KernelFpuGuard::begin(Some(gbuf.0.as_mut_ptr()))
+                    .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 failed"));
+                if !interrupts_enabled() || preempt_count() != 1 || !in_kernel_fpu() {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 state invalid");
+                }
+                if KernelFpuGuard::begin(None).err() != Some(FpuError::ReentrantGuard)
+                    || !interrupts_enabled()
+                    || preempt_count() != 1
+                    || !in_kernel_fpu()
+                {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 nested failed");
+                }
+            }
+            if !interrupts_enabled() || preempt_count() != 0 || in_kernel_fpu() {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 drop failed");
+            }
+            // SAFETY: Restore IF=0 for scheduler/switch execution.
+            unsafe {
+                core::arch::asm!("cli", options(nomem, nostack));
+            }
+            if interrupts_enabled() {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard3 cli failed");
+            }
+
+            // Case 4: HardIRQ rejection leaves preempt_count, IF, and in_kernel_fpu untouched.
+            {
+                let _irq = enter_hard_irq();
+                if KernelFpuGuard::begin(None).err() != Some(FpuError::InvalidContext)
+                    || preempt_count() != 0
+                    || in_kernel_fpu()
+                    || interrupts_enabled()
+                {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 guard4 irq failed");
+                }
+            }
+            emit_info(b"Wp13KernelFpuGuardOk");
+        }
         let lstar = _syscall_entry as *const () as usize as u64;
         if enable_syscall_msrs(lstar).is_err() {
             emit_fatal_and_halt(EVENT_STAGE, b"wp13 syscall msrs failed");
@@ -3173,6 +3337,92 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             emit_fatal_and_halt(EVENT_STAGE, b"wp13 xmm/ymm isolation failed");
         }
         emit_info(b"Wp13TwoThreadIsolationOk");
+
+        // Exercise Kernel-only Thread switch with FPU initialized (clean-init template restore).
+        {
+            const KTHR_STACK_SIZE: usize = 16 * 1024;
+            #[repr(C, align(16))]
+            struct KthrStack([u8; KTHR_STACK_SIZE]);
+            static mut WP13_KTHR_STACK: KthrStack = KthrStack([0u8; KTHR_STACK_SIZE]);
+
+            #[unsafe(naked)]
+            unsafe extern "C" fn wp13_kthread_tramp() -> ! {
+                core::arch::naked_asm!(
+                    "mov rdi, r13",
+                    "mov rsi, r14",
+                    "mov rdx, r15",
+                    "jmp {entry}",
+                    entry = sym wp13_kthread_rust,
+                );
+            }
+            extern "C" fn wp13_kthread_rust(arg: usize, slot_idx: usize, generation: usize) -> ! {
+                if ferrum_kernel::irq::interrupts_enabled() {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread IF=1");
+                }
+                let expected_mx = ferrum_kernel::arch::x86_64::fpu::FPU_CPU_STATE
+                    .snapshot_if_ready()
+                    .map(|s| ferrum_kernel::arch::x86_64::fpu::DEFAULT_MXCSR & s.mxcsr_mask);
+                if ferrum_kernel::arch::x86_64::fpu::read_mxcsr_if_ready() != expected_mx {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread bad mxcsr");
+                }
+                let tid =
+                    ferrum_kernel::thread::ThreadId::from_raw(slot_idx as u16, generation as u32);
+                let _ = user_runtime::THREADS.request_exit(tid, arg as i32);
+                let _ = user_runtime::THREADS.finish_exit(tid);
+                user_runtime::handoff_to_scheduler(ThreadState::Exited);
+            }
+            fn wp13_kthread_unused(_arg: usize) -> i32 {
+                77
+            }
+
+            let kt_bot = unsafe { core::ptr::addr_of!(WP13_KTHR_STACK.0) as usize };
+            let kt_top = kt_bot + KTHR_STACK_SIZE;
+            let ktid = user_runtime::THREADS
+                .allocate_thread(
+                    &user_runtime::DOMAINS,
+                    peer_dom,
+                    None,
+                    ThreadPriority::Normal,
+                )
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread alloc failed"));
+            user_runtime::THREADS
+                .initialize_thread(
+                    ktid,
+                    KernelStackDescriptor {
+                        bottom: kt_bot,
+                        top: kt_top,
+                        backing: None,
+                    },
+                    wp13_kthread_tramp,
+                    wp13_kthread_unused,
+                    77,
+                    ferrum_kernel::thread::ThreadAddressSpace::KernelOnly,
+                )
+                .unwrap_or_else(|_| emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread init failed"));
+            if user_runtime::THREADS.mark_ready(ktid).is_err()
+                || user_runtime::SCHED
+                    .enqueue_ready(&user_runtime::THREADS, ktid)
+                    .is_err()
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread enqueue failed");
+            }
+            let kplan = user_runtime::SCHED
+                .prepare_switch_plan(&user_runtime::THREADS, false, ThreadState::Ready)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread plan failed"));
+            // SAFETY: IF=0, no locks held; exercises KernelOnly clean-init restore path.
+            unsafe {
+                user_runtime::apply_switch_plan_and_switch(kplan);
+            }
+            if user_runtime::THREADS.thread_state(ktid) != Ok(ThreadState::Exited)
+                || user_runtime::THREADS.join(ktid) != Ok(77)
+                || user_runtime::THREADS.reclaim_exited(ktid).is_err()
+            {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp13 kthread switch failed");
+            }
+            emit_info(b"Wp13KernelThreadSwitchOk");
+        }
 
         // T-Q06: Deliberate Ring 3 `#XM` (vector 19) -> contained with FULL Process/Domain teardown (D5)!
         let loaded_c = spawn_mode(2, 5, 0x1303, &mut accessor);

@@ -504,6 +504,14 @@ def main() -> None:
             "[INFO] Wp11ServiceVerified",
             ["avx=0 avx2=0"],
         ),
+        (
+            "T-Q04b EPYC,-xsaveopt",
+            "EPYC,-xsaveopt",
+            "wp13-tq04b-xsave.log",
+            "[INFO] FpuReady mode=Xsave tier=Avx2 xcr0=7",
+            "[INFO] Wp11ServiceVerified",
+            ["amd=1 avx=1 avx2=1"],
+        ),
     ]
     print(
         "NOTE: T-Q08 (qemu64,-fxsr) is not runnable under OVMF UEFI because OVMF itself "
@@ -539,6 +547,12 @@ def main() -> None:
     esp_fpu, syms_fpu = build_image("test-wp13-fpu")
     for label, cpu_model, fname, expected_fpu in (
         ("T-Q05/06 Haswell", "Haswell", "wp13-fpu-haswell.log", "mode=Xsaveopt tier=Avx2 xcr0=7"),
+        (
+            "T-Q05/06 EPYC,-xsaveopt (Xsave)",
+            "EPYC,-xsaveopt",
+            "wp13-fpu-xsave.log",
+            "mode=Xsave tier=Avx2 xcr0=7",
+        ),
         ("T-Q05/06 qemu64", "qemu64", "wp13-fpu-qemu64.log", "mode=Fxsave tier=Sse2 xcr0=0 sz=512"),
         ("T-Q09 EPYC (AMD, no XSaveErPtr)", "EPYC", "wp13-tq09-epyc.log", "mode=Xsaveopt tier=Avx2 xcr0=7"),
     ):
@@ -557,7 +571,9 @@ def main() -> None:
         )
         for marker in (
             expected_fpu,
+            "[INFO] Wp13KernelFpuGuardOk",
             "[INFO] Wp13TwoThreadIsolationOk",
+            "[INFO] Wp13KernelThreadSwitchOk",
             "[INFO] Wp13FaultTeardownOk",
             "[INFO] Wp13ScrubReclaimOk",
             "[INFO] Wp13FpuVerified",

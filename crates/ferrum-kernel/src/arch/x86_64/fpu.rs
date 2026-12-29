@@ -16,10 +16,11 @@
 //! - Eager switching only; `CR0.TS=1` is used exclusively to deny FP/SIMD in `SaveMode::None`.
 //! - `VZEROUPPER` is never emitted in baseline, syscall, IRQ, NMI, panic, or post-restore paths.
 
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering, compiler_fence};
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering, compiler_fence};
 
 use crate::pmm::FrameExtentHandle;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 use crate::sync;
 
 /// Fixed byte size and required alignment for `FXSAVE64`/`FXRSTOR64`.
@@ -121,6 +122,14 @@ impl SaveMode {
             Self::None => 1,
             Self::Fxsave => FXSAVE_ALIGN,
             Self::Xsave | Self::Xsaveopt => XSAVE_ALIGN,
+        }
+    }
+
+    pub const fn min_state_size(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Fxsave => FXSAVE_AREA_SIZE,
+            Self::Xsave | Self::Xsaveopt => XSAVE_MIN_SIZE,
         }
     }
 }
@@ -342,7 +351,7 @@ pub const fn parse_fp_hardware_caps(snap: &FpCpuSnapshot) -> FpHardwareCaps {
     let amd_xsaveerptr = is_amd && has_ext8 && (snap.ext8_ebx & EXT8_EBX_XSAVEERPTR) != 0;
     let needs_amd_fpu_ptr_clear = is_amd && (!has_ext8 || !amd_xsaveerptr);
 
-    let hw_sse_consistent = has_fxsr && has_sse && has_sse2;
+    let hw_sse_consistent = has_fpu && has_fxsr && has_sse && has_sse2;
     // Architectural AVX/AVX2 prerequisites do NOT require SSE4.2.
     let hw_avx_consistent = hw_sse_consistent && has_xsave && has_avx;
     let hw_avx2_consistent = hw_avx_consistent && has_avx2;
@@ -444,6 +453,21 @@ pub const fn validate_xsave_avx_bounds(
         return Err(FpuError::OversizedState);
     }
     Ok(aligned_end)
+}
+
+/// Computes `(target_cr4, verify_mask)` if unsupported firmware-inherited `CR4`
+/// FP/SIMD bits remain set for the finalized `save_mode`.
+pub const fn cr4_cleanup_for_mode(cr4_current: u64, save_mode: SaveMode) -> Option<(u64, u64)> {
+    let forbidden = match save_mode {
+        SaveMode::None => CR4_OSXSAVE | CR4_OSFXSR | CR4_OSXMMEXCPT,
+        SaveMode::Fxsave => CR4_OSXSAVE,
+        SaveMode::Xsave | SaveMode::Xsaveopt => 0,
+    };
+    if (cr4_current & forbidden) == 0 {
+        None
+    } else {
+        Some((cr4_current & !forbidden, forbidden))
+    }
 }
 
 /// Computes the deterministic pre-`XSETBV` initialization plan.
@@ -645,7 +669,10 @@ impl FpuStateHandle {
             return Err((FpuError::OversizedState, backing));
         };
         let align = save_mode.required_align();
-        if byte_size == 0 || byte_size > ext_bytes || byte_size > MAX_SUPPORTED_XSAVE_SIZE {
+        if byte_size < save_mode.min_state_size() {
+            return Err((FpuError::BufferTooSmall, backing));
+        }
+        if byte_size > ext_bytes || byte_size > MAX_SUPPORTED_XSAVE_SIZE {
             return Err((FpuError::OversizedState, backing));
         }
         let Some(virt_u64) = hhdm_offset.checked_add(backing.start_phys()) else {
@@ -684,8 +711,11 @@ impl FpuStateHandle {
             return Err((FpuError::SaveModeNone, backing));
         }
         let align = save_mode.required_align();
-        if byte_size == 0 || byte_size > buf.len() {
+        if byte_size < save_mode.min_state_size() || byte_size > buf.len() {
             return Err((FpuError::BufferTooSmall, backing));
+        }
+        if byte_size > MAX_SUPPORTED_XSAVE_SIZE {
+            return Err((FpuError::OversizedState, backing));
         }
         let virt_addr = buf.as_mut_ptr() as usize;
         if !virt_addr.is_multiple_of(align) {
@@ -742,8 +772,11 @@ impl FpuStateHandle {
         let Some(ext_bytes) = (self.backing.frame_count() as usize).checked_mul(4096) else {
             return Err(FpuError::OversizedState);
         };
-        if self.byte_size == 0 || self.byte_size > ext_bytes {
+        if self.byte_size < expected_mode.min_state_size() || self.byte_size > ext_bytes {
             return Err(FpuError::BufferTooSmall);
+        }
+        if self.byte_size > MAX_SUPPORTED_XSAVE_SIZE {
+            return Err(FpuError::OversizedState);
         }
         Ok(())
     }
@@ -769,8 +802,10 @@ impl FpuStateHandle {
     }
 }
 
-/// Validates class/pointer pairs and save-mode invariants before any FP/SIMD instruction.
+/// Validates IF state, class/pointer pairs, and save-mode invariants before any FP/SIMD instruction.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_switch_args(
+    if_disabled: bool,
     ready: bool,
     save_mode: SaveMode,
     in_kernel_fpu: bool,
@@ -779,6 +814,9 @@ pub fn validate_switch_args(
     next_class: ExecutionClass,
     next_ptr: *const u8,
 ) -> Result<(), FpuError> {
+    if !if_disabled {
+        return Err(FpuError::InterruptsEnabled);
+    }
     if !ready {
         if matches!(prev_class, ExecutionClass::User) || matches!(next_class, ExecutionClass::User)
         {
@@ -835,10 +873,15 @@ pub fn validate_switch_args(
     }
 }
 
+const FPU_STATE_UNINIT: u8 = 0;
+const FPU_STATE_PUBLISHING: u8 = 1;
+const FPU_STATE_READY: u8 = 2;
+
 /// Concrete atomic per-CPU FP/SIMD readiness state (`WP-13 §7.4`).
 ///
 /// Kept separate from `CpuLocal` so `CpuLocal`'s existing `Copy`/`Clone`/`PartialEq`/`Eq`
-/// derives remain untouched while `ready` is a genuine `AtomicU8` with `Release`/`Acquire`.
+/// derives remain untouched while `ready` is a genuine 3-state `AtomicU8`
+/// (`0 = Uninit`, `1 = Publishing`, `2 = Ready`) with `Release`/`Acquire`.
 #[repr(C, align(16))]
 pub struct FpuCpuState {
     pub ready: AtomicU8,
@@ -849,7 +892,7 @@ pub struct FpuCpuState {
     has_avx2_ready: AtomicU8,
     /// Strictly CPU-local non-reentrant guard flag (accessed only on owning CPU).
     pub in_kernel_fpu: AtomicU8,
-    _pad: u8,
+    dispatch_published: AtomicBool,
     xsave_area_size: core::sync::atomic::AtomicU32,
     mxcsr_mask: core::sync::atomic::AtomicU32,
     enabled_xcr0: core::sync::atomic::AtomicU64,
@@ -858,23 +901,33 @@ pub struct FpuCpuState {
 impl FpuCpuState {
     pub const fn uninit() -> Self {
         Self {
-            ready: AtomicU8::new(0),
+            ready: AtomicU8::new(FPU_STATE_UNINIT),
             save_mode: AtomicU8::new(SaveMode::None as u8),
             enabled_tier: AtomicU8::new(DispatchTier::Baseline as u8),
             needs_amd_fpu_ptr_clear: AtomicU8::new(0),
             has_avx_ready: AtomicU8::new(0),
             has_avx2_ready: AtomicU8::new(0),
             in_kernel_fpu: AtomicU8::new(0),
-            _pad: 0,
+            dispatch_published: AtomicBool::new(false),
             xsave_area_size: core::sync::atomic::AtomicU32::new(0),
             mxcsr_mask: core::sync::atomic::AtomicU32::new(0),
             enabled_xcr0: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Publishes immutable metadata once (`0 -> 1` via `Ordering::Release`).
+    /// Publishes immutable metadata once (`Uninit -> Publishing -> Ready`).
+    /// Concurrent or repeat callers fail without mutating metadata.
     pub fn publish_once(&self, plan: &FpInitPlan, actual_state_size: u32) -> Result<(), FpuError> {
-        if self.ready.load(Ordering::Acquire) != 0 {
+        if self
+            .ready
+            .compare_exchange(
+                FPU_STATE_UNINIT,
+                FPU_STATE_PUBLISHING,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return Err(FpuError::AlreadyInitialized);
         }
         self.save_mode
@@ -892,15 +945,13 @@ impl FpuCpuState {
         self.mxcsr_mask.store(plan.mxcsr_mask, Ordering::Relaxed);
         self.enabled_xcr0.store(plan.target_xcr0, Ordering::Relaxed);
         // Release store locks in every metadata write (and prior clean-init template init).
-        self.ready
-            .compare_exchange(0, 1, Ordering::Release, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| FpuError::AlreadyInitialized)
+        self.ready.store(FPU_STATE_READY, Ordering::Release);
+        Ok(())
     }
 
     /// Acquire-reads readiness and returns immutable metadata snapshot if published.
     pub fn snapshot_if_ready(&self) -> Option<FpuReadySnapshot> {
-        if self.ready.load(Ordering::Acquire) == 0 {
+        if self.ready.load(Ordering::Acquire) != FPU_STATE_READY {
             return None;
         }
         let save_mode = SaveMode::from_u8(self.save_mode.load(Ordering::Relaxed))?;
@@ -940,7 +991,7 @@ pub struct FpuReadySnapshot {
 /// Global BSP readiness instance (single-core today; array per CPU in future SMP).
 pub static FPU_CPU_STATE: FpuCpuState = FpuCpuState::uninit();
 
-/// Aligned 64-byte clean-init template buffer populated before `FPU_CPU_STATE.ready = 1`.
+/// Aligned 64-byte clean-init template buffer populated before `FPU_CPU_STATE.ready = FPU_STATE_READY`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[repr(C, align(64))]
 struct AlignedTemplate([u8; MAX_SUPPORTED_XSAVE_SIZE]);
@@ -968,7 +1019,7 @@ pub static BASELINE_DISPATCH_TABLE: FpuDispatchTable = FpuDispatchTable {
 pub static ACTIVE_DISPATCH_TABLE: AtomicPtr<FpuDispatchTable> =
     AtomicPtr::new(&BASELINE_DISPATCH_TABLE as *const FpuDispatchTable as *mut FpuDispatchTable);
 
-/// Full dispatch-eligibility predicate (`WP-13 §11`).
+/// Full dispatch-eligibility predicate (`WP-13 §6.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchEligibility {
     pub compiler_isolated: bool,
@@ -998,10 +1049,11 @@ pub fn active_dispatch_table() -> &'static FpuDispatchTable {
     unsafe { &*ptr }
 }
 
-/// Publishes an immutable `'static` dispatch table only after `FPU_CPU_STATE.ready == 1`
-/// and full eligibility verification passes.
-pub fn publish_dispatch_table(
+/// Publishes an immutable `'static` dispatch table once into `target` after
+/// `state` is ready and full eligibility verification passes.
+pub fn publish_dispatch_table_to(
     state: &FpuCpuState,
+    target: &AtomicPtr<FpuDispatchTable>,
     table: &'static FpuDispatchTable,
     elig: DispatchEligibility,
 ) -> Result<(), FpuError> {
@@ -1016,15 +1068,32 @@ pub fn publish_dispatch_table(
             return Err(FpuError::InvalidDispatch);
         }
     }
-    ACTIVE_DISPATCH_TABLE.store(
+    if state
+        .dispatch_published
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(FpuError::AlreadyInitialized);
+    }
+    target.store(
         table as *const FpuDispatchTable as *mut FpuDispatchTable,
         Ordering::Release,
     );
     Ok(())
 }
 
+/// Publishes an immutable `'static` dispatch table once into [`ACTIVE_DISPATCH_TABLE`]
+/// after `state` is ready and full eligibility verification passes.
+pub fn publish_dispatch_table(
+    state: &FpuCpuState,
+    table: &'static FpuDispatchTable,
+    elig: DispatchEligibility,
+) -> Result<(), FpuError> {
+    publish_dispatch_table_to(state, &ACTIVE_DISPATCH_TABLE, table, elig)
+}
+
 /// Central Ring 3 admission gate (`D8`).
-/// Returns `Ok(UserAdmissionCaps)` iff `FPU_CPU_STATE.ready == 1` and `save_mode != None`.
+/// Returns `Ok(UserAdmissionCaps)` iff `FPU_CPU_STATE.ready == FPU_STATE_READY` and `save_mode != None`.
 pub fn check_user_admission_from(state: &FpuCpuState) -> Result<UserAdmissionCaps, FpuError> {
     let Some(snap) = state.snapshot_if_ready() else {
         return Err(FpuError::NotReady);
@@ -1332,6 +1401,9 @@ unsafe fn restore_fpu_state_common(
     needs_amd_clear: bool,
     ptr: *const u8,
 ) {
+    if crate::irq::interrupts_enabled() {
+        panic!("fpu restore invoked with IF=1");
+    }
     if requires_amd_fninit_before_restore(needs_amd_clear, save_mode, xcr0) {
         // SAFETY: Address-free AMD x87 error-pointer clearing before x87-inclusive restore.
         unsafe {
@@ -1362,6 +1434,9 @@ unsafe fn restore_fpu_state_common(
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline(never)]
 unsafe fn save_fpu_state_common(save_mode: SaveMode, xcr0: u64, ptr: *mut u8) {
+    if crate::irq::interrupts_enabled() {
+        panic!("fpu save invoked with IF=1");
+    }
     match save_mode {
         SaveMode::None => {}
         SaveMode::Fxsave => {
@@ -1399,6 +1474,7 @@ pub unsafe fn switch_fpu_state(
     next_class: ExecutionClass,
     next_ptr: *const u8,
 ) {
+    let if_disabled = !crate::irq::interrupts_enabled();
     let snap_opt = FPU_CPU_STATE.snapshot_if_ready();
     let in_guard = FPU_CPU_STATE.in_kernel_fpu.load(Ordering::Relaxed) != 0;
     let (ready, save_mode, xcr0, needs_amd_clear) = match snap_opt {
@@ -1406,7 +1482,14 @@ pub unsafe fn switch_fpu_state(
         None => (false, SaveMode::None, 0, false),
     };
     if validate_switch_args(
-        ready, save_mode, in_guard, prev_class, prev_ptr, next_class, next_ptr,
+        if_disabled,
+        ready,
+        save_mode,
+        in_guard,
+        prev_class,
+        prev_ptr,
+        next_class,
+        next_ptr,
     )
     .is_err()
     {
@@ -1430,7 +1513,7 @@ pub unsafe fn switch_fpu_state(
             restore_fpu_state_common(save_mode, xcr0, needs_amd_clear, next_ptr);
         }
     } else {
-        // SAFETY: `CLEAN_INIT_TEMPLATE` is 64-byte aligned and initialized before `ready = 1`.
+        // SAFETY: `CLEAN_INIT_TEMPLATE` is 64-byte aligned and initialized before `ready = FPU_STATE_READY`.
         let tpl = unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 };
         unsafe {
             restore_fpu_state_common(save_mode, xcr0, needs_amd_clear, tpl);
@@ -1438,77 +1521,42 @@ pub unsafe fn switch_fpu_state(
     }
 }
 
-/// Captures the caller's IF state and disables maskable interrupts for the bounded
-/// architectural FP/SIMD save/restore critical section. Preemption control alone does
-/// not imply IF=0.
+/// Hardware-agnostic backend for [`KernelFpuGuardCore`] so the production RAII
+/// `begin`/`Drop` ordering and IF/preemption invariants are host-testable.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) trait KernelFpuBackend {
+    /// Called only while `IF == 0`, `preempt_count >= 1`, and `in_kernel_fpu == 1`.
+    unsafe fn save_caller(&mut self, snap: FpuReadySnapshot, dst: *mut u8);
+    /// Called only while `IF == 0`, `preempt_count >= 1`, and `in_kernel_fpu == 1`.
+    unsafe fn restore_clean(&mut self, snap: FpuReadySnapshot);
+    /// Called only while `IF == 0`, `preempt_count >= 1`, and `in_kernel_fpu == 1`.
+    unsafe fn restore_caller(&mut self, snap: FpuReadySnapshot, src: *const u8);
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[inline(always)]
-unsafe fn capture_if_and_cli() -> bool {
-    let rflags: u64;
-    // SAFETY: Ring-0 RFLAGS read followed immediately by CLI; no memory is accessed.
-    unsafe {
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags);
-    }
-    (rflags & (1 << 9)) != 0
-}
+struct HardwareKernelFpuBackend;
 
-/// Restores the IF state captured by the IF/CLI helper.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[inline(always)]
-unsafe fn restore_captured_if(was_enabled: bool) {
-    if was_enabled {
-        // SAFETY: Restores only the caller's previously enabled maskable-interrupt state.
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-        }
-    }
-}
-
-/// Scoped, non-reentrant, preemption-disabled Kernel FP/SIMD ownership guard (WP-13 §9).
-/// Maskable interrupts are disabled only while saving/restoring architectural state;
-/// the caller's prior IF state is restored for the guarded computation.
-pub struct KernelFpuGuard {
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    snap: FpuReadySnapshot,
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    caller_fpu_ptr: Option<*mut u8>,
-}
-
-impl KernelFpuGuard {
-    /// Enters a scoped Kernel FP/SIMD region on the current CPU.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    pub fn begin(caller_fpu_ptr: Option<*mut u8>) -> Result<Self, FpuError> {
-        sync::preempt_disable().map_err(|_| FpuError::InvalidContext)?;
-        let (in_irq, in_nmi_fatal) =
-            sync::with_cpu_sync(|c| (c.in_hard_irq(), c.in_nmi_or_fatal()));
-        let snap =
-            match validate_kernel_fpu_entry(&FPU_CPU_STATE, in_irq, in_nmi_fatal, caller_fpu_ptr) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = sync::preempt_enable();
-                    return Err(e);
-                }
-            };
-        // The shared architectural save/restore helpers require IF=0. Disable
-        // interrupts independently of preemption before publishing guard ownership.
-        let caller_if_enabled = unsafe { capture_if_and_cli() };
-        if FPU_CPU_STATE
-            .in_kernel_fpu
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            unsafe { restore_captured_if(caller_if_enabled) };
-            let _ = sync::preempt_enable();
-            return Err(FpuError::ReentrantGuard);
-        }
-        if let Some(ptr) = caller_fpu_ptr {
-            // SAFETY: Alignment & context validated above; IF=0 and preemption disabled.
+impl KernelFpuBackend for HardwareKernelFpuBackend {
+    unsafe fn save_caller(&mut self, snap: FpuReadySnapshot, dst: *mut u8) {
+        if matches!(snap.save_mode, SaveMode::Xsave | SaveMode::Xsaveopt) {
+            // Clear the 64-byte XSAVE header before XSAVE64/XSAVEOPT64 so stale
+            // XCOMP_BV, reserved bytes, or out-of-RFBM XSTATE_BV bits from a caller
+            // scratch buffer can never trigger #GP(0) on Drop's XRSTOR64.
+            // SAFETY: Caller guarantees `dst` is writable and sized >= `snap.xsave_area_size`
+            // (>= XSAVE_MIN_SIZE = 576 bytes).
             unsafe {
-                save_fpu_state_common(snap.save_mode, snap.enabled_xcr0, ptr);
+                core::ptr::write_bytes(dst.add(XSAVE_HEADER_OFFSET), 0, XSAVE_HEADER_SIZE);
             }
         }
-        // Establish clean architectural state for Kernel FP region.
-        // SAFETY: CLEAN_INIT_TEMPLATE is immutable after init; IF=0.
+        // SAFETY: Alignment, context, IF=0, preemption, and guard ownership enforced by caller.
+        unsafe {
+            save_fpu_state_common(snap.save_mode, snap.enabled_xcr0, dst);
+        }
+    }
+
+    unsafe fn restore_clean(&mut self, snap: FpuReadySnapshot) {
+        // SAFETY: CLEAN_INIT_TEMPLATE is immutable after init; IF=0 enforced by caller.
         let tpl = unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 };
         unsafe {
             restore_fpu_state_common(
@@ -1517,47 +1565,131 @@ impl KernelFpuGuard {
                 snap.needs_amd_fpu_ptr_clear,
                 tpl,
             );
-            restore_captured_if(caller_if_enabled);
         }
+    }
+
+    unsafe fn restore_caller(&mut self, snap: FpuReadySnapshot, src: *const u8) {
+        // SAFETY: Caller state pointer validated on begin; IF=0 enforced by caller.
+        unsafe {
+            restore_fpu_state_common(
+                snap.save_mode,
+                snap.enabled_xcr0,
+                snap.needs_amd_fpu_ptr_clear,
+                src,
+            );
+        }
+    }
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) struct KernelFpuGuardCore<'a, B: KernelFpuBackend> {
+    state: &'a FpuCpuState,
+    snap: FpuReadySnapshot,
+    caller_fpu_ptr: Option<*mut u8>,
+    backend: B,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+impl<'a, B: KernelFpuBackend> KernelFpuGuardCore<'a, B> {
+    pub(crate) fn begin(
+        state: &'a FpuCpuState,
+        caller_fpu_ptr: Option<*mut u8>,
+        mut backend: B,
+    ) -> Result<Self, FpuError> {
+        // Validate execution context, readiness, save mode, reentrancy, and pointer
+        // BEFORE mutating `preempt_count` or `IF`.
+        let (in_irq, in_nmi_fatal) =
+            sync::with_cpu_sync(|c| (c.in_hard_irq(), c.in_nmi_or_fatal()));
+        let snap = validate_kernel_fpu_entry(state, in_irq, in_nmi_fatal, caller_fpu_ptr)?;
+        sync::preempt_disable().map_err(|_| FpuError::InvalidContext)?;
+        // Disable maskable interrupts independently of preemption for the bounded
+        // architectural FP/SIMD save/restore critical section.
+        let caller_if_enabled = sync::save_and_disable_local_if();
+        if state
+            .in_kernel_fpu
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let _ = sync::preempt_enable();
+            sync::restore_local_if(caller_if_enabled);
+            return Err(FpuError::ReentrantGuard);
+        }
+        if let Some(ptr) = caller_fpu_ptr {
+            // SAFETY: Alignment, context, IF=0, preemption, and guard ownership verified above.
+            unsafe {
+                backend.save_caller(snap, ptr);
+            }
+        }
+        // Establish clean architectural state for the Kernel FP region.
+        // SAFETY: IF=0, preemption disabled, and guard ownership held.
+        unsafe {
+            backend.restore_clean(snap);
+        }
+        sync::restore_local_if(caller_if_enabled);
         Ok(Self {
+            state,
             snap,
             caller_fpu_ptr,
+            backend,
+            _not_send_sync: PhantomData,
         })
     }
 }
 
-impl Drop for KernelFpuGuard {
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+impl<B: KernelFpuBackend> Drop for KernelFpuGuardCore<'_, B> {
     fn drop(&mut self) {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        {
-            // Preserve the caller's IF state while satisfying the common restore helper's
-            // IF=0 contract. Keep the guard published until architectural state is restored.
-            let caller_if_enabled = unsafe { capture_if_and_cli() };
-            let restore_ptr = match self.caller_fpu_ptr {
-                Some(p) => p as *const u8,
-                // SAFETY: Static immutable clean-init template.
-                None => unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 },
-            };
-            // SAFETY: Restores caller state (or clean-init template) through the common
-            // AMD-aware helper with IF=0; NO VZEROUPPER after restore.
-            unsafe {
-                restore_fpu_state_common(
-                    self.snap.save_mode,
-                    self.snap.enabled_xcr0,
-                    self.snap.needs_amd_fpu_ptr_clear,
-                    restore_ptr,
-                );
-                FPU_CPU_STATE.in_kernel_fpu.store(0, Ordering::Relaxed);
-                let _ = sync::preempt_enable();
-                restore_captured_if(caller_if_enabled);
+        // Preserve caller's current IF state while satisfying the common restore helper's
+        // IF=0 contract. Keep the guard published until architectural state is restored.
+        let caller_if_enabled = sync::save_and_disable_local_if();
+        match self.caller_fpu_ptr {
+            Some(p) => {
+                // SAFETY: Restores caller state with IF=0; NO VZEROUPPER after restore.
+                unsafe {
+                    self.backend.restore_caller(self.snap, p as *const u8);
+                }
+            }
+            None => {
+                // SAFETY: Restores clean-init template with IF=0; NO VZEROUPPER after restore.
+                unsafe {
+                    self.backend.restore_clean(self.snap);
+                }
             }
         }
+        self.state.in_kernel_fpu.store(0, Ordering::Release);
+        let _ = sync::preempt_enable();
+        sync::restore_local_if(caller_if_enabled);
+    }
+}
+
+/// Scoped, non-reentrant, preemption-disabled Kernel FP/SIMD ownership guard (`WP-13 §8.3`).
+/// Maskable interrupts are disabled only while saving/restoring architectural state;
+/// the caller's prior IF state is restored for the guarded computation.
+pub struct KernelFpuGuard {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    _core: KernelFpuGuardCore<'static, HardwareKernelFpuBackend>,
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl KernelFpuGuard {
+    /// Enters a scoped Kernel FP/SIMD region on the current CPU.
+    ///
+    /// When `caller_fpu_ptr` is `Some(ptr)`, `ptr` must be writable, aligned for the
+    /// active `SaveMode`, and sized `>= state_size`. Under `XSAVE`/`XSAVEOPT`, the
+    /// 64-byte header at `ptr + 512` is zeroed before saving.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    pub fn begin(caller_fpu_ptr: Option<*mut u8>) -> Result<Self, FpuError> {
+        let core =
+            KernelFpuGuardCore::begin(&FPU_CPU_STATE, caller_fpu_ptr, HardwareKernelFpuBackend)?;
+        Ok(Self { _core: core })
     }
 }
 
 /// Probes the running x86_64 CPU, executes the exact WP-13 §7.1 initialization order,
 /// verifies all control-register / `XCR0` / `CPUID` readbacks, initializes the static
-/// clean-init template, and publishes `FPU_CPU_STATE.ready = 1` exactly once (`Release`).
+/// clean-init template, and publishes `FPU_CPU_STATE.ready = FPU_STATE_READY` exactly once (`Release`).
 ///
 /// Must run with `IF == 0` AFTER `install_wp10_cpu_local`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1586,8 +1718,20 @@ pub fn init_bsp_fpu() -> Result<FpuReadySnapshot, FpuError> {
     let cr0_probe = (cr0_initial | CR0_MP | CR0_NE | CR0_TS) & !CR0_EM;
     write_cr0_and_verify(cr0_probe, CR0_MP | CR0_EM | CR0_NE | CR0_TS)?;
 
-    // If hardware lacks consistent FXSR/SSE/SSE2, remain in SaveMode::None with CR0.TS=1.
+    // If hardware lacks consistent FPU/FXSR/SSE/SSE2, clear any firmware-inherited
+    // CR4 FP/SIMD bits, verify CR0.TS=1, and remain in SaveMode::None.
     if !caps.hw_sse_consistent {
+        if let Some((target, mask)) = cr4_cleanup_for_mode(cr4_initial, SaveMode::None) {
+            write_cr4_and_verify(target, mask)?;
+        }
+        let cr0_none: u64;
+        // SAFETY: Ring-0 control register readback before SaveMode::None publication.
+        unsafe {
+            core::arch::asm!("mov {}, cr0", out(reg) cr0_none, options(nomem, nostack, preserves_flags));
+        }
+        if (cr0_none & CR0_TS) == 0 || (cr0_none & CR0_EM) != 0 {
+            return Err(FpuError::CrReadbackFailed);
+        }
         let plan = plan_fp_init(&caps, 0, MAX_SUPPORTED_XSAVE_SIZE);
         FPU_CPU_STATE.publish_once(&plan, 0)?;
         return FPU_CPU_STATE.snapshot_if_ready().ok_or(FpuError::NotReady);
@@ -1598,6 +1742,19 @@ pub fn init_bsp_fpu() -> Result<FpuReadySnapshot, FpuError> {
     let cr4_after_sse = match write_cr4_and_verify(cr4_sse, CR4_OSFXSR | CR4_OSXMMEXCPT) {
         Ok(v) => v,
         Err(_) => {
+            let cr4_now: u64;
+            let cr0_now: u64;
+            // SAFETY: Ring-0 control register readback before SaveMode::None fallback.
+            unsafe {
+                core::arch::asm!("mov {}, cr4", out(reg) cr4_now, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("mov {}, cr0", out(reg) cr0_now, options(nomem, nostack, preserves_flags));
+            }
+            if let Some((target, mask)) = cr4_cleanup_for_mode(cr4_now, SaveMode::None) {
+                write_cr4_and_verify(target, mask)?;
+            }
+            if (cr0_now & CR0_TS) == 0 || (cr0_now & CR0_EM) != 0 {
+                return Err(FpuError::CrReadbackFailed);
+            }
             let none_plan = FpInitPlan {
                 save_mode: SaveMode::None,
                 target_xcr0: 0,
@@ -1710,6 +1867,18 @@ pub fn init_bsp_fpu() -> Result<FpuReadySnapshot, FpuError> {
             }
         } else {
             write_cr4_and_verify(cr4_after_sse & !CR4_OSXSAVE, CR4_OSXSAVE)?;
+        }
+    }
+
+    if final_save_mode == SaveMode::Fxsave {
+        let cr4_fx: u64;
+        // SAFETY: Ring-0 control register readback ensuring firmware-inherited
+        // CR4.OSXSAVE is never left enabled under FXSAVE/FXRSTOR.
+        unsafe {
+            core::arch::asm!("mov {}, cr4", out(reg) cr4_fx, options(nomem, nostack, preserves_flags));
+        }
+        if let Some((target, mask)) = cr4_cleanup_for_mode(cr4_fx, SaveMode::Fxsave) {
+            write_cr4_and_verify(target, mask)?;
         }
     }
 
@@ -1907,6 +2076,18 @@ mod tests {
         assert_eq!(p_none.enabled_tier, DispatchTier::Baseline);
         assert!(p_none.cr0_ts_final);
 
+        // Missing x87 FPU -> SaveMode::None, CR0.TS=1 (never schedules FNINIT or XCR0_X87).
+        let mut no_fpu = haswell_snap();
+        no_fpu.leaf1_edx &= !LEAF1_EDX_FPU;
+        let p_no_fpu = plan_fp_init(
+            &parse_fp_hardware_caps(&no_fpu),
+            0,
+            MAX_SUPPORTED_XSAVE_SIZE,
+        );
+        assert_eq!(p_no_fpu.save_mode, SaveMode::None);
+        assert_eq!(p_no_fpu.enabled_tier, DispatchTier::Baseline);
+        assert!(p_no_fpu.cr0_ts_final);
+
         // AVX without XSAVE -> falls back cleanly to FXSAVE/Sse42.
         let mut no_xsave = haswell_snap();
         no_xsave.leaf1_ecx &= !LEAF1_ECX_XSAVE;
@@ -1918,6 +2099,25 @@ mod tests {
         assert_eq!(p_fx.save_mode, SaveMode::Fxsave);
         assert_eq!(p_fx.enabled_tier, DispatchTier::Sse42);
         assert!(!p_fx.has_avx_ready);
+    }
+
+    #[test]
+    fn th01c_cr4_cleanup_on_fxsave_and_none_fallback() {
+        let fw_all = CR4_OSXSAVE | CR4_OSFXSR | CR4_OSXMMEXCPT | (1 << 5);
+        assert_eq!(
+            cr4_cleanup_for_mode(fw_all, SaveMode::None),
+            Some((1 << 5, CR4_OSXSAVE | CR4_OSFXSR | CR4_OSXMMEXCPT))
+        );
+        assert_eq!(
+            cr4_cleanup_for_mode(fw_all, SaveMode::Fxsave),
+            Some((CR4_OSFXSR | CR4_OSXMMEXCPT | (1 << 5), CR4_OSXSAVE,))
+        );
+        assert_eq!(
+            cr4_cleanup_for_mode(CR4_OSFXSR | CR4_OSXMMEXCPT, SaveMode::Fxsave),
+            None
+        );
+        assert_eq!(cr4_cleanup_for_mode(fw_all, SaveMode::Xsave), None);
+        assert_eq!(cr4_cleanup_for_mode(fw_all, SaveMode::Xsaveopt), None);
     }
 
     #[test]
@@ -2141,6 +2341,122 @@ mod tests {
         );
         zero_fpu_buffer(&mut buf.0);
         assert!(buf.0.iter().all(|&b| b == 0));
+
+        // FpuStateHandle enforces min_state_size and MAX_SUPPORTED_XSAVE_SIZE.
+        use crate::boot::{
+            BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
+            PhysAddrWidth, PhysRange, RawMemoryRegion, normalize_memory_map_into,
+        };
+        use crate::pmm::PmmAllocator;
+        let w = PhysAddrWidth::new(36).unwrap();
+        let mut uninit = std::boxed::Box::<BootContract>::new_uninit();
+        // SAFETY: valid uninit BootContract pointer.
+        unsafe { BootContract::init_empty_at(uninit.as_mut_ptr()) };
+        // SAFETY: initialized above.
+        let mut contract = unsafe { uninit.assume_init() };
+        contract.phys_addr_width = w;
+        contract.hhdm_offset = Some(0xFFFF_8000_0000_0000);
+        contract.bootloader = BootloaderInfo {
+            name: BoundedBytes::try_from_slice(b"test-boot", CapacityKind::BootloaderName).unwrap(),
+            version: BoundedBytes::try_from_slice(b"1.0", CapacityKind::BootloaderVersion).unwrap(),
+            protocol_revision: 3,
+        };
+        contract.kernel_image = KernelImageInfo {
+            phys_range: PhysRange::from_base_len(0x200_000, 0x10_000, w).unwrap(),
+            virtual_base: 0xFFFF_FFFF_8000_0000,
+        };
+        let raw = [RawMemoryRegion {
+            range: PhysRange::from_base_len(0x400_000, 32 * 4096, w).unwrap(),
+            class: MemoryClass::Usable,
+        }];
+        let mut diags = contract.diagnostics;
+        normalize_memory_map_into(&raw, &[], w, &mut diags, &mut contract.memory_map).unwrap();
+        contract.diagnostics = diags;
+        let mut pmm = std::boxed::Box::new(PmmAllocator::uninit());
+        pmm.init_from_boot_contract(&contract).unwrap();
+
+        #[repr(C, align(64))]
+        struct BigBuf([u8; MAX_SUPPORTED_XSAVE_SIZE + 64]);
+        let mut big = BigBuf([0u8; MAX_SUPPORTED_XSAVE_SIZE + 64]);
+        assert_eq!(
+            FpuStateHandle::from_test_buffer(
+                pmm.allocate_frames(1, 1).unwrap(),
+                &mut big.0,
+                1,
+                SaveMode::Xsaveopt,
+                7,
+                0
+            )
+            .unwrap_err()
+            .0,
+            FpuError::BufferTooSmall
+        );
+        assert_eq!(
+            FpuStateHandle::from_test_buffer(
+                pmm.allocate_frames(1, 1).unwrap(),
+                &mut big.0,
+                575,
+                SaveMode::Xsaveopt,
+                7,
+                0
+            )
+            .unwrap_err()
+            .0,
+            FpuError::BufferTooSmall
+        );
+        assert_eq!(
+            FpuStateHandle::from_test_buffer(
+                pmm.allocate_frames(1, 1).unwrap(),
+                &mut big.0,
+                511,
+                SaveMode::Fxsave,
+                0,
+                0
+            )
+            .unwrap_err()
+            .0,
+            FpuError::BufferTooSmall
+        );
+        assert_eq!(
+            FpuStateHandle::from_test_buffer(
+                pmm.allocate_frames(1, 1).unwrap(),
+                &mut big.0,
+                MAX_SUPPORTED_XSAVE_SIZE + 64,
+                SaveMode::Xsaveopt,
+                7,
+                0
+            )
+            .unwrap_err()
+            .0,
+            FpuError::OversizedState
+        );
+        assert_eq!(
+            FpuStateHandle::from_test_buffer(
+                pmm.allocate_frames(1, 1).unwrap(),
+                &mut big.0,
+                512,
+                SaveMode::None,
+                0,
+                0
+            )
+            .unwrap_err()
+            .0,
+            FpuError::SaveModeNone
+        );
+        let ok_fx = FpuStateHandle::from_test_buffer(
+            pmm.allocate_frames(1, 1).unwrap(),
+            &mut big.0,
+            512,
+            SaveMode::Fxsave,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ok_fx.validate(SaveMode::Fxsave), Ok(()));
+        assert_eq!(
+            ok_fx.validate(SaveMode::Xsaveopt),
+            Err(FpuError::SaveModeNone)
+        );
     }
 
     #[test]
@@ -2210,6 +2526,28 @@ mod tests {
             Err(FpuError::SaveModeNone)
         );
         assert_eq!(active_dispatch_table().tier, DispatchTier::Baseline);
+
+        // Local AtomicPtr verifies write-once dispatch publication without mutating global table.
+        let local_tbl = AtomicPtr::new(
+            &BASELINE_DISPATCH_TABLE as *const FpuDispatchTable as *mut FpuDispatchTable,
+        );
+        let ok_elig = DispatchEligibility {
+            xcr0_verified: true,
+            ..bad_elig
+        };
+        assert_eq!(
+            publish_dispatch_table_to(&state2, &local_tbl, &TEST_SSE2_TABLE, ok_elig),
+            Ok(())
+        );
+        assert_eq!(
+            // SAFETY: local_tbl points to static immutable TEST_SSE2_TABLE.
+            unsafe { &*local_tbl.load(Ordering::Acquire) }.tier,
+            DispatchTier::Sse2
+        );
+        assert_eq!(
+            publish_dispatch_table_to(&state2, &local_tbl, &BASELINE_DISPATCH_TABLE, ok_elig),
+            Err(FpuError::AlreadyInitialized)
+        );
     }
 
     #[test]
@@ -2248,6 +2586,317 @@ mod tests {
     }
 
     #[test]
+    fn th08b_kernel_fpu_guard_production_raii_if_and_state() {
+        use core::cell::RefCell;
+        use std::vec::Vec;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum OpKind {
+            SaveCaller,
+            RestoreClean,
+            RestoreCaller,
+        }
+        struct BackendState {
+            hw_regs: [u8; 64],
+            ops: Vec<(OpKind, bool, u32, u8)>,
+            expected_clean: [u8; 64],
+        }
+        struct RecordingBackend<'a> {
+            state: &'a FpuCpuState,
+            shared: &'a RefCell<BackendState>,
+        }
+        impl KernelFpuBackend for RecordingBackend<'_> {
+            unsafe fn save_caller(&mut self, _snap: FpuReadySnapshot, dst: *mut u8) {
+                let if_on = sync::host_if_enabled();
+                let pc = sync::preempt_count();
+                let ig = self.state.in_kernel_fpu.load(Ordering::Acquire);
+                assert!(!if_on, "save_caller must execute with IF=0");
+                assert!(pc >= 1, "save_caller must execute with preempt disabled");
+                assert_eq!(ig, 1, "save_caller must hold in_kernel_fpu");
+                let mut st = self.shared.borrow_mut();
+                st.ops.push((OpKind::SaveCaller, if_on, pc, ig));
+                // SAFETY: caller passed valid 64-byte buffer in test.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(st.hw_regs.as_ptr(), dst, 64);
+                }
+            }
+            unsafe fn restore_clean(&mut self, _snap: FpuReadySnapshot) {
+                let if_on = sync::host_if_enabled();
+                let pc = sync::preempt_count();
+                let ig = self.state.in_kernel_fpu.load(Ordering::Acquire);
+                assert!(!if_on, "restore_clean must execute with IF=0");
+                assert!(pc >= 1, "restore_clean must execute with preempt disabled");
+                assert_eq!(ig, 1, "restore_clean must hold in_kernel_fpu");
+                let mut st = self.shared.borrow_mut();
+                st.ops.push((OpKind::RestoreClean, if_on, pc, ig));
+                st.hw_regs = st.expected_clean;
+            }
+            unsafe fn restore_caller(&mut self, _snap: FpuReadySnapshot, src: *const u8) {
+                let if_on = sync::host_if_enabled();
+                let pc = sync::preempt_count();
+                let ig = self.state.in_kernel_fpu.load(Ordering::Acquire);
+                assert!(!if_on, "restore_caller must execute with IF=0");
+                assert!(pc >= 1, "restore_caller must execute with preempt disabled");
+                assert_eq!(ig, 1, "restore_caller must hold in_kernel_fpu");
+                let mut st = self.shared.borrow_mut();
+                st.ops.push((OpKind::RestoreCaller, if_on, pc, ig));
+                // SAFETY: caller passed valid 64-byte buffer in test.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, st.hw_regs.as_mut_ptr(), 64);
+                }
+            }
+        }
+
+        // Static trait assertion: KernelFpuGuard must be !Send and !Sync.
+        // Type inference resolves the single impl only when the bound does NOT hold.
+        const fn assert_not_send_sync() {
+            trait NotSend<A> {
+                fn check() {}
+            }
+            impl<T: ?Sized> NotSend<()> for T {}
+            impl<T: Send + ?Sized> NotSend<bool> for T {}
+
+            trait NotSync<A> {
+                fn check() {}
+            }
+            impl<T: ?Sized> NotSync<()> for T {}
+            impl<T: Sync + ?Sized> NotSync<bool> for T {}
+
+            let _ = <KernelFpuGuard as NotSend<_>>::check;
+            let _ = <KernelFpuGuard as NotSync<_>>::check;
+        }
+        assert_not_send_sync();
+
+        #[repr(C, align(64))]
+        struct Aligned64([u8; 64]);
+
+        let state = FpuCpuState::uninit();
+        let ok_plan = plan_fp_init(
+            &parse_fp_hardware_caps(&haswell_snap()),
+            0,
+            MAX_SUPPORTED_XSAVE_SIZE,
+        );
+        state.publish_once(&ok_plan, 832).unwrap();
+        let clean = [0xC1u8; 64];
+        let orig = [0xA5u8; 64];
+        let mk_backend = |shared| RecordingBackend {
+            state: &state,
+            shared,
+        };
+
+        // 1. Entry with IF=0, save/clean/restore + preempt_count + blocking forbidden.
+        sync::set_host_if(false);
+        assert_eq!(sync::preempt_count(), 0);
+        let mut buf = Aligned64([0u8; 64]);
+        let shared = RefCell::new(BackendState {
+            hw_regs: orig,
+            ops: Vec::new(),
+            expected_clean: clean,
+        });
+        {
+            let _g =
+                KernelFpuGuardCore::begin(&state, Some(buf.0.as_mut_ptr()), mk_backend(&shared))
+                    .unwrap();
+            assert!(!sync::host_if_enabled());
+            assert_eq!(sync::preempt_count(), 1);
+            assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 1);
+            assert_eq!(
+                sync::check_may_schedule(),
+                Err(sync::SyncError::BlockingWhileLocked)
+            );
+        }
+        assert_eq!(shared.borrow().hw_regs, orig);
+        assert_eq!(buf.0, orig);
+        assert_eq!(
+            shared.borrow().ops,
+            std::vec![
+                (OpKind::SaveCaller, false, 1, 1),
+                (OpKind::RestoreClean, false, 1, 1),
+                (OpKind::RestoreCaller, false, 1, 1),
+            ]
+        );
+        assert!(!sync::host_if_enabled());
+        assert_eq!(sync::preempt_count(), 0);
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+        assert_eq!(sync::check_may_schedule(), Ok(()));
+
+        // 2. Entry with IF=1 restores IF=1 inside body and after Drop (while ops ran at IF=0).
+        shared.borrow_mut().ops.clear();
+        shared.borrow_mut().hw_regs = orig;
+        sync::set_host_if(true);
+        {
+            let _g =
+                KernelFpuGuardCore::begin(&state, Some(buf.0.as_mut_ptr()), mk_backend(&shared))
+                    .unwrap();
+            assert!(sync::host_if_enabled());
+            assert_eq!(sync::preempt_count(), 1);
+            assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 1);
+        }
+        assert!(sync::host_if_enabled());
+        assert_eq!(sync::preempt_count(), 0);
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+        assert_eq!(shared.borrow().hw_regs, orig);
+        assert_eq!(
+            shared.borrow().ops,
+            std::vec![
+                (OpKind::SaveCaller, false, 1, 1),
+                (OpKind::RestoreClean, false, 1, 1),
+                (OpKind::RestoreCaller, false, 1, 1),
+            ]
+        );
+
+        // 3. Entry with IF=1, caller clears IF=0 inside body -> Drop never re-enables IF.
+        shared.borrow_mut().ops.clear();
+        sync::set_host_if(true);
+        {
+            let _g = KernelFpuGuardCore::begin(&state, None, mk_backend(&shared)).unwrap();
+            assert!(sync::host_if_enabled());
+            sync::set_host_if(false);
+        }
+        assert!(!sync::host_if_enabled());
+        assert_eq!(sync::preempt_count(), 0);
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+        assert_eq!(
+            shared.borrow().ops,
+            std::vec![
+                (OpKind::RestoreClean, false, 1, 1),
+                (OpKind::RestoreClean, false, 1, 1),
+            ]
+        );
+
+        // 4. Nested guard rejected without mutating IF, preempt_count, or invoking backend ops.
+        shared.borrow_mut().ops.clear();
+        shared.borrow_mut().hw_regs = orig;
+        sync::set_host_if(true);
+        {
+            let _outer =
+                KernelFpuGuardCore::begin(&state, Some(buf.0.as_mut_ptr()), mk_backend(&shared))
+                    .unwrap();
+            let ops_after_outer = shared.borrow().ops.len();
+            assert!(matches!(
+                KernelFpuGuardCore::begin(&state, None, mk_backend(&shared)),
+                Err(FpuError::ReentrantGuard)
+            ));
+            assert!(sync::host_if_enabled());
+            assert_eq!(sync::preempt_count(), 1);
+            assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 1);
+            assert_eq!(shared.borrow().ops.len(), ops_after_outer);
+        }
+        assert!(sync::host_if_enabled());
+        assert_eq!(sync::preempt_count(), 0);
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+
+        // 5. Early return drops guard and restores IF, preempt_count, and caller state.
+        shared.borrow_mut().ops.clear();
+        shared.borrow_mut().hw_regs = orig;
+        sync::set_host_if(false);
+        let early = |sh: &RefCell<BackendState>, buf_ptr: *mut u8| -> u32 {
+            let b = RecordingBackend {
+                state: &state,
+                shared: sh,
+            };
+            let _g = KernelFpuGuardCore::begin(&state, Some(buf_ptr), b).unwrap();
+            sh.borrow_mut().hw_regs = [0xEEu8; 64];
+            42
+        };
+        assert_eq!(early(&shared, buf.0.as_mut_ptr()), 42);
+        assert_eq!(shared.borrow().hw_regs, orig);
+        assert!(!sync::host_if_enabled());
+        assert_eq!(sync::preempt_count(), 0);
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+
+        // 6. HardIRQ and NMI rejection leave preempt_count, IF, and backend untouched.
+        shared.borrow_mut().ops.clear();
+        sync::set_host_if(true);
+        {
+            let _irq = sync::enter_hard_irq();
+            assert!(matches!(
+                KernelFpuGuardCore::begin(&state, None, mk_backend(&shared)),
+                Err(FpuError::InvalidContext)
+            ));
+            assert_eq!(sync::preempt_count(), 0);
+            assert!(sync::host_if_enabled());
+            assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+            assert!(shared.borrow().ops.is_empty());
+        }
+        {
+            let _nmi = sync::enter_nmi();
+            assert!(matches!(
+                KernelFpuGuardCore::begin(&state, None, mk_backend(&shared)),
+                Err(FpuError::InvalidContext)
+            ));
+            assert_eq!(sync::preempt_count(), 0);
+            assert!(sync::host_if_enabled());
+            assert!(shared.borrow().ops.is_empty());
+        }
+
+        // 7. Fatal context rejection (run on a dedicated thread so thread-local fatal stays isolated).
+        let fatal_res = std::thread::spawn(move || {
+            let s = FpuCpuState::uninit();
+            let p = plan_fp_init(
+                &parse_fp_hardware_caps(&haswell_snap()),
+                0,
+                MAX_SUPPORTED_XSAVE_SIZE,
+            );
+            s.publish_once(&p, 832).unwrap();
+            sync::set_host_if(true);
+            sync::enter_fatal();
+            let sh = RefCell::new(BackendState {
+                hw_regs: [0u8; 64],
+                ops: Vec::new(),
+                expected_clean: [0u8; 64],
+            });
+            let b = RecordingBackend {
+                state: &s,
+                shared: &sh,
+            };
+            let err = KernelFpuGuardCore::begin(&s, None, b).err();
+            assert_eq!(err, Some(FpuError::InvalidContext));
+            assert_eq!(sync::preempt_count(), 0);
+            assert!(sync::host_if_enabled());
+            assert!(sh.borrow().ops.is_empty());
+        })
+        .join();
+        assert!(fatal_res.is_ok());
+
+        // 8. Unready, SaveMode::None, misaligned pointer, and preempt overflow fail cleanly.
+        let uninit = FpuCpuState::uninit();
+        assert!(matches!(
+            KernelFpuGuardCore::begin(&uninit, None, mk_backend(&shared)),
+            Err(FpuError::NotReady)
+        ));
+        let none_state = FpuCpuState::uninit();
+        let mut no_fxsr = haswell_snap();
+        no_fxsr.leaf1_edx &= !LEAF1_EDX_FXSR;
+        none_state
+            .publish_once(
+                &plan_fp_init(
+                    &parse_fp_hardware_caps(&no_fxsr),
+                    0,
+                    MAX_SUPPORTED_XSAVE_SIZE,
+                ),
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            KernelFpuGuardCore::begin(&none_state, None, mk_backend(&shared)),
+            Err(FpuError::SaveModeNone)
+        ));
+        assert!(matches!(
+            KernelFpuGuardCore::begin(&state, Some(0x1010 as *mut u8), mk_backend(&shared)),
+            Err(FpuError::InvalidStatePtr)
+        ));
+        sync::with_cpu_sync(|c| c.preempt.set_count_for_test(u32::MAX));
+        assert!(matches!(
+            KernelFpuGuardCore::begin(&state, None, mk_backend(&shared)),
+            Err(FpuError::InvalidContext)
+        ));
+        assert_eq!(sync::preempt_count(), u32::MAX);
+        sync::with_cpu_sync(|c| c.preempt.set_count_for_test(0));
+        assert_eq!(state.in_kernel_fpu.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn th11_th12_amd_restore_helper_and_switch_plan_validation() {
         assert!(!requires_amd_fninit_before_restore(
             false,
@@ -2275,11 +2924,51 @@ mod tests {
             XCR0_X87
         ));
 
-        // T-H12: Switch role/pointer matrix.
+        // T-H12: Switch IF/role/pointer matrix.
         let p64 = 0x1040 as *mut u8;
         let p_bad = 0x1010 as *mut u8;
         assert_eq!(
             validate_switch_args(
+                false,
+                false,
+                SaveMode::None,
+                false,
+                ExecutionClass::KernelOnlyOrIdle,
+                core::ptr::null_mut(),
+                ExecutionClass::KernelOnlyOrIdle,
+                core::ptr::null(),
+            ),
+            Err(FpuError::InterruptsEnabled)
+        );
+        assert_eq!(
+            validate_switch_args(
+                false,
+                true,
+                SaveMode::None,
+                false,
+                ExecutionClass::KernelOnlyOrIdle,
+                core::ptr::null_mut(),
+                ExecutionClass::KernelOnlyOrIdle,
+                core::ptr::null(),
+            ),
+            Err(FpuError::InterruptsEnabled)
+        );
+        assert_eq!(
+            validate_switch_args(
+                false,
+                true,
+                SaveMode::Xsaveopt,
+                false,
+                ExecutionClass::User,
+                p64,
+                ExecutionClass::User,
+                p64,
+            ),
+            Err(FpuError::InterruptsEnabled)
+        );
+        assert_eq!(
+            validate_switch_args(
+                true,
                 false,
                 SaveMode::None,
                 false,
@@ -2293,6 +2982,7 @@ mod tests {
         assert_eq!(
             validate_switch_args(
                 true,
+                true,
                 SaveMode::None,
                 false,
                 ExecutionClass::KernelOnlyOrIdle,
@@ -2304,6 +2994,7 @@ mod tests {
         );
         assert_eq!(
             validate_switch_args(
+                true,
                 true,
                 SaveMode::Xsaveopt,
                 true,
@@ -2317,6 +3008,7 @@ mod tests {
         assert_eq!(
             validate_switch_args(
                 true,
+                true,
                 SaveMode::Xsaveopt,
                 false,
                 ExecutionClass::User,
@@ -2328,6 +3020,7 @@ mod tests {
         );
         assert_eq!(
             validate_switch_args(
+                true,
                 true,
                 SaveMode::Xsaveopt,
                 false,
@@ -2341,6 +3034,7 @@ mod tests {
         assert_eq!(
             validate_switch_args(
                 true,
+                true,
                 SaveMode::Xsaveopt,
                 false,
                 ExecutionClass::KernelOnlyOrIdle,
@@ -2352,6 +3046,7 @@ mod tests {
         );
         assert_eq!(
             validate_switch_args(
+                true,
                 true,
                 SaveMode::Xsaveopt,
                 false,

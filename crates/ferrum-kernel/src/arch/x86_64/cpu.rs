@@ -311,10 +311,11 @@ pub fn probe_and_validate_cpu() -> Result<CpuCapabilities, CpuError> {
     let efer_hi: u32;
     // SAFETY: Reading CR0, CR4, RFLAGS, and IA32_EFER (0xC000_0080) is
     // privileged ring-0 read-only inspection; MSR presence was verified above.
+    // `pushfq; pop` accesses stack memory (`[rsp - 8]`), so `nomem` must not be set.
     unsafe {
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(preserves_flags));
         core::arch::asm!(
             "rdmsr",
             in("ecx") 0xC000_0080u32,

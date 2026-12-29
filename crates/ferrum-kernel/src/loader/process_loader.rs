@@ -142,6 +142,40 @@ pub struct LoadUserParams<'a> {
 
 /// Performs complete pre-validation, staged allocation, W^X mapping, `Process`/
 /// `Domain`/`Thread` creation, `ThreadManager::initialize_user_thread`, publication,
+/// and `Scheduler::enqueue_ready`, enforcing the explicit [`FpuCpuState`] admission gate
+/// (`D8`) with full rollback on any failure.
+// Allocation-free `no_std`: `LoadFailure` retains bounded move-only handles inline (no `Box`).
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub fn load_and_spawn_user_process_checked(
+    pmm: &mut PmmAllocator,
+    vmm: &mut VmmManager,
+    mem: &mut dyn PhysPageAccessor,
+    tlb: &dyn HardwareTlb,
+    domains: &DomainManager,
+    revocation: &RevocationAuthority,
+    procs: &ProcessManager,
+    threads: &ThreadManager,
+    sched: &Scheduler,
+    fpu_cpu_state: &crate::arch::x86_64::fpu::FpuCpuState,
+    params: LoadUserParams<'_>,
+) -> Result<LoadedUserProcess, LoadFailure> {
+    load_and_spawn_user_process_inner(
+        pmm,
+        vmm,
+        mem,
+        tlb,
+        domains,
+        revocation,
+        procs,
+        threads,
+        sched,
+        Some(fpu_cpu_state),
+        params,
+    )
+}
+
+/// Performs complete pre-validation, staged allocation, W^X mapping, `Process`/
+/// `Domain`/`Thread` creation, `ThreadManager::initialize_user_thread`, publication,
 /// and `Scheduler::enqueue_ready`, with rollback on any failure.
 // Allocation-free `no_std`: `LoadFailure` retains bounded move-only handles inline (no `Box`).
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
@@ -157,33 +191,60 @@ pub fn load_and_spawn_user_process(
     sched: &Scheduler,
     params: LoadUserParams<'_>,
 ) -> Result<LoadedUserProcess, LoadFailure> {
-    // 1. Validate the entire ELF64 image, D8 admission gate, and owning FpuStateHandle
-    //    BEFORE allocating any Process/Domain/AddressSpace/Thread resource.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    let adm_mode = match crate::arch::x86_64::fpu::check_user_admission() {
-        Ok(adm) => adm.save_mode,
-        Err(_) => {
-            if let Some(fh) = params.fpu_state {
-                let ext = fh.scrub_and_into_extent();
-                let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
-                match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
-                    PreservedReclaim::Freed => {}
-                    PreservedReclaim::Quarantined(eh) => {
-                        f.cleanup.extent_quarantined = true;
-                        f.unresolved_extents[0] = Some(UnresolvedExtent::Quarantined(eh));
-                        f.unresolved_extent_count = 1;
+    let fpu_cpu = Some(&crate::arch::x86_64::fpu::FPU_CPU_STATE);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let fpu_cpu: Option<&crate::arch::x86_64::fpu::FpuCpuState> = None;
+    load_and_spawn_user_process_inner(
+        pmm, vmm, mem, tlb, domains, revocation, procs, threads, sched, fpu_cpu, params,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn load_and_spawn_user_process_inner(
+    pmm: &mut PmmAllocator,
+    vmm: &mut VmmManager,
+    mem: &mut dyn PhysPageAccessor,
+    tlb: &dyn HardwareTlb,
+    domains: &DomainManager,
+    revocation: &RevocationAuthority,
+    procs: &ProcessManager,
+    threads: &ThreadManager,
+    sched: &Scheduler,
+    fpu_cpu_state: Option<&crate::arch::x86_64::fpu::FpuCpuState>,
+    params: LoadUserParams<'_>,
+) -> Result<LoadedUserProcess, LoadFailure> {
+    // 1. Validate the D8 admission gate, entire ELF64 image, and owning FpuStateHandle
+    //    BEFORE allocating any Process/Domain/AddressSpace/Thread resource.
+    let adm_mode = match fpu_cpu_state {
+        Some(fpu_cpu) => match crate::arch::x86_64::fpu::check_user_admission_from(fpu_cpu) {
+            Ok(adm) => Some(adm.save_mode),
+            Err(_) => {
+                if let Some(fh) = params.fpu_state {
+                    let ext = fh.scrub_and_into_extent();
+                    let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
+                    match pmm
+                        .reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain())
+                    {
+                        PreservedReclaim::Freed => {}
+                        PreservedReclaim::Quarantined(eh) => {
+                            f.cleanup.extent_quarantined = true;
+                            f.unresolved_extents[0] = Some(UnresolvedExtent::Quarantined(eh));
+                            f.unresolved_extent_count = 1;
+                        }
+                        PreservedReclaim::Failed(error, eh) => {
+                            f.cleanup.reclaim_failed = true;
+                            f.unresolved_extents[0] =
+                                Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
+                            f.unresolved_extent_count = 1;
+                        }
                     }
-                    PreservedReclaim::Failed(error, eh) => {
-                        f.cleanup.reclaim_failed = true;
-                        f.unresolved_extents[0] =
-                            Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
-                        f.unresolved_extent_count = 1;
-                    }
+                    return Err(f);
                 }
-                return Err(f);
+                return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
             }
-            return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
-        }
+        },
+        None => None,
     };
     let reclaim_fpu_into = |pmm: &mut PmmAllocator,
                             fh: FpuStateHandle,
@@ -229,10 +290,7 @@ pub fn load_and_spawn_user_process(
     let Some(ref fh_check) = fpu_opt else {
         return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
     };
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    let expected_mode = adm_mode;
-    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    let expected_mode = fh_check.save_mode();
+    let expected_mode = adm_mode.unwrap_or_else(|| fh_check.save_mode());
     if fh_check.validate(expected_mode).is_err() {
         let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
         if let Some(fh) = fpu_opt.take() {
@@ -295,6 +353,11 @@ pub fn load_and_spawn_user_process(
                         | crate::proc::ProcessRollbackOutcome::Quarantined(r) => r,
                     };
                     for rec in report.reclaimed_threads.into_iter().flatten() {
+                        if let ThreadAddressSpace::User(pin) = rec.address_space
+                            && vmm.unpin_for_thread(pin).is_err()
+                        {
+                            cleanup.unpin_failed = true;
+                        }
                         if let Some(fh) = rec.fpu_state {
                             reclaim_fpu_into(
                                 pmm,
@@ -633,6 +696,17 @@ pub fn load_and_spawn_user_process(
         }
     };
     if procs.attach_domain(domains, proc_id, domain).is_err() {
+        let mut cleanup = CleanupFailures::default();
+        match domains.drain_and_close(revocation, domain) {
+            Ok(crate::domain::DomainState::Closed) => {
+                if domains.retire_closed_domain(domain).is_err() {
+                    cleanup.abort_failed = true;
+                }
+            }
+            _ => {
+                cleanup.abort_failed = true;
+            }
+        }
         return Err(fail(
             pmm,
             vmm,
@@ -640,7 +714,7 @@ pub fn load_and_spawn_user_process(
             as_handle,
             LoadError::DomainCreateFailed,
             Some(proc_id),
-            CleanupFailures::default(),
+            cleanup,
             fpu_opt.take(),
         ));
     }
@@ -736,6 +810,9 @@ pub fn load_and_spawn_user_process(
         if let Some(fh) = err.fpu_state {
             reclaim_fpu_into(pmm, fh, &mut cleanup, &mut unresolved, &mut count);
         }
+        if threads.abort_uncommitted(thread_id).is_err() {
+            cleanup.abort_failed = true;
+        }
         return Err(fail_ext(
             pmm,
             vmm,
@@ -752,14 +829,34 @@ pub fn load_and_spawn_user_process(
 
     // 7. Attach Thread to Process and commit Process.
     if procs.attach_thread(threads, proc_id, thread_id).is_err() {
-        return Err(fail(
+        let mut cleanup = CleanupFailures::default();
+        let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
+        let mut count = 0usize;
+        match threads.abort_uncommitted(thread_id) {
+            Ok(rec) => {
+                if let ThreadAddressSpace::User(pin) = rec.address_space
+                    && vmm.unpin_for_thread(pin).is_err()
+                {
+                    cleanup.unpin_failed = true;
+                }
+                if let Some(fh) = rec.fpu_state {
+                    reclaim_fpu_into(pmm, fh, &mut cleanup, &mut unresolved, &mut count);
+                }
+            }
+            Err(_) => {
+                cleanup.abort_failed = true;
+            }
+        }
+        return Err(fail_ext(
             pmm,
             vmm,
             mem,
             as_handle,
             LoadError::ThreadCreateFailed,
             Some(proc_id),
-            CleanupFailures::default(),
+            cleanup,
+            unresolved,
+            count,
             None,
         ));
     }

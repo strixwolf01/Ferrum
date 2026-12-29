@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static machine-code artifact audit for Ferrum ELFs (WP-13 Section 12).
+"""Static machine-code artifact audit for Ferrum ELFs (WP-13 Section 10).
 
 Inspects every executable `PT_LOAD` (`PF_X`) segment in actual linked ELF
 artifacts using a pinned disassembler (`llvm-objdump`), attributes decoded
@@ -51,21 +51,24 @@ ALLOWED_INSTRUCTIONS: tuple[tuple[str, str, str, str], ...] = (
 
 MMX_MNEMONICS = {"emms", "femms", "movntq", "maskmovq"}
 X87_INIT_MNEMONICS = {"fninit"}
+X87_ENV_MNEMONICS = {"fnstenv"}
 X87_OTHER_PREFIXES = (
     "fld", "fst", "fadd", "fsub", "fmul", "fdiv", "fild", "fist",
     "fiadd", "fisub", "fimul", "fidiv", "ficom", "fbld", "fbstp",
     "fcmov", "fcom", "fucom", "fprem", "finit", "fnclex", "fclex",
-    "fnstcw", "fnstsw", "fnstenv", "fnsave", "frstor", "fwait",
+    "fnstcw", "fnstsw", "fnsave", "frstor", "fwait",
 )
 X87_OTHER_EXACT = {
     "wait", "fxch", "fchs", "fabs", "frndint", "fscale", "fsqrt",
-    "fsin", "fcos", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1",
-    "ffree", "fnop", "fdecstp", "fincstp", "ftst", "fxam", "fxtract",
+    "fsin", "fcos", "fsincos", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1",
+    "ffree", "ffreep", "fnop", "fdecstp", "fincstp", "ftst", "fxam", "fxtract",
+    "fneni", "fndisi", "fnsetpm",
 }
 INSTRUCTION_PREFIXES = {
     "data16", "data32", "addr32", "rex", "rex64",
     "rep", "repe", "repz", "repne", "repnz", "lock",
     "cs", "ds", "es", "fs", "gs", "ss",
+    "notrack", "bnd", "xacquire", "xrelease",
 }
 MXCSR_MNEMONICS = {"ldmxcsr", "stmxcsr", "vldmxcsr", "vstmxcsr"}
 FXSR_MNEMONICS = {"fxsave", "fxsave64", "fxrstor", "fxrstor64"}
@@ -76,9 +79,15 @@ XSAVE_MNEMONICS = {
 }
 XCR_MNEMONICS = {"xgetbv", "xsetbv"}
 AVX_ZERO_MNEMONICS = {"vzeroupper", "vzeroall"}
+AMX_MNEMONICS = {
+    "ldtilecfg", "sttilecfg", "tilerelease", "tilezero",
+    "tileloadd", "tileloaddt1", "tilestored",
+    "tdpbf16ps", "tdpbssd", "tdpbsud", "tdpbusd", "tdpbuud", "tdpfp16ps",
+}
 
 MM_REG_RE = re.compile(r"%mm[0-7]\b")
 SIMD_REG_RE = re.compile(r"%([xyz]mm[0-9]+|k[0-7])\b")
+AMX_REG_RE = re.compile(r"%tmm[0-7]\b")
 INSN_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+([a-zA-Z0-9_.<>()]+)(?:\s+(.*))?$")
 SYM_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:$")
 SEC_HEADER_RE = re.compile(r"^Disassembly of section ([^:]+):$")
@@ -135,6 +144,8 @@ def classify_instruction(mnemonic: str, operands: str) -> str | None:
         return "mmx"
     if m in X87_INIT_MNEMONICS:
         return "x87_init"
+    if m in X87_ENV_MNEMONICS:
+        return "x87_env"
     if m in X87_OTHER_EXACT or any(m.startswith(p) for p in X87_OTHER_PREFIXES):
         return "x87"
     if m in MXCSR_MNEMONICS:
@@ -147,6 +158,8 @@ def classify_instruction(mnemonic: str, operands: str) -> str | None:
         return "xcr"
     if m in AVX_ZERO_MNEMONICS:
         return "avx_zero"
+    if m in AMX_MNEMONICS or AMX_REG_RE.search(ops):
+        return "amx"
     if SIMD_REG_RE.search(ops):
         return "simd"
     return None
@@ -155,7 +168,7 @@ def classify_instruction(mnemonic: str, operands: str) -> str | None:
 def is_class_allowed(found_class: str, allowed_class: str) -> bool:
     if found_class == allowed_class:
         return True
-    if allowed_class == "user_fpu_test" and found_class in {"simd", "mxcsr"}:
+    if allowed_class == "user_fpu_test" and found_class in {"simd", "mxcsr", "x87_env"}:
         return True
     return False
 
@@ -251,6 +264,7 @@ def audit_disassembly_text(
     in_exec_sec = False
     current_sec = ""
     current_sym = ""
+    exec_insn_count = 0
 
     def addr_in_exec(addr: int) -> bool:
         return any(s.p_vaddr <= addr < s.p_vaddr + s.p_memsz for s in exec_segs)
@@ -272,6 +286,7 @@ def audit_disassembly_text(
         addr = int(minsn.group(1), 16)
         if not addr_in_exec(addr):
             continue
+        exec_insn_count += 1
         if not in_exec_sec:
             errors.append(
                 f"{binary_name} [{current_sec}] <NO_SYMBOL> @ 0x{addr:x}: "
@@ -302,6 +317,10 @@ def audit_disassembly_text(
         else:
             relevant[matched_key] = True
 
+    if any(s.p_filesz > 0 for s in exec_segs) and exec_insn_count == 0:
+        errors.append(
+            f"{binary_name}: no decoded instructions found in non-empty executable PT_LOAD segment"
+        )
     if not allow_absent_allowlist:
         for (sec, sym, allowed_cls), used in relevant.items():
             if not used:
@@ -460,6 +479,55 @@ def run_self_tests() -> int:
     assert any("forbidden x87" in e for e in pfx_errs)
     assert not any("addq" in e for e in pfx_errs)
     print("self-test OK (prefixed SIMD + fiadd rejected, lock addq allowed): ok")
+
+    # 12. Extended x87 (fsincos, ffreep), AVX zeroing, XSAVE/MXCSR, YMM/ZMM/k/tmm, and AMX.
+    ext_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000001000 <bad_ext>:\n"
+        "    1000: d9 fb             fsincos\n"
+        "    1002: df c0             ffreep %st(0)\n"
+        "    1004: c5 f8 77          vzeroupper\n"
+        "    1007: c5 fc 77          vzeroall\n"
+        "    100a: 0f ae 17          ldmxcsr (%rdi)\n"
+        "    100d: 48 0f ae 37       xsaveopt64 (%rdi)\n"
+        "    1011: c5 fc 28 c1       vmovaps %ymm1, %ymm0\n"
+        "    1015: 62 f1 7c 48 28 c1 vmovaps %zmm1, %zmm0\n"
+        "    101b: c5 f8 90 c1       kmovw %k1, %k0\n"
+        "    101f: c4 e2 79 49 c0    tilezero %tmm0\n"
+    )
+    ext_errs = audit_disassembly_text("kernel", ext_disasm, segs, ())
+    for needle in (
+        "forbidden x87 instruction: fsincos",
+        "forbidden x87 instruction: ffreep",
+        "forbidden avx_zero instruction: vzeroupper",
+        "forbidden avx_zero instruction: vzeroall",
+        "forbidden mxcsr instruction: ldmxcsr",
+        "forbidden xsave instruction: xsaveopt64",
+        "forbidden simd instruction: vmovaps %ymm1, %ymm0",
+        "forbidden simd instruction: vmovaps %zmm1, %zmm0",
+        "forbidden simd instruction: kmovw %k1, %k0",
+        "forbidden amx instruction: tilezero %tmm0",
+    ):
+        assert any(needle in e for e in ext_errs), f"missing {needle!r} in {ext_errs}"
+    print("self-test OK (extended x87/avx_zero/mxcsr/xsave/ymm/zmm/k/amx): rejected")
+
+    # 13. fnstenv forbidden in kernel but allowed in ring3-integration-test user_fpu_test.
+    env_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000001000 <ring3_integration_test::ring3_start>:\n"
+        "    1000: d9 37    fnstenv (%rdi)\n"
+    )
+    assert any(
+        "forbidden x87_env" in e for e in audit_disassembly_text("kernel", env_disasm, segs, ())
+    )
+    r3_al = (("ring3-integration-test", ".text", "ring3_integration_test::ring3_start", "user_fpu_test"),)
+    assert audit_disassembly_text("ring3-integration-test", env_disasm, segs, r3_al) == []
+    print("self-test OK (fnstenv rejected in kernel, allowed in user_fpu_test): ok")
+
+    # 14. Empty PF_X disassembly fails closed.
+    empty_errs = audit_disassembly_text("kernel", "Disassembly of section .text:\n", segs, ())
+    assert any("no decoded instructions" in e for e in empty_errs)
+    print("self-test OK (empty PF_X disassembly): rejected")
     return 0
 
 

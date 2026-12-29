@@ -106,8 +106,9 @@ pub static VECTOR_TABLE: VectorTable = VectorTable::new();
 pub fn interrupts_enabled() -> bool {
     let rflags: u64;
     // SAFETY: Reading RFLAGS is non-mutating and safe in ring 0.
+    // `pushfq; pop` accesses stack memory (`[rsp - 8]`), so `nomem` must not be set.
     unsafe {
-        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(preserves_flags));
     }
     (rflags & (1 << 9)) != 0
 }
@@ -115,12 +116,12 @@ pub fn interrupts_enabled() -> bool {
 /// Disables maskable interrupts (`cli`) and returns whether `IF` was previously set.
 #[cfg(target_arch = "x86_64")]
 pub fn save_and_disable_interrupts() -> bool {
-    let was_enabled = interrupts_enabled();
-    // SAFETY: Disabling IF is safe in ring 0 on single-core Kernel.
+    let rflags: u64;
+    // SAFETY: Ring-0 RFLAGS capture immediately followed by `cli` (`pushfq; pop` accesses stack).
     unsafe {
-        core::arch::asm!("cli", options(nomem, nostack));
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags);
     }
-    was_enabled
+    (rflags & (1 << 9)) != 0
 }
 
 /// Restores `IF` if `was_enabled` is `true`.

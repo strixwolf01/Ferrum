@@ -9,7 +9,7 @@ LIMINE_EFI_URL="https://raw.githubusercontent.com/limine-bootloader/limine/${LIM
 LIMINE_EFI_SHA256="51ca2b20ed14bbc678a396cdfb0c1d941acbc155cabebc9bfafabe4cdae1be73"
 
 # D4: Reject conflicting RUSTFLAGS environment overrides before any build.
-for var in CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
+for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
     if [[ -n "${!var+x}" ]]; then
         echo "error: conflicting env var $var is set" >&2
         exit 1
@@ -42,7 +42,10 @@ if [[ ! -f "$CACHE_EFI" ]]; then
     if [[ -f "/tmp/BOOTX64.EFI" ]]; then
         cp "/tmp/BOOTX64.EFI" "$CACHE_EFI"
     else
-        curl -fsSL "$LIMINE_EFI_URL" -o "$CACHE_EFI"
+        tmp_efi="${CACHE_EFI}.tmp.$$"
+        rm -f "$tmp_efi"
+        curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused "$LIMINE_EFI_URL" -o "$tmp_efi"
+        mv -f "$tmp_efi" "$CACHE_EFI"
     fi
 fi
 

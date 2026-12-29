@@ -124,6 +124,30 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         if has_avx && (dst.0[2] != src.0[2] || dst.0[3] != src.0[3]) {
             sys_proc_exit(42);
         }
+        // T-Q09: Inspect x87 environment via FNSTENV after restore (no pending x87 exception).
+        // 32-bit default operand size in 64-bit mode writes 28 bytes:
+        //   +0..2: FCW (0x037F), +4..6: FSW (0), +8..10: FTW (0xFFFF),
+        //   +12..16: FIP (0), +16..18: FCS (0), +18..20: FOP (0),
+        //   +20..24: FDP (0), +24..26: FDS (0).
+        #[repr(C, align(16))]
+        struct X87Env([u8; 28]);
+        let mut env = X87Env([0xFF; 28]);
+        unsafe {
+            core::arch::asm!(
+                "fnstenv [{env}]",
+                env = in(reg) env.0.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+        let fcw = u16::from_le_bytes([env.0[0], env.0[1]]);
+        let fsw = u16::from_le_bytes([env.0[4], env.0[5]]);
+        let fip = u32::from_le_bytes([env.0[12], env.0[13], env.0[14], env.0[15]]);
+        let fcs_fop = u32::from_le_bytes([env.0[16], env.0[17], env.0[18], env.0[19]]);
+        let fdp = u32::from_le_bytes([env.0[20], env.0[21], env.0[22], env.0[23]]);
+        let fds = u16::from_le_bytes([env.0[24], env.0[25]]);
+        if fcw != 0x037F || fsw != 0 || fip != 0 || fcs_fop != 0 || fdp != 0 || fds != 0 {
+            sys_proc_exit(43);
+        }
         sys_thread_exit(if is_a { 101 } else { 102 });
     }
 
