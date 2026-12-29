@@ -968,8 +968,7 @@ fn wp08_address_space_pin_ownership_multi_thread_and_rollback_quarantine() {
     assert_eq!(sched.runnable_count(), Ok(2));
 
     // `destroy` rejected while Threads hold AddressSpacePins.
-    let (destroy_error, active_handle) =
-        vmm.destroy(&mut pmm, &mut mem, as_handle).unwrap_err();
+    let (destroy_error, active_handle) = vmm.destroy(&mut pmm, &mut mem, as_handle).unwrap_err();
     assert_eq!(destroy_error, VmmError::AddressSpaceActive);
     assert_eq!(
         vmm.space_state(&active_handle),
