@@ -968,9 +968,12 @@ fn wp08_address_space_pin_ownership_multi_thread_and_rollback_quarantine() {
     assert_eq!(sched.runnable_count(), Ok(2));
 
     // `destroy` rejected while Threads hold AddressSpacePins.
+    let (destroy_error, active_handle) =
+        vmm.destroy(&mut pmm, &mut mem, as_handle).unwrap_err();
+    assert_eq!(destroy_error, VmmError::AddressSpaceActive);
     assert_eq!(
-        vmm.destroy(&mut pmm, &mut mem, as_handle),
-        Err(VmmError::AddressSpaceActive)
+        vmm.space_state(&active_handle),
+        Ok(crate::vmm::AddressSpaceState::Published)
     );
 
     // Block `t1` on `wq`, then test WaitQueue termination without supplying `wq` -> MissingWaitQueue!
@@ -1018,6 +1021,8 @@ fn wp08_address_space_pin_ownership_multi_thread_and_rollback_quarantine() {
     };
     vmm.unpin_for_thread(p1_out).unwrap();
     vmm.unpin_for_thread(p2_out).unwrap();
+    // The returned ownership token remains usable after the temporary pin blocker is gone.
+    vmm.destroy(&mut pmm, &mut mem, active_handle).unwrap();
 
     // Verify a fresh AddressSpace cannot be destroyed while pinned, and CAN be destroyed after unpin.
     let as_h2 = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
