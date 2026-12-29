@@ -1,7 +1,7 @@
 # Ferrum Kernel — Kernel-Core First-Slice Contract Freeze 01
 
 **Decision:** Frozen for the first vertical-slice implementation scope.  
-**Authority:** Project-owner instruction to complete the architecture/contract work; architecture baseline ADR-01–ADR-29.  
+**Authority:** Project-owner instruction to complete the architecture/contract work; architecture baseline ADR-01–ADR-43, including the owner-approved WP-13 amendment dated 2026-12-29.  
 **Review basis:** AC-00–AC-10 and REVIEW-03–REVIEW-05.  
 **Implementation evidence:** Not claimed. No code, builds, hardware tests, or CI runs are part of this freeze decision.
 
@@ -111,6 +111,11 @@ Frozen semantics:
 - Lock ranks are documented; no same-core spin waiting for a preempted owner.
 - First Scheduler is single-core and preemptive.
 - Scheduler does not own Thread lifecycle, resource authority, or wait conditions.
+- CPU capability readiness uses separate compiler, hardware, control/extended-state, per-CPU publication, and per-Thread ownership gates; generic soft-float Baseline remains mandatory and `target-cpu=native`/global SIMD enablement is prohibited.
+- Kernel `#NM` is fatal (no lazy switching); HardIRQ, NMI, `#DF`, `#MC`, and panic/fatal paths do not assume FP/SIMD availability.
+- Kernel FP/SIMD use requires the non-reentrant, non-blocking `KernelFpuGuard` with required IF/preemption invariants.
+- Every relevant context switch eagerly saves/restores per-Thread FP/SIMD state before the GPR-only switch boundary with IF=0; Kernel-only transitions restore deterministic clean state.
+- `SaveMode::None` retains `CR0.TS=1` and denies normal Ring 3 admission.
 
 Not frozen: exact CPU feature matrix, timer/clocksource selection and failover, priority values, fairness parameters, and SMP behavior.
 
@@ -126,11 +131,19 @@ Frozen subset:
 - User pointers are untrusted; bounded copy uses pinned pages and fault-contained helpers.
 - No raw user pointer survives asynchronous submission.
 - Output-copy failure after a committed side effect does not imply rollback.
+- FP/SIMD-capable Ring 3 Threads own independent state preserved across syscall and privilege transitions; generic soft-float Kernel entry/return paths do not clobber that state.
+- Ring 3 function entry obeys System V AMD64 stack alignment (`RSP % 16 == 8` at `_start`).
+- New User Threads receive deterministic clean x87/MXCSR/vector state, including the applicable AMD x87 error-pointer mitigation.
+- Ring 3 `#MF`, `#XM`, `#UD`, and `#NM` faults use bounded metadata-only `TerminateUser` containment and full Process/Domain teardown; corresponding Kernel faults are fatal.
 
 Not frozen:
 - syscall numbers, final error number assignments, exact structure layouts;
 - service protocols, package/update policy, POSIX compatibility;
 - dynamic linking and public ABI stability.
+
+### 2.1 Owner-approved WP-13 amendment (2026-12-29)
+
+The project owner explicitly approved OD-1, OD-2, and OD-3 for WP-13: ADR-43 is accepted; the scoped AC-06 and AC-07 addenda listed above are authorized and incorporated; and the maximum supported XSAVE state area is fixed at 4096 bytes. This is a bounded amendment to the relevant CPU/FP/SIMD and Ring 3 safety clauses only. All other FREEZE-01 semantics remain unchanged; this amendment does not authorize unrelated contract redesign, SMP, AVX-512 execution, or public ABI stabilization.
 
 ## 3. Explicitly not frozen
 
@@ -191,9 +204,9 @@ Performance preference alone is insufficient to reopen a frozen invariant. Optim
 ## 7. Final disposition
 
 - **Kernel-core first-slice contract subset:** Frozen at design level.
-- **AC-05 and non-core portions of AC-07:** Proposed/deferred.
+- **AC-05 and remaining non-core portions of AC-07:** Proposed/deferred.
 - **ABI compatibility promise:** Not frozen.
 - **Implementation and tests:** Not performed by this decision.
-- **Architecture ADR-01–ADR-29:** Accepted; ADR-29 clarifies identity and current scope without changing the frozen technical contracts.
+- **Architecture ADR-01–ADR-43:** Accepted; ADR-43 adds the owner-approved WP-13 CPU/FP/SIMD policy without changing unrelated architecture scope.
 
 This is the implementation contract boundary for the first vertical slice. It authorizes planning and implementation against the frozen subset; it does not claim that implementation is complete or validated.
