@@ -579,7 +579,7 @@ fn pmm_sibling_subsystem_can_implement_resource_effect_commit() {
 #[test]
 fn loader_reclaim_failed_record_retains_frame_extent_handle() {
     use crate::loader::process_loader::{
-        record_reclaim_result, CleanupFailures, UnresolvedExtent, MAX_UNRESOLVED_EXTENTS,
+        CleanupFailures, MAX_UNRESOLVED_EXTENTS, UnresolvedExtent, record_reclaim_result,
     };
 
     let w = PhysAddrWidth::new(36).unwrap();
@@ -599,13 +599,7 @@ fn loader_reclaim_failed_record_retains_frame_extent_handle() {
     let mut cleanup = CleanupFailures::default();
     let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
     let mut count = 0usize;
-    record_reclaim_result(
-        &mut pmm,
-        extent,
-        &mut cleanup,
-        &mut unresolved,
-        &mut count,
-    );
+    record_reclaim_result(&mut pmm, extent, &mut cleanup, &mut unresolved, &mut count);
 
     assert!(cleanup.reclaim_failed);
     assert!(!cleanup.extent_quarantined);

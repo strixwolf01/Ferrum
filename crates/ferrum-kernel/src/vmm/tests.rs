@@ -827,9 +827,11 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.force_quarantine_slot_for_test(pt1 as usize);
         let stats_before = pmm.stats();
 
-        let (destroy_error, unresolved_handle) =
-            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
-        assert_eq!(destroy_error, VmmError::PmmError(PmmError::ExtentQuarantined));
+        let (destroy_error, unresolved_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(
+            destroy_error,
+            VmmError::PmmError(PmmError::ExtentQuarantined)
+        );
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
             vmm.space_state(&unresolved_handle),
@@ -873,8 +875,7 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.pin_slot_for_test(pt1 as usize);
         let stats_before = pmm.stats();
 
-        let (destroy_error, unresolved_handle) =
-            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        let (destroy_error, unresolved_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
         assert_eq!(destroy_error, VmmError::InvalidLifecycleState);
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
@@ -919,8 +920,7 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.pin_slot_for_test(root_slot as usize);
         let stats_before = pmm.stats();
 
-        let (destroy_error, unresolved_handle) =
-            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        let (destroy_error, unresolved_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
         assert_eq!(destroy_error, VmmError::InvalidLifecycleState);
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
@@ -965,9 +965,11 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.force_quarantine_slot_for_test(root_slot as usize);
         let stats_before = pmm.stats();
 
-        let (destroy_error, unresolved_handle) =
-            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
-        assert_eq!(destroy_error, VmmError::PmmError(PmmError::ExtentQuarantined));
+        let (destroy_error, unresolved_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(
+            destroy_error,
+            VmmError::PmmError(PmmError::ExtentQuarantined)
+        );
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
             vmm.space_state(&unresolved_handle),
@@ -1023,9 +1025,11 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         let root_frame = as_h.root_phys().start() / PAGE_SIZE;
         pmm.corrupt_free_frames_for_test(1);
 
-        let (destroy_error, unresolved_handle) =
-            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
-        assert_eq!(destroy_error, VmmError::PmmError(PmmError::AccountingInconsistency));
+        let (destroy_error, unresolved_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(
+            destroy_error,
+            VmmError::PmmError(PmmError::AccountingInconsistency)
+        );
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
             vmm.space_state(&unresolved_handle),
@@ -1066,7 +1070,10 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
 
         let (destroy_error, unresolved_handle) =
             vmm2.destroy(&mut pmm2, &mut mem2, as_h).unwrap_err();
-        assert_eq!(destroy_error, VmmError::PmmError(PmmError::AccountingInconsistency));
+        assert_eq!(
+            destroy_error,
+            VmmError::PmmError(PmmError::AccountingInconsistency)
+        );
         assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
             vmm2.space_state(&unresolved_handle),
