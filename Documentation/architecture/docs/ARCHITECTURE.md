@@ -1,6 +1,6 @@
 # Ferrum Kernel — Architecture Overview
 
-**Status:** Baseline derived from accepted ADR-01–ADR-42 and the scoped contract freeze records. (`ADR-43` is proposed in WP-13 only and has not been accepted.)  
+**Status:** Baseline derived from accepted ADR-01–ADR-43 and the scoped contract freeze records.  
 **Product direction:** General-purpose operating system; desktop is a possible long-term target.  
 **Kernel:** Modular Hybrid Kernel with resource-centric design and capability-based security.
 
