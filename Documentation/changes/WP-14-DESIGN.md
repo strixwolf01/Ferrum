@@ -2,7 +2,7 @@
 
 ## Status and authority
 
-- **Status:** PROPOSED — DESIGN ONLY; pending independent review and explicit owner acceptance.
+- **Status:** PROPOSED — DESIGN ONLY; independent design review complete; pending explicit owner acceptance.
 - **Implementation status:** NOT STARTED; this document authorizes no code changes or contract freeze.
 - **Branch policy:** Any later authorized work is to be performed directly on `dev`. No branch or pull request may be created without explicit owner permission. `main` remains untouched.
 - **Package shape:** WP-14 is one integrated Work Package. It is not divided into sub-WPs, tracks, phases, or separately accepted stages. Its outputs share one completion and acceptance gate.
@@ -98,7 +98,7 @@ The platform work must establish and test the interrupt/timer foundation before 
 
 WP-14 builds on the accepted first-slice baseline, including WP-02, WP-03, WP-08, WP-10, and WP-12. These are dependencies, not invitations to reopen their accepted scope.
 
-WP-13 — CPU Capability Enablement Design — remains deferred and separate. WP-14 may implement only the narrow runtime capability checks strictly required to establish APIC/TSC availability and safe platform operation. It must not lift the current global FP/SIMD compile-time guard, enable global target features, implement XSAVE/FP/SIMD Thread state, or claim to complete WP-13. Any broader CPU-capability work remains outside this package.
+WP-13 — CPU Capability Enablement — is **ACCEPTED / CLOSED (2026-12-29)** and remains a completed, separate milestone. WP-14 may consume its documented CPU baseline and implement only the narrow runtime capability checks strictly required to establish APIC/TSC availability and safe platform operation. It must not reopen WP-13, lift the global FP/SIMD compile-time guard, enable global target features, alter XSAVE/FP/SIMD Thread-state policy, or expand the completed CPU-capability scope.
 
 The shared ABI extraction must precede changes that would otherwise leave duplicate Kernel/Userspace ABI definitions. The initialization and subsystem refactor must preserve the existing production boot path. Verification tooling must cover both the refactor and the platform parser/interrupt/timer work. Archive changes must preserve references used by active documentation.
 

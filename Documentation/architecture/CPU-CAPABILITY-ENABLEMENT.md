@@ -8,7 +8,7 @@
 **Package shape:** One integrated work package with one independent review and one owner acceptance gate (no sub-WPs or split tracks).
 **Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **WP-13 implementation & contract-status notice:** The WP-13 implementation and owner acceptance are recorded in [Section 18](#18-implementation-evidence-verification-and-owner-decision-record); formal closure is recorded in [WP-13 closure](../changes/WP-13.md). The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. `ADR-43` is accepted; the scoped `AC-06`/`AC-07` addenda are authorized and incorporated into the contracts and `FREEZE-01`; `OD-1`–`OD-3` are resolved, including the owner-approved `MAX_SUPPORTED_XSAVE_SIZE = 4096`. WP-13 was explicitly accepted by the owner on 2026-12-29 and is formally closed; see [WP-13 closure](../changes/WP-13.md). Neither WP-14–WP-20 nor the deferred WP-11 follow-ups in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13) were implemented.
+> **WP-13 implementation & contract-status notice:** The WP-13 implementation and owner acceptance are recorded in [Section 18](#18-implementation-evidence-verification-and-owner-decision-record); formal closure is recorded in [WP-13 closure](../changes/WP-13.md). The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. `ADR-43` is accepted; the scoped `AC-06`/`AC-07` addenda are authorized and incorporated into the contracts and `FREEZE-01`; `OD-1`–`OD-3` are resolved, including the owner-approved `MAX_SUPPORTED_XSAVE_SIZE = 4096`. WP-13 was explicitly accepted by the owner on 2026-12-29 and is formally closed; see [WP-13 closure](../changes/WP-13.md). Neither WP-14–WP-20 nor the two VMM/PMM follow-ups in [Section 14](#14-post-wp-13-vmmpmm-follow-ups--completed) were part of WP-13 implementation; the follow-ups were completed separately after WP-13 acceptance.
 
 ---
 
@@ -49,11 +49,11 @@ WP-13 introduces **no** conflicting invariant IDs. Requirements map to existing 
 - Claiming `mmx` is disabled solely because `rustc --print cfg` omits it.
 - Replacing Ferrum's Rust-first Kernel with a mixed-language C/Assembly architecture.
 - Modifying accepted WP-00–WP-12 behavior, WP-14 scope (`Documentation/changes/WP-14-DESIGN.md`), frozen contracts, or accepted ADRs (`ADR-01`–`ADR-42`).
-- Implementing the two unrelated WP-11 review follow-ups tracked in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13).
+- Treating the two unrelated WP-11 review follow-ups in [Section 14](#14-post-wp-13-vmmpmm-follow-ups--completed) as WP-13 deliverables; they were completed separately after WP-13 closure.
 
 ### 1.4 Relationship to WP-14
 
-`Documentation/changes/WP-14-DESIGN.md` (§3) explicitly states that WP-13 remains separate and deferred. WP-14 may perform only the narrow runtime checks strictly required for APIC/TSC platform readiness; it **must not** lift the global FP/SIMD compile-time guard, enable global target features, implement `XSAVE`/FP/SIMD Thread state, or claim completion of WP-13. During future implementation, any shared `CPUID` helper design should avoid duplicating leaf-`0x01` reads between APIC/TSC probing and WP-13's `CpuSnapshot` extension.
+`Documentation/changes/WP-14-DESIGN.md` (§3) records WP-13 as **ACCEPTED / CLOSED (2026-12-29)** and separate from WP-14. WP-14 may perform only the narrow runtime checks strictly required for APIC/TSC platform readiness; it **must not** reopen WP-13, lift the global FP/SIMD compile-time guard, enable global target features, alter XSAVE/FP/SIMD Thread-state policy, or expand the completed CPU-capability scope. During future implementation, any shared `CPUID` helper design should avoid duplicating leaf-`0x01` reads between APIC/TSC probing and WP-13's `CpuSnapshot` extension.
 
 ---
 
@@ -624,25 +624,27 @@ Empirical results from QMP `query-cpu-model-expansion` (`type: "static"` and `"f
 
 ---
 
-## 14. Deferred cross-cutting follow-ups tracked alongside WP-13
+## 14. Post-WP-13 VMM/PMM follow-ups — completed
 
-The following items were identified during the independent WP-11 implementation review. They are transferred here for **tracking and future scheduling only**. They are not CPU-capability design topics, are not prerequisites for accepting the WP-13 CPU design, and do not authorize implementation of WP-13 or either follow-up. Their placement in this register must not be interpreted as expanding the technical scope of the CPU capability design.
+The two independent VMM/PMM ownership-hardening observations originated in the WP-11 implementation review and were deliberately kept outside WP-13. Both were completed after WP-13's formal acceptance, as direct maintenance work on `dev`; they did not reopen WP-11/WP-13 or create another Work Package.
 
-### 14.1 Preserve resource ownership across the legacy VMM destroy API
+### 14.1 Preserve resource ownership across the VMM destroy API
 
-- **Priority:** High — resolve before the legacy API is used by broader production callers.
-- **Finding:** The legacy `VmmManager::destroy()` wrapper delegates to `destroy_preserving()` but maps `Err((error, handle))` to `Err(error)`, discarding the returned `AddressSpaceHandle` on failure. The WP-11 production loader uses `destroy_preserving()`, so this was not a WP-11 acceptance blocker.
-- **Required follow-up:** Audit every `destroy()` call site and redesign or restrict the legacy API so a failed destroy cannot silently discard ownership of a still-live AddressSpace. Keep `destroy_preserving()` as the canonical ownership-preserving operation unless a stronger contract is established.
-- **Acceptance evidence:** Tests must exercise each failure class and prove that the caller retains a recoverable ownership token for every resource that remains live; successful destruction must preserve existing behavior. Document the final API contract and call-site audit.
+- **Status:** **COMPLETED** in commit `6d233418a450d9d20f2fca5f9f7822062b5ede9f`; CI [Run #52523453086](https://github.com/strixwolf01/Ferrum/actions/runs/52523453086) — success.
+- **Original priority:** High.
+- **Finding:** The legacy `VmmManager::destroy()` wrapper delegated to `destroy_preserving()` but mapped `Err((error, handle))` to `Err(error)`, discarding the returned `AddressSpaceHandle` on failure.
+- **Completed change:** `destroy()` now returns `Result<(), (VmmError, AddressSpaceHandle)>` and delegates directly to `destroy_preserving()`. Every in-repository call site was audited and updated. Failure tests assert that the returned token still identifies the quarantined/published slot; the scheduler regression test retries destruction with the returned token after Thread pins are released. The runtime self-test also handles the returned token explicitly on failure.
+- **Acceptance evidence:** Host tests cover active-space rejection, PMM unpin/reclaim failures, page-table/root reclamation failures, and retry after temporary Thread-pin blockers are removed. Successful destruction behavior remains unchanged.
 
 ### 14.2 Fault-inject the PMM reclaim-failure preservation path
 
-- **Priority:** Medium — schedule with the next suitable VMM/PMM fault-injection test expansion.
-- **Finding:** WP-11's loader rollback retains `FrameExtentHandle` for `Quarantined` and `Failed` reclaim outcomes, but the dedicated test coverage directly exercises the quarantine path, not a deterministic `PreservedReclaim::Failed` outcome.
-- **Required follow-up:** Add deterministic fault injection that reaches the reclaim-failure branch and proves the resulting `ReclaimFailed` record retains its `FrameExtentHandle` and remains trackable/recoverable.
-- **Acceptance evidence:** Assert exact PMM accounting/counter conservation, retained handle identity and ownership, and that no live or unreclaimed frame extent is silently dropped. Verify recovery or continued quarantine behavior according to the final reclaim contract.
+- **Status:** **COMPLETED** in commit `6d233418a450d9d20f2fca5f9f7822062b5ede9f`; CI [Run #52523453086](https://github.com/strixwolf01/Ferrum/actions/runs/52523453086) — success.
+- **Original priority:** Medium.
+- **Finding:** WP-11's loader rollback retained `FrameExtentHandle` for `Quarantined` and `Failed` reclaim outcomes, but dedicated coverage did not deterministically exercise the loader's `PreservedReclaim::Failed` recording path.
+- **Completed change:** The loader now uses one shared `record_reclaim_result()` path for its bounded rollback records. A deterministic overlapping-free-extent injection reaches the PMM `Failed` branch and records the exact `ReclaimFailed` handle.
+- **Acceptance evidence:** The regression test verifies the retained handle's physical range and slot identity, zero pin count, the `reclaim_failed` cleanup flag, and fail-closed PMM behavior (further allocation is rejected while accounting is inconsistent). The handle remains present in the unresolved record for later tracking/recovery rather than being discarded.
 
-These are independent VMM/PMM resource-ownership hardening tasks. They should be assigned to a dedicated future implementation package or explicitly scheduled work item when their implementation is authorized; they must not be pulled into WP-13's CPU design deliverables by implication.
+These changes are independent of WP-13's CPU deliverables. They do not expand WP-13, reopen WP-11, authorize WP-14, or create a new Work Package.
 
 ---
 
@@ -765,7 +767,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 - **`#XM` coverage distinction (vector 19):** QEMU 11.1.4 TCG does **not** deliver `#XM` for the exercised unmasked SIMD floating-point condition (it updates sticky `MXCSR.ZE=1` -> `0x1D84` and the test falls through to `ud2` `vec=6` to exercise `TerminateUser` + D5 teardown). Live `#XM` delivery (`UserFaultContained vec=19 err=0 mxcsr=4`) **is** KVM-tested on `Intel(R) Core(TM) Ultra 7 155H` (`-cpu host` and `-cpu Haswell,-xsaveopt`); bare-metal execution remains unverified.
 - **Physical AMD silicon errata (`FNSTENV` leak check):** QEMU TCG verifies the `amd=1` `FNINIT` restore path and Ring 3 `FNSTENV` cleared fields on `qemu64`, `EPYC,-xsaveopt`, and `EPYC`; physical AMD silicon validation remains a bare-metal item.
 - **Intentional `SYS_PROC_EXIT` vs `TerminateUser` teardown timing:** `test-wp13-fpu` verifies `D5` full teardown (`ProcessState::Exited`, `domains_reclaimed == true`) on `TerminateUser`. `SYS_PROC_EXIT` invokes `terminate_user_process` while `caller.thread` is still `Running` (leaving `ProcessState::Exiting` during the syscall body) so WP-11 `diag-service`'s final `DIAG_OP_SHUTDOWN` response queued on `pair.ep_a` is not destroyed by `close_endpoint` before the Kernel receives it on `pair.ep_b`.
-- **Unrelated pre-existing findings observed during repository-wide audit (out of WP-13 scope):** `crates/ferrum-kernel/src/sync/rank.rs:10` unused `core::cell::UnsafeCell` import in release (non-debug-assertions) builds; `scripts/build-kernel.sh` stale WP-00 note; `Documentation/architecture/docs/CONTRACTS/README.md:27` literal `\n` sequence; legacy `VmmManager::destroy()` wrapper discarding error handle (tracked in §14.1).
+- **Unrelated pre-existing findings observed during repository-wide audit (out of WP-13 scope):** `crates/ferrum-kernel/src/sync/rank.rs:10` unused `core::cell::UnsafeCell` import in release (non-debug-assertions) builds; `scripts/build-kernel.sh` stale WP-00 note; `Documentation/architecture/docs/CONTRACTS/README.md:27` literal `\n` sequence; legacy `VmmManager::destroy()` wrapper discarding error handle (resolved in post-WP-13 maintenance; see §14.1).
 
 ### 18.5 Consolidated `OD-1`–`OD-3` owner decision record (accepted)
 
