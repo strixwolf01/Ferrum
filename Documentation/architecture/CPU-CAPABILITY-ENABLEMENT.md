@@ -663,7 +663,7 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 **Historical status at design time:** OD-1 through OD-3 were deferred to implementation review and were then owner-reserved. OD-4 was later authorized by the owner's explicit WP-13 implementation mission. This section records that earlier decision state only; it is superseded by the accepted outcomes in [Section 18.5](#185-consolidated-od-1od-3-owner-decision-record-accepted). WP-13 acceptance remains a separate owner decision.
 
 
-| # | Decision to revisit | Current proposal (not selected) | What must be evaluated at implementation time |
+| # | Decision as framed at design time | Historical proposal (superseded by §18.5) | Evidence considered during implementation |
 |---|---|---|---|
 | **OD-1** | Whether to accept the proposed `ADR-43` architecture | Generic soft-float Kernel, Rust `asm!` wrappers, existing context-switch low-level boundary, eager per-Thread switching | Re-check the pinned Rust/LLVM limitations, inline-assembly correctness/clobbers, artifact-audit evidence, and complete context-switch design. |
 | **OD-2** | Whether to authorize the proposed `AC-06` / `AC-07` addenda | Bounded changes for CPU feature policy, Thread FP/SIMD ownership, and fault containment | Review exact contract wording, Ring 3 feature exposure, exception handling, and compatibility with frozen `FREEZE-01` sections. |
