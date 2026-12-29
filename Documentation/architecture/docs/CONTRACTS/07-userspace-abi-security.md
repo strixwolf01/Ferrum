@@ -1,6 +1,6 @@
 # AC-07 — Userspace Services, ABI, Security and Recovery
 
-**Status:** Partially frozen by FREEZE-01: x86_64 syscall entry/return and fault-contained user-copy constraints only. Other sections remain proposed.  
+**Status:** Partially frozen by FREEZE-01: x86_64 syscall entry/return, fault-contained user-copy constraints, and owner-approved WP-13 FP/SIMD and Ring 3 safety addenda. Other sections remain proposed.  
 **Architecture:** ADR-03, ADR-04, ADR-06, ADR-15, ADR-16, ADR-24, ADR-25, ADR-28.  
 **Owners:** Each Userspace Service owns its protocol and policy; Kernel owns syscall entry, authority enforcement, and safety invariants; Supervisor owns service orchestration.
 
@@ -69,6 +69,10 @@ The x86_64 entry implementation must configure `IA32_LSTAR`, `IA32_STAR`, and `I
 
 `RCX` and `R11` are clobbered. `SYSRETQ` is used only after validating canonical user RIP/RSP and safe RFLAGS; unsafe return states use an `IRETQ` fallback. User-controlled selectors, flags, and return addresses are never copied blindly into privileged return state.
 
+### FP/SIMD state across privilege transitions
+
+On CPUs where FP/SIMD execution is enabled for Userspace, each Ring 3 Thread owns an independent x87/SSE/AVX state limited to the OS-enabled `XCR0` components. That state MUST be preserved across `SYSCALL`, `SYSRETQ`, and `IRETQ` transitions; the generic soft-float Kernel entry/return paths MUST NOT clobber it. Any Kernel-side FP/SIMD operation MUST preserve the calling Thread’s state through `KernelFpuGuard`. Initial Ring 3 entry MUST satisfy the System V AMD64 function-entry stack alignment: `RSP % 16 == 8` at `_start`.
+
 ### Fault-contained user-memory access
 
 Canonicality and range checks alone do not prove that user memory remains mapped or accessible. Bounded syscall input/output uses fault-contained copy helpers and Address Space page pins:
@@ -84,6 +88,8 @@ No raw user pointer is retained by an asynchronous operation. The first vertical
 ## 6. Runtime and linking
 
 The initial native Runtime is Rust-first and owns process startup, syscall wrappers, TLS, allocator integration, Thread bootstrap, and process termination behavior.
+
+New Userspace Threads MUST begin with deterministic clean FP/SIMD state: x87 control word `FCW=0x037F`, MXCSR initialized to `0x1F80 & MXCSR_MASK`, and enabled vector state initialized to zero. The AMD x87 error-pointer mitigation is applied on the applicable restore paths before state becomes visible to Ring 3.
 
 Multiple Runtime implementations may target the same Kernel ABI. POSIX compatibility, if pursued, is a Userspace library/runtime layer.
 
@@ -118,6 +124,8 @@ Recovery is selected by failure class:
 - Device loss: report DeviceLost and quarantine uncertain resources.
 - Update failure: retain/restore a verified package version; do not assume data rollback.
 - Capability revocation failure: report incomplete revocation and retain affected resources as required.
+
+Ring 3 `#MF`, `#XM`, `#UD`, and `#NM` faults are contained through bounded `TerminateUser` handling with metadata-only diagnostics and full Process/Execution Domain teardown. These faults do not trigger lazy FP/SIMD acquisition. Corresponding Kernel-context faults are fatal Kernel invariant failures and follow the bounded fatal-diagnostic path.
 
 A restart does not inherit old authority, endpoint instances, or resource ownership automatically. Recovery must not create implicit grants.
 
