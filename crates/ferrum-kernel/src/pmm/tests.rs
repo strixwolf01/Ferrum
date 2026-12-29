@@ -574,6 +574,63 @@ fn pmm_sibling_subsystem_can_implement_resource_effect_commit() {
     assert_eq!(eff.0, 99);
 }
 
+/// The loader rollback recorder must preserve the allocation handle when PMM
+/// returns Failed, not merely test the allocator's lower-level result.
+#[test]
+fn loader_reclaim_failed_record_retains_frame_extent_handle() {
+    use crate::loader::process_loader::{
+        record_reclaim_result, CleanupFailures, UnresolvedExtent, MAX_UNRESOLVED_EXTENTS,
+    };
+
+    let w = PhysAddrWidth::new(36).unwrap();
+    let raw = [RawMemoryRegion {
+        range: PhysRange::from_base_len(0x400 * FRAME_SIZE, 16 * FRAME_SIZE, w).unwrap(),
+        class: MemoryClass::Usable,
+    }];
+    let contract = build_test_contract(&raw, &[]);
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+
+    let extent = pmm.allocate_frames(1, 1).unwrap();
+    let expected_range = extent.range();
+    let expected_slot = extent.slot_idx();
+    pmm.inject_overlapping_free_extent_for_test(expected_range.start() / FRAME_SIZE, 1);
+
+    let mut cleanup = CleanupFailures::default();
+    let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
+    let mut count = 0usize;
+    record_reclaim_result(
+        &mut pmm,
+        extent,
+        &mut cleanup,
+        &mut unresolved,
+        &mut count,
+    );
+
+    assert!(cleanup.reclaim_failed);
+    assert!(!cleanup.extent_quarantined);
+    assert_eq!(count, 1);
+    let retained = match unresolved[0].take().unwrap() {
+        UnresolvedExtent::ReclaimFailed {
+            error: PmmError::AccountingInconsistency,
+            handle,
+        } => handle,
+        other => panic!("expected retained ReclaimFailed handle, got {other:?}"),
+    };
+    assert_eq!(retained.range(), expected_range);
+    assert_eq!(retained.slot_idx(), expected_slot);
+    assert_eq!(pmm.pin_count(&retained), Ok(0));
+    assert_eq!(
+        pmm.verify_accounting(),
+        Err(PmmError::AccountingInconsistency)
+    );
+    assert_eq!(
+        pmm.allocate_frames(1, 1),
+        Err(PmmError::AccountingInconsistency)
+    );
+    let _retained = retained;
+}
+
 #[test]
 fn pmm_reclaim_detects_free_list_overlap_with_allocated_and_quarantined_slots() {
     use super::allocator::PreservedReclaim;

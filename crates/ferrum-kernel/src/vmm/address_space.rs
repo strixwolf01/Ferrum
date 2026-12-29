@@ -1374,14 +1374,17 @@ impl VmmManager {
         Ok(())
     }
 
+    /// Destroys an Address Space without discarding its ownership token on failure.
+    ///
+    /// The returned handle must be retained whenever the operation returns Err.
+    /// The VMM slot also keeps any unresolved page-table/root frame handles quarantined.
     pub fn destroy(
         &mut self,
         pmm: &mut PmmAllocator,
         mem: &mut dyn PhysPageAccessor,
         handle: AddressSpaceHandle,
-    ) -> Result<(), VmmError> {
+    ) -> Result<(), (VmmError, AddressSpaceHandle)> {
         self.destroy_preserving(pmm, mem, handle)
-            .map_err(|(e, _)| e)
     }
 
     pub fn space_state(&self, handle: &AddressSpaceHandle) -> Result<AddressSpaceState, VmmError> {

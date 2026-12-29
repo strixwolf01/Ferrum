@@ -1341,16 +1341,20 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         return None;
                     }
 
-                    vmm.destroy(pmm, &mut hhdm_mem, h).ok()?;
-                    Some(())
+                    match vmm.destroy(pmm, &mut hhdm_mem, h) {
+                        Ok(()) => Some(Ok(())),
+                        Err((_error, unresolved)) => Some(Err(unresolved)),
+                    }
                 })
                 .ok()
                 .flatten()
         });
-        if matches!(ok, Ok(Some(()))) {
-            emit_info(b"Wp05VmmVerified");
-        } else {
-            emit_fatal_and_halt(EVENT_STAGE, b"wp05 vmm runtime test failed");
+        match ok {
+            Ok(Some(Ok(()))) => emit_info(b"Wp05VmmVerified"),
+            Ok(Some(Err(_unresolved_handle))) => {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp05 vmm destroy failed")
+            }
+            _ => emit_fatal_and_halt(EVENT_STAGE, b"wp05 vmm runtime test failed"),
         }
     }
 

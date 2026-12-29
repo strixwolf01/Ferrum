@@ -115,6 +115,35 @@ impl LoadFailure {
     }
 }
 
+/// Records a PMM reclaim outcome in the bounded loader rollback record.
+/// Every non-Freed outcome is retained as a move-only UnresolvedExtent.
+pub(crate) fn record_reclaim_result(
+    pmm: &mut PmmAllocator,
+    extent: FrameExtentHandle,
+    cleanup: &mut CleanupFailures,
+    unresolved: &mut [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
+    count: &mut usize,
+) {
+    if *count >= MAX_UNRESOLVED_EXTENTS {
+        // The loader allocation bound makes this unreachable for one transaction.
+        cleanup.extent_quarantined = true;
+        return;
+    }
+    match pmm.reclaim_or_quarantine_preserving(extent, ReclamationEvidence::uncertain()) {
+        PreservedReclaim::Freed => {}
+        PreservedReclaim::Quarantined(handle) => {
+            cleanup.extent_quarantined = true;
+            unresolved[*count] = Some(UnresolvedExtent::Quarantined(handle));
+            *count += 1;
+        }
+        PreservedReclaim::Failed(error, handle) => {
+            cleanup.reclaim_failed = true;
+            unresolved[*count] = Some(UnresolvedExtent::ReclaimFailed { error, handle });
+            *count += 1;
+        }
+    }
+}
+
 /// Result of a committed, enqueued User Process load.
 #[derive(Debug)]
 pub struct LoadedUserProcess {
@@ -223,22 +252,13 @@ fn load_and_spawn_user_process_inner(
                 if let Some(fh) = params.fpu_state {
                     let ext = fh.scrub_and_into_extent();
                     let mut f = LoadFailure::primary_only(LoadError::MissingFpuState);
-                    match pmm
-                        .reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain())
-                    {
-                        PreservedReclaim::Freed => {}
-                        PreservedReclaim::Quarantined(eh) => {
-                            f.cleanup.extent_quarantined = true;
-                            f.unresolved_extents[0] = Some(UnresolvedExtent::Quarantined(eh));
-                            f.unresolved_extent_count = 1;
-                        }
-                        PreservedReclaim::Failed(error, eh) => {
-                            f.cleanup.reclaim_failed = true;
-                            f.unresolved_extents[0] =
-                                Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
-                            f.unresolved_extent_count = 1;
-                        }
-                    }
+                    record_reclaim_result(
+                        pmm,
+                        ext,
+                        &mut f.cleanup,
+                        &mut f.unresolved_extents,
+                        &mut f.unresolved_extent_count,
+                    );
                     return Err(f);
                 }
                 return Err(LoadFailure::primary_only(LoadError::MissingFpuState));
@@ -252,23 +272,7 @@ fn load_and_spawn_user_process_inner(
                             unresolved: &mut [Option<UnresolvedExtent>; MAX_UNRESOLVED_EXTENTS],
                             count: &mut usize| {
         let ext = fh.scrub_and_into_extent();
-        if *count >= MAX_UNRESOLVED_EXTENTS {
-            cleanup.extent_quarantined = true;
-            return;
-        }
-        match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
-            PreservedReclaim::Freed => {}
-            PreservedReclaim::Quarantined(eh) => {
-                cleanup.extent_quarantined = true;
-                unresolved[*count] = Some(UnresolvedExtent::Quarantined(eh));
-                *count += 1;
-            }
-            PreservedReclaim::Failed(error, eh) => {
-                cleanup.reclaim_failed = true;
-                unresolved[*count] = Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
-                *count += 1;
-            }
-        }
+        record_reclaim_result(pmm, ext, cleanup, unresolved, count);
     };
     let mut fpu_opt = params.fpu_state;
     let elf: ValidatedElf64 = match validate_static_elf64(params.elf_bytes) {
@@ -424,19 +428,7 @@ fn load_and_spawn_user_process_inner(
         let mut cleanup = CleanupFailures::default();
         let mut unresolved = [const { None }; MAX_UNRESOLVED_EXTENTS];
         let mut count = 0usize;
-        match pmm.reclaim_or_quarantine_preserving(ext, ReclamationEvidence::uncertain()) {
-            PreservedReclaim::Freed => {}
-            PreservedReclaim::Quarantined(eh) => {
-                cleanup.extent_quarantined = true;
-                unresolved[0] = Some(UnresolvedExtent::Quarantined(eh));
-                count = 1;
-            }
-            PreservedReclaim::Failed(error, eh) => {
-                cleanup.reclaim_failed = true;
-                unresolved[0] = Some(UnresolvedExtent::ReclaimFailed { error, handle: eh });
-                count = 1;
-            }
-        }
+        record_reclaim_result(pmm, ext, &mut cleanup, &mut unresolved, &mut count);
         fail_ext(
             pmm,
             vmm,

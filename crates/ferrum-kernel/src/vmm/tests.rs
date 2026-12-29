@@ -530,37 +530,29 @@ fn vmm_destroy_preserves_ownership_and_quarantines_on_pmm_failure() {
     vmm.publish(&mem, &as_h).unwrap();
     vmm.activate(&tlb, &as_h).unwrap();
 
-    // Active Address Space cannot be destroyed while active.
+    // Active Address Space cannot be destroyed; the exact ownership token returns.
+    let (destroy_error, active_handle) = vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+    assert_eq!(destroy_error, VmmError::AddressSpaceActive);
     assert_eq!(
-        vmm.destroy(&mut pmm, &mut mem, as_h),
-        Err(VmmError::AddressSpaceActive)
+        vmm.space_state(&active_handle),
+        Ok(AddressSpaceState::Published)
     );
 
-    // Quarantine `b` prematurely via PMM uncertainty; then `destroy` tries to unpin `b` and fails ->
-    // `destroy` MUST quarantine the Address Space rather than marking Empty!
+    // Quarantine the backing extent. After deactivation, destroy must return the same
+    // AddressSpace identity and leave the slot quarantined rather than marking it Empty.
     let _ = pmm.reclaim_or_quarantine(b, ReclamationEvidence::uncertain());
     vmm.deactivate_to_kernel(&tlb).unwrap();
-
-    // Note: `as_h` was moved into `destroy` above when it returned `AddressSpaceActive`?
-    // Let's test `destroy` on a fresh inactive space whose backing frame was quarantined!
-    let as2 = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
-    let b2 = pmm.allocate_frames(1, 1).unwrap();
-    vmm.map_user_range(
-        &mut pmm,
-        &mut mem,
-        &tlb,
-        &as2,
-        ur,
-        &b2,
-        0,
-        MapPermissions::USER_RW,
-    )
-    .unwrap();
-    let _ = pmm.reclaim_or_quarantine(b2, ReclamationEvidence::uncertain());
+    let (destroy_error, quarantined_handle) =
+        vmm.destroy(&mut pmm, &mut mem, active_handle).unwrap_err();
     assert_eq!(
-        vmm.destroy(&mut pmm, &mut mem, as2),
-        Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+        destroy_error,
+        VmmError::PmmError(PmmError::ExtentQuarantined)
     );
+    assert_eq!(
+        vmm.space_state(&quarantined_handle),
+        Ok(AddressSpaceState::Quarantined)
+    );
+    let _quarantined_handle = quarantined_handle;
 }
 
 #[test]
@@ -835,9 +827,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.force_quarantine_slot_for_test(pt1 as usize);
         let stats_before = pmm.stats();
 
+        let (destroy_error, unresolved_handle) =
+            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::PmmError(PmmError::ExtentQuarantined));
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm.destroy(&mut pmm, &mut mem, as_h),
-            Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+            vmm.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         // PT 0 was freed once; PT 1 (Failed) and PT 2 + root remain preserved in the slot.
         assert_eq!(
@@ -877,9 +873,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.pin_slot_for_test(pt1 as usize);
         let stats_before = pmm.stats();
 
+        let (destroy_error, unresolved_handle) =
+            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::InvalidLifecycleState);
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm.destroy(&mut pmm, &mut mem, as_h),
-            Err(VmmError::InvalidLifecycleState)
+            vmm.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         // PT 0 was freed once; PT 1 (Quarantined) and PT 2 + root remain preserved in the slot.
         assert_eq!(
@@ -919,9 +919,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.pin_slot_for_test(root_slot as usize);
         let stats_before = pmm.stats();
 
+        let (destroy_error, unresolved_handle) =
+            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::InvalidLifecycleState);
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm.destroy(&mut pmm, &mut mem, as_h),
-            Err(VmmError::InvalidLifecycleState)
+            vmm.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         // All 3 PTs were freed once; root (Quarantined) remains preserved in the slot.
         assert_eq!(
@@ -961,9 +965,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         pmm.force_quarantine_slot_for_test(root_slot as usize);
         let stats_before = pmm.stats();
 
+        let (destroy_error, unresolved_handle) =
+            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::PmmError(PmmError::ExtentQuarantined));
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm.destroy(&mut pmm, &mut mem, as_h),
-            Err(VmmError::PmmError(PmmError::ExtentQuarantined))
+            vmm.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         // All 3 PTs were freed once; root (Failed) remains preserved in the slot.
         assert_eq!(
@@ -1015,9 +1023,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         let root_frame = as_h.root_phys().start() / PAGE_SIZE;
         pmm.corrupt_free_frames_for_test(1);
 
+        let (destroy_error, unresolved_handle) =
+            vmm.destroy(&mut pmm, &mut mem, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::PmmError(PmmError::AccountingInconsistency));
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm.destroy(&mut pmm, &mut mem, as_h),
-            Err(VmmError::PmmError(PmmError::AccountingInconsistency))
+            vmm.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         assert_eq!(
             vmm.slot_state_and_unresolved_counts(slot_idx),
@@ -1052,9 +1064,13 @@ fn vmm_destroy_preserves_unresolved_pt_and_root_handles() {
         let root_frame = as_h.root_phys().start() / PAGE_SIZE;
         pmm2.inject_overlapping_free_extent_for_test(root_frame, 1);
 
+        let (destroy_error, unresolved_handle) =
+            vmm2.destroy(&mut pmm2, &mut mem2, as_h).unwrap_err();
+        assert_eq!(destroy_error, VmmError::PmmError(PmmError::AccountingInconsistency));
+        assert_eq!(unresolved_handle.slot_idx(), slot_idx);
         assert_eq!(
-            vmm2.destroy(&mut pmm2, &mut mem2, as_h),
-            Err(VmmError::PmmError(PmmError::AccountingInconsistency))
+            vmm2.space_state(&unresolved_handle),
+            Ok(AddressSpaceState::Quarantined)
         );
         assert_eq!(
             vmm2.slot_state_and_unresolved_counts(slot_idx),
