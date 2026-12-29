@@ -183,6 +183,9 @@ Every P0 invariant uses its stable identifier from AC-01–AC-08. Test names sho
 - The sole exception is work that, if implemented incorrectly, could credibly cause physical hardware damage. If that exception becomes relevant, explain the concrete hardware-risk rationale before creating an isolated development path.
 - Keep `main` untouched as the stable repository baseline.
 - Each WP remains a reviewable unit with a narrow, documented change set; review boundaries do not require separate Git branches.
+- Review the complete parent-to-head diff for every WP, not only the files named in its task summary. Independently audit a complete critical execution path when the WP touches a security boundary.
+- Keep changes small. Do not run concurrent agents against the same sensitive code, contract, test, or CI surface; use one integration owner and disjoint assignments only.
+- Changes to tests, CI workflows, and frozen contracts require explicit owner approval. No agent may infer approval from a general implementation task.
 - Cross-contract changes require architecture review recorded under `Documentation/architecture/` before implementation.
 - No change may redefine frozen semantics without reopening the relevant contract through the FREEZE-01 change process.
 - Validate the current `dev` state before editing and preserve unrelated concurrent work.

@@ -37,7 +37,7 @@ This work does not declare the experimental Userspace ABI stable. Versioning and
 
 Refactor the current initialization orchestration into clear, bounded modules with explicit ordering, readiness, and failure behavior. Keep the binary entry point thin; subsystem initialization should not be hidden in one oversized entry module.
 
-Organize IPC and diagnostics around their actual responsibilities and ownership boundaries. Avoid circular dependencies and avoid creating a generic framework merely to reduce file size. The result should make initialization order, subsystem dependencies, and rollback/fail-closed behavior easier to inspect and test.
+Organize IPC and diagnostics around their actual responsibilities and ownership boundaries. Avoid circular dependencies and avoid creating a generic framework merely to reduce file size. The result should make initialization order, subsystem dependencies, and rollback/fail-closed behavior easier to inspect and test. Test-only orchestration and fixtures must be separated from `bin/kernel.rs`; the production Kernel entry binary must not become the home for host test harnesses or test-only runtime paths. Keep `user_runtime` in its appropriate runtime/library boundary rather than embedding its implementation or test scaffolding in the Kernel binary. Preserve production boot behavior and make host-only versus freestanding responsibilities explicit.
 
 Use Cargo features only where they represent real build capabilities:
 - the normal `kernel-image` build must retain the complete production path required by the accepted vertical slice;
@@ -59,7 +59,7 @@ Required outcomes:
 - run a deterministic, time-bounded fuzz smoke test in CI and retain a reproducible local command for longer campaigns;
 - keep architecture-specific privileged instructions, hardware MMIO, and unsupported freestanding paths outside Miri rather than pretending Miri validates them.
 
-Miri and fuzzing complement, but do not replace, unit tests, fault injection, QEMU/OVMF integration, static review, or hardware-specific reasoning. If a tool requires a separate toolchain, pin and isolate that toolchain without weakening the repository's primary Rust toolchain contract.
+Add property-based coverage for Capability validation/generation/rights invariants and bounded IPC state transitions, and bounded fuzz targets for their untrusted protocol/input boundaries where practical. Negative tests and measurable acceptance criteria must be specified before implementing each security-sensitive change, including malformed input, unsupported CPU features, privilege-boundary violations, and fail-closed behavior. Miri and fuzzing complement, but do not replace, unit tests, fault injection, QEMU/OVMF integration, static review, or hardware-specific reasoning. If a tool requires a separate toolchain, pin and isolate that toolchain without weakening the repository's primary Rust toolchain contract.
 
 ### 2.4 Documentation archive hygiene
 
@@ -92,7 +92,9 @@ Platform rules and limits:
 - Do not add PCI enumeration, MSI/MSI-X, interrupt remapping, DMA/IOMMU, HPET support, or general device-driver infrastructure as incidental dependencies.
 - Do not silently modify frozen contracts. If implementation requires a contract or ADR change, prepare and review that change before changing the implementation.
 
-The platform work must establish and test the interrupt/timer foundation before further scheduler or VMM feature expansion relies on it. It must not redesign the existing scheduler or memory manager.
+The platform work must establish and test the interrupt/timer foundation before further scheduler or VMM feature expansion relies on it. Hardware behavior and register semantics must be checked against the applicable Intel SDM and/or AMD APM revision, with exact document revisions and sections recorded for privileged control-register, CPUID, APIC, TSC, and interrupt behavior. It must not redesign the existing scheduler or memory manager.
+
+As a documentation-only readiness output, inventory assumptions that currently rely on single-core execution, prioritizing lock implementations, interrupt/preemption masking, `static mut` and other unsynchronized global state, per-CPU state assumptions, and publication/teardown paths. This inventory does not authorize AP startup, SMP implementation, or claims of SMP safety.
 
 ## 3. Integration constraints and dependencies
 
@@ -132,6 +134,8 @@ Malformed or unsupported ACPI data must not be trusted. The APIC path must remai
 
 If one item proves technically inseparable from a later platform dependency, first try to keep it within this same integrated WP-14 by narrowing its implementation to the minimum safe contract. Do not create child packages or silently move work into a new WP. If completion genuinely requires work beyond WP-14's bounded objective, record the exact blocker and proposed follow-up; any new WP requires explicit owner review and authorization. The preferred outcome remains completion of all five scope areas inside WP-14.
 
+SMEP/SMAP enablement is explicitly deferred from this WP's current implementation scope. Before any later enablement, CPU support and architectural prerequisites must be verified; the Kernel entry path must establish the required AC-flag invariant; user-copy operations must use narrowly scoped, balanced `stac`/`clac` windows with safe cleanup on every exit; and negative tests must prove unauthorized user-memory access is denied. Until a separately reviewed design and implementation authorization exists, Ferrum must not claim SMEP/SMAP protection. This deferral does not waive existing user-copy fault-containment requirements.
+
 ## 7. Review and execution guardrails
 
 - This document is a proposal, not implementation authorization.
@@ -150,4 +154,12 @@ The final WP-14 report must include:
 - unsafe lint, Miri, and fuzz CI results and the exact supported test scope;
 - archive/navigation and documentation-link validation;
 - ACPI/MADT parser tests, APIC routing/EOI tests, timer calibration and monotonicity tests, fallback tests, and QEMU/OVMF serial evidence;
-- explicit limitations, unresolved risks, and any proposed follow-up requiring owner authorization.
+- explicit limitations, unresolved risks, the single-core assumption inventory, and any proposed follow-up requiring owner authorization.
+
+## 9. Cross-cutting review and agent guardrails
+
+- Before implementation, define negative tests and objective acceptance criteria for each security-sensitive path; do not defer the definition of safe failure until after code exists.
+- Review the complete Work Package diff, not only the files expected by the task description. Include generated files, build scripts, feature flags, CI configuration, documentation references, and the complete parent-to-head change set.
+- Independently audit at least one complete critical execution path per relevant WP (for example, syscall entry through user-copy/dispatch and return to userspace), even when that path is not the latest edited area.
+- Keep changes small and reviewable. Do not assign two agents to concurrent edits or reviews of the same sensitive subsystem, contract, test harness, or CI workflow. Parallel work is permitted only across demonstrably disjoint areas with a clear integration owner.
+- Changes to tests, CI workflows, or frozen contracts require explicit owner approval. Existing authorization to modify this WP's documentation does not authorize implementation or changes to those protected areas.

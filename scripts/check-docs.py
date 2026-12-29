@@ -33,4 +33,20 @@ if failures:
     print("\n".join(failures), file=sys.stderr)
     raise SystemExit(1)
 
-print("Documentation links: OK")
+# Keep the user-facing project status aligned with the authoritative WP-13 closure.
+readme = (ROOT / "README.md").read_text(encoding="utf-8")
+wp13 = (ROOT / "Documentation/changes/WP-13.md").read_text(encoding="utf-8")
+required_status = (
+    "WP-13 (CPU Capability Enablement) is implemented, owner-accepted, "
+    "and formally closed on 2026-12-29"
+)
+if required_status not in readme:
+    failures.append("README.md: WP-13 status does not match the accepted closure state")
+if "OWNER-ACCEPTED" not in wp13 or "FORMALLY CLOSED" not in wp13:
+    failures.append("Documentation/changes/WP-13.md: authoritative closure markers are missing")
+
+if failures:
+    print("\n".join(failures), file=sys.stderr)
+    raise SystemExit(1)
+
+print("Documentation links and canonical WP-13 status: OK")
