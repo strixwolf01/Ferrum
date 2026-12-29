@@ -1,6 +1,6 @@
 # AC-06 — Boot, Platform, Interrupts and Scheduler
 
-**Status:** Frozen for the first vertical-slice scope by FREEZE-01. CPU feature matrix, timer selection, and policy parameters remain open.  
+**Status:** Frozen for the first vertical-slice scope by FREEZE-01, including the owner-approved WP-13 CPU/FP/SIMD safety addenda. The exact minimum CPU feature matrix, timer selection, and unrelated policy parameters remain open.  
 **Architecture:** ADR-10, ADR-12, ADR-14, ADR-22, ADR-23, ADR-25, ADR-26, ADR-27.  
 **Owners:** Boot Interface, Architecture Layer, Platform Layer, Interrupt Core, HAL, Scheduler.
 
@@ -58,6 +58,8 @@ The first target is x86_64 under QEMU/OVMF. The precise minimum CPU feature matr
 
 SMP compatibility is preserved in design where inexpensive, but the first scheduler and core invariants are single-core. No broad cross-CPU locking framework is introduced before a demonstrated need.
 
+CPU capability readiness is governed by five independent gates: compiler permission, hardware CPUID support, verified CR0/CR4/XCR0/MXCSR configuration, per-CPU readiness publication, and per-Thread state ownership. No feature-dependent instruction may execute before all applicable gates are satisfied. The generic soft-float Kernel baseline remains the fallback; global SIMD enablement and `target-cpu=native` are prohibited. Runtime dispatch remains at Baseline until readiness is complete. If the selected mode is `SaveMode::None`, `CR0.TS=1` remains the denial gate and normal Ring 3 Process/Thread admission is denied.
+
 ## 6. Interrupt safety
 
 Hard interrupt handlers are bounded and non-blocking. They acknowledge/record the event, perform only work safe at interrupt level, and defer complex processing to an appropriate execution context.
@@ -70,6 +72,8 @@ Hard interrupt paths MUST NOT:
 - assume a user Domain remains alive.
 
 Interrupt storms require a bounded mitigation path, such as masking/throttling or disabling the affected source under its owner’s policy. The exact mechanism is platform-specific.
+
+Kernel `#NM` is a fatal Kernel invariant violation; it is not used for lazy FP/SIMD switching. HardIRQ, NMI (`IST2`), double fault (`IST1`), machine check (`IST3`), and panic/fatal paths MUST NOT assume FP/SIMD availability and remain safe on the generic baseline. Any permitted Kernel-side FP/SIMD operation MUST use the non-reentrant, non-blocking `KernelFpuGuard`; the guard enforces the required interrupt/preemption state and preserves the caller’s prior IF state.
 
 ### 6.1 Synchronization and interrupt/preemption discipline
 
@@ -100,6 +104,8 @@ The first scheduler is single-core and preemptive. It provides:
 Priority classes and fairness are introduced incrementally. Priority inheritance is added only when a concrete blocking/resource scenario requires it and its transitive behavior is testable. Deadline scheduling and advanced CPU affinity are deferred until workload evidence justifies them. SMP follows stabilization of memory, interrupt, scheduler, and lifecycle contracts.
 
 The Scheduler does not own Thread lifecycle, resource authority, wait conditions, or service policy. Subsystems make Threads runnable/blocked through defined scheduler interfaces.
+
+Every context switch involving a Thread with FP/SIMD state MUST eagerly save the outgoing state and restore the incoming state through the shared architecture helper before the GPR-only context-switch boundary. Switching to a Kernel-only/idle context restores deterministic clean state. The FP/GPR switch sequence runs with IF=0, without allocation, blocking, or lock acquisition; blocking transitions disable interrupts before publishing a Thread as Blocked.
 
 ## 9. Early console and diagnostics
 
