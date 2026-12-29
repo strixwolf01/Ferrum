@@ -1,14 +1,14 @@
 # WP-13 — CPU Capability Enablement Design
 
 **Work package:** `WP-13 — CPU Capability Enablement, FP/SIMD State Management, and Runtime Dispatch`
-**Status:** `IMPLEMENTED — AWAITING INDEPENDENT REVIEW AND OWNER ACCEPTANCE`
+**Status:** `IMPLEMENTED — AWAITING OWNER ACCEPTANCE`
 **Date:** `2026-12-22`
 **Implementation baseline:** `b38b22419e94f2c1b1c73f7030430314dc9f8f12` (branch `dev`; `main` unchanged at `d32d2feeafd7b194daceb6570b844ddf8a556ead`)
 **Prior design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (compiler-policy baseline `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f`, CI run `50789045269`; WP-11 deferred follow-ups added at `41f0d0720f3ec2db045cd32f813f87a23f9924d6`)
 **Package shape:** One integrated work package with one independent review and one owner acceptance gate (no sub-WPs or split tracks).
 **Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **WP-13 implementation & contract-status notice:** The WP-13 implementation is recorded in [Section 18](#18-implementation-evidence-verification-and-od-1od-3-decision-brief) and awaits independent review and owner acceptance. The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. Proposed `ADR-43`, proposed `AC-06`/`AC-07` addenda, and `OD-1`–`OD-3` (including provisional `MAX_SUPPORTED_XSAVE_SIZE = 4096`) remain **unaccepted / owner-reserved**. Neither WP-14–WP-20 nor the deferred WP-11 follow-ups in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13) were implemented.
+> **WP-13 implementation & contract-status notice:** The WP-13 implementation is recorded in [Section 18](#18-implementation-evidence-verification-and-od-1od-3-decision-brief) and awaits independent review and owner acceptance. The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. `ADR-43` is accepted; the scoped `AC-06`/`AC-07` addenda are authorized and incorporated into the contracts and `FREEZE-01`; `OD-1`–`OD-3` are resolved, including the owner-approved `MAX_SUPPORTED_XSAVE_SIZE = 4096`. WP-13 itself remains awaiting explicit owner acceptance. Neither WP-14–WP-20 nor the deferred WP-11 follow-ups in [Section 14](#14-deferred-cross-cutting-follow-ups-tracked-alongside-wp-13) were implemented.
 
 ---
 
@@ -549,39 +549,38 @@ Empirical results from QMP `query-cpu-model-expansion` (`type: "static"` and `"f
 
 ---
 
-## 12. Proposed contract deltas (`AC-06`, `AC-07`) and proposed `ADR-43`
+## 12. Owner-approved contract deltas (`AC-06`, `AC-07`) and accepted `ADR-43`
 
-> **PROPOSED — NOT ACCEPTED.** No frozen contract (`AC-06`, `AC-07`, `FREEZE-01`) or accepted ADR (`ADR-01`–`ADR-42`) has been modified. Per `FREEZE-01` §6, reopening a frozen contract requires owner acceptance when an architectural fact, security obligation, or required feature warrants it.
+> **OWNER APPROVED — APPLIED (2026-12-29).** The project owner accepted ADR-43, authorized the scoped AC-06/AC-07 addenda, and fixed the XSAVE cap at 4096 bytes. The affected clauses were incorporated into AC-06, AC-07, and the bounded FREEZE-01 amendment; unrelated frozen semantics remain unchanged.
 
-### 12.1 Proposed `AC-06` deltas (`06-boot-platform-scheduler.md`)
+### 12.1 Accepted `AC-06` addenda (`06-boot-platform-scheduler.md`)
 
-- **Classification:** *Proposed for later owner review; approval deferred to implementation planning* (`AC-06` currently leaves the CPU feature matrix explicitly open). No contract change or owner decision is requested during this design-only stage.
-- **Proposed additions:**
+- **Classification:** *Accepted by owner on 2026-12-29 and applied.*
+- **Accepted clauses:**
   1. **§5 (CPU feature policy):** State that compiler permission, hardware `CPUID` support, `CR0`/`CR4`/`XCR0`/`MXCSR` initialization, per-CPU publication, and per-Thread state ownership are five distinct gates; optional features fall back to the generic soft-float `Baseline`; `target-cpu=native` is forbidden; before dispatch publication, every path remains on `Baseline`.
   2. **§6 (Interrupt safety):** Explicitly classify `#NM` (7) in Kernel context as fatal (no lazy switching); HardIRQ, NMI (`IST2`), `#DF` (`IST1`), `#MC` (`IST3`), and panic/fatal handlers never assume FP/SIMD availability; scoped Kernel FP use requires non-reentrant, preemption-disabled `KernelFpuGuard` forbidding blocking and nesting.
   3. **§8 (Scheduler contract):** Record eager FP/SIMD save/restore as an obligation of every switch involving a Thread with an FP/SIMD state buffer (and clean-init restore when switching to a Kernel-only Thread), preserving `IF=0` / lock-free switch invariants (`SCHED-001`, `SCHED-002`).
 - **Remains implementation-level / future-compatible:** Exact Rust wrapper API/symbol names and their `asm!` instruction sequences, future SMP intersection mechanics, and `XSAVEC`/`XSAVES`/`AVX-512` opt-in.
 
-### 12.2 Proposed `AC-07` deltas (`07-userspace-abi-security.md`)
+### 12.2 Accepted `AC-07` addenda (`07-userspace-abi-security.md`)
 
-- **Classification:** *Proposed for later owner review; approval deferred to implementation planning* (`AC-07` §5 `ABI layering` is partially frozen: only its subsections `Syscall entry and return constraints` and `Fault-contained user-memory access` are frozen per `FREEZE-01` §2; other sections are proposed). No contract change or owner decision is requested during this design-only stage.
-- **Proposed additions:**
+- **Classification:** *Accepted by owner on 2026-12-29 and applied as a scoped amendment to FREEZE-01.*
+- **Accepted clauses:**
   1. **§5 (`Syscall entry and return constraints` — proposed addendum):** Ring 3 Threads on FP/SIMD-capable CPUs own x87/SSE/AVX (within OS-enabled `XCR0`) across `SYSCALL`/`SYSRETQ`/`IRETQ`; soft-float Kernel stubs do not clobber them; any future Kernel-side FP operation must save/restore the calling Thread's state via `KernelFpuGuard`. Initial Ring 3 entry stack obeys System V AMD64 alignment (`RSP % 16 == 8` at `_start` entry).
   2. **§6 (Runtime / Thread bootstrap — proposed):** New Userspace Threads start with deterministic clean FP/SIMD state (`FCW=0x037F`, `MXCSR=0x1F80 & MXCSR_MASK`, zeroed vector registers; AMD `FIP`/`FDP`/`FOP` mitigation applied).
   3. **§8/§9 (Fault reporting — proposed):** Ring 3 `#MF`, `#XM`, `#UD`, and `#NM` faults route to bounded `TerminateUser` fault containment with metadata-only diagnostics (`SEC-002`), triggering full Process/Domain teardown.
 - **Remains future-compatible:** Userspace signal/exception delivery for recoverable `#XM`/`#MF` (if ever added), `PT_TLS` / `FS_BASE`, and ABI stabilization (`ABI-002`).
 
-### 12.3 Proposed `ADR-43` content (next free number after accepted `ADR-01`–`ADR-42`)
+### 12.3 Accepted `ADR-43` — Soft-float Kernel Baseline, Rust Inline-Assembly Dispatch, Eager FP/SIMD Switching, and Bounded XSAVE Sizing
 
-> **Proposed title:** `ADR-43 — Soft-float Kernel Baseline, Rust Inline-Assembly Dispatch, Eager FP/SIMD Switching, and Bounded XSAVE Sizing`
-> **Status:** `PROPOSED — NOT ACCEPTED` (NOT added to `DECISIONS.md`)
+> **Status:** `ACCEPTED BY OWNER (2026-12-29)`; registered in `DECISIONS.md` and `ADR-43-soft-float-kernel-fpu-simd.md`.
 
 1. **Context:** On pinned `rustc 1.100.1` / `LLVM 23.1.5` targeting `x86_64-unknown-none`, `#[target_feature(enable = "sse*"/"avx*")]` is blocked by `#[deny(x86_softfloat_sse)]` (`rust-lang/rust#117938`), `x87` is unstable (`#150261`), `mmx` is LLVM codegen-only (`#162235`), and global SIMD flags would taint early-boot, interrupt, NMI, and panic paths.
-2. **Decision (proposed):**
+2. **Decision (accepted):**
    - Keep the core `ferrum-kernel` crate compiled on the generic soft-float `x86_64-unknown-none` baseline (`no-redzone`, static relocation, kernel code model, no `target-cpu=native`).
    - Keep optimized SIMD Kernel routines in Rust-owned wrappers with explicit `core::arch::asm!` blocks and integer/pointer-only APIs, behind a one-time `AtomicPtr::store(..., Ordering::Release)` / `load(Ordering::Acquire)` immutable runtime dispatch table defaulting to `&BASELINE_DISPATCH_TABLE`. Keep `ferrum_context_switch` GPR-only; call the shared Rust `switch_fpu_state` helper before entering it. Do not add a standalone `.S` or C unit without new evidence and owner authorization.
    - Adopt **eager** per-Thread FP/SIMD context switching using `XSAVEOPT64` → `XSAVE64` → `FXSAVE64` → `None`, with clean-init state restoration for Kernel-only transitions, strict `VZEROUPPER` placement (never after `XRSTOR64` / syscall return), and AMD `XSaveErPtr` (`CPUID.80000008H:EBX[2]`)-gated `FIP`/`FDP`/`FOP` leak mitigation.
-   - Enforce dynamic `CPUID.(0x0D, 0):EBX` sizing with a bounded page-aligned cap (`4096` B recommended) and non-reentrant, preemption-disabled `KernelFpuGuard` for any Kernel-side FP/SIMD routine.
+   - Enforce dynamic `CPUID.(0x0D, 0):EBX` sizing with a bounded page-aligned cap of `4096` B (owner-approved final limit) and non-reentrant, preemption-disabled `KernelFpuGuard` for any Kernel-side FP/SIMD routine.
    - Enforce artifact-level ELF disassembly auditing for MMX/FP/SIMD across Debug, Release, and Userspace ELFs.
 3. **Consequences:** Preserves early-boot/NMI/`#DF`/panic safety and LazyFP resistance; incurs one-page (4 KiB) per FP-owning User Thread and a small eager save/restore cost (minimized by `XSAVEOPT`); avoids C toolchain dependencies; keeps `AVX-512` future-compatible without committing to it now. Revisit `#[target_feature]` only after a future Rust/LLVM release resolves `#117938`.
 
@@ -613,7 +612,7 @@ Empirical results from QMP `query-cpu-model-expansion` (`type: "static"` and `"f
 - **Syscall return register contents:** Safe only while Kernel stays soft-float and eager switch isolates Threads. If a `KernelFpuGuard` routine runs inside a syscall, `Drop` **must** restore the calling Thread's saved state (or clean-init template).
 - **QEMU TCG vs. physical hardware:** Functional emulation only; microarchitectural side channels (MDS/TAA/Zenbleed-class), exact `#MC` timing, and physical silicon errata require future bare-metal testing.
 
-### 13.3 Implementation sequencing (only after separate owner authorization)
+### 13.3 Original implementation sequencing (completed under OD-4 authorization)
 
 1. **Pre-enablement hardening (prerequisites):** Fix `process_loader.rs:536` `RSP % 16 == 8` alignment (**D1**); add `avx512f` to `kernel.rs` & `check-rust-target.py` (**D2**); add Release ELF check to CI (**D3**); validate `ferrum-rt` build flags (**D4**); ensure `TerminateUser` runs full Process/Domain teardown (**D5**); add captured FP-state handles to `SwitchPlan` and invoke the shared Rust `switch_fpu_state` helper from both User-Thread and Kernel-only switch callers before the GPR-only context-switch boundary (**D6**); fill `cpu.rs` unit-test gaps (`PAE`, `MSR`, `CX8`, `PCIDE`, `SMAP`, `PagingNotActive`); add the central `SaveMode::None` admission gate and skip production diagnostic-service launch when FP state support is unavailable (**D8**); replace the historical AMD `FILD` workaround with the common `FNINIT`-before-restore helper and audit every restore site (**D9**).
 2. **Artifact audit tooling:** Implement and enable `scripts/check-kernel-no-mmx.py` on Debug, Release, and `ferrum-rt` ELFs while keeping the crate-root guard intact.
@@ -702,9 +701,9 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 
 ---
 
-## 18. Implementation evidence, verification, and `OD-1`–`OD-3` decision brief
+## 18. Implementation evidence, verification, and owner decision record
 
-> **Status:** `IMPLEMENTED — AWAITING INDEPENDENT REVIEW AND OWNER ACCEPTANCE`. Implementation authorization (`OD-4`) was granted by the owner's WP-13 implementation mission; `OD-1` (`ADR-43`), `OD-2` (`AC-06`/`AC-07` addenda), and `OD-3` (`MAX_SUPPORTED_XSAVE_SIZE`) remain **owner-reserved and unaccepted**.
+> **Status:** `IMPLEMENTED — AWAITING OWNER ACCEPTANCE`. OD-1 (`ADR-43`) and OD-2 (scoped AC-06/AC-07 addenda) were accepted on 2026-12-29 and applied; OD-3 fixed `MAX_SUPPORTED_XSAVE_SIZE` at 4096 bytes. OD-4 implementation authorization was granted by the owner's WP-13 implementation mission. WP-13 itself has not yet been accepted.
 
 ### 18.1 Rust-first implementation summary (zero non-Rust exception)
 
@@ -766,12 +765,12 @@ These are independent VMM/PMM resource-ownership hardening tasks. They should be
 - **Intentional `SYS_PROC_EXIT` vs `TerminateUser` teardown timing:** `test-wp13-fpu` verifies `D5` full teardown (`ProcessState::Exited`, `domains_reclaimed == true`) on `TerminateUser`. `SYS_PROC_EXIT` invokes `terminate_user_process` while `caller.thread` is still `Running` (leaving `ProcessState::Exiting` during the syscall body) so WP-11 `diag-service`'s final `DIAG_OP_SHUTDOWN` response queued on `pair.ep_a` is not destroyed by `close_endpoint` before the Kernel receives it on `pair.ep_b`.
 - **Unrelated pre-existing findings observed during repository-wide audit (out of WP-13 scope):** `crates/ferrum-kernel/src/sync/rank.rs:10` unused `core::cell::UnsafeCell` import in release (non-debug-assertions) builds; `scripts/build-kernel.sh` stale WP-00 note; `Documentation/architecture/docs/CONTRACTS/README.md:27` literal `\n` sequence; legacy `VmmManager::destroy()` wrapper discarding error handle (tracked in §14.1).
 
-### 18.5 Consolidated `OD-1`–`OD-3` owner decision briefs (unaccepted)
+### 18.5 Consolidated `OD-1`–`OD-3` owner decision record (accepted)
 
-Each decision below remains explicitly reserved for the project owner; none has been approved or applied to frozen contracts.
+| # | Owner decision | Accepted outcome | Applied record |
+|---|---|---|---|
+| **OD-1** | ADR-43 architecture | **Accepted (2026-12-29).** Generic soft-float Kernel baseline, Rust-owned `core::arch::asm!` wrappers, immutable baseline-first runtime dispatch, eager per-Thread state switching, guarded Kernel FP/SIMD use, and artifact-level instruction auditing. | Registered in `DECISIONS.md` and [ADR-43](docs/ADR-43-soft-float-kernel-fpu-simd.md). |
+| **OD-2** | AC-06 / AC-07 addenda | **Accepted (2026-12-29).** The scoped CPU readiness, interrupt/FP safety, eager switch, Ring 3 state/stack ABI, deterministic initial state, and fault-containment clauses are incorporated into AC-06, AC-07, and the bounded FREEZE-01 amendment. | `06-boot-platform-scheduler.md`, `07-userspace-abi-security.md`, and `FREEZE-01-kernel-core.md`. |
+| **OD-3** | `MAX_SUPPORTED_XSAVE_SIZE` | **4096 bytes accepted (2026-12-29).** One PMM page per FP-owning Thread under the current allocator contract; bounded at 128 KiB for 32 Threads. | Existing implementation constant in `crates/ferrum-kernel/src/arch/x86_64/fpu.rs` verified as `4096`; no code change was necessary. |
 
-| # | Decision required | Options | Trade-offs / security / performance / memory / compatibility | Recommended option & evidence | Conditional items |
-|---|---|---|---|---|---|
-| **OD-1** | Acceptance of proposed `ADR-43` (soft-float Kernel baseline, Rust `asm!` wrappers, eager switching, bounded `XSAVE` sizing) | (a) Accept `ADR-43`; (b) Keep provisional/revise; (c) Request standalone `.S`/C boundary | (a) Preserves early-boot/NMI/`#DF`/panic safety, eliminates LazyFP class by design, avoids C toolchain/LTO hazards, uses 1 x 4 KiB frame per FP-owning User Thread and eager `XSAVEOPT` fast path; (c) adds non-Rust maintenance/ABI/LTO risk with no demonstrated need on `rustc 1.100.1` | **Recommend (a) Accept `ADR-43`**: all 10 `asm!` wrappers compile cleanly, pass Debug/Release ThinLTO and `check-kernel-no-mmx.py` (6/6 ELFs, 0 leaks), pass full TCG matrix + KVM `#XM` | Moving `ADR-43` from proposed into `DECISIONS.md` and closing OD-1 |
-| **OD-2** | Authorization of proposed `AC-06` and `AC-07` addenda (5-gate CPU policy, `#NM` fatal in Kernel, eager switch obligation, `RSP % 16 == 8` Ring 3 entry, masked FP defaults + `TerminateUser`) | (a) Authorize addenda as drafted in §12.1–§12.2; (b) Defer/amend wording; (c) Reject addenda | (a) Aligns frozen contracts with implemented security/ABI guarantees (`D1`, `D5`, `D6`, `D8`, `D9`) and closes ambiguity on `SaveMode::None`; (b)/(c) leaves contract text lagging behind tested behavior | **Recommend (a) Authorize after owner review**: `D1`–`D9`, host tests (`155/155`), TCG matrix, and KVM `#XM` (`vec=19`) validate every clause; zero frozen files have been modified | Applying addenda to `06-boot-platform-scheduler.md`, `07-userspace-abi-security.md`, and `FREEZE-01` |
-| **OD-3** | Final `MAX_SUPPORTED_XSAVE_SIZE` cap | (a) `1024` B (AVX only); (b) `2048` B (sub-page); (c) `4096` B (`PAGE_SIZE`, 1 PMM frame); (d) Unbounded | (a)/(b) introduce sub-page slab/packing complexity with zero memory saved under 4 KiB PMM frame granularity; (c) gives worst-case `128 KiB` for `MAX_THREADS=32` (4 KiB x 32), 64 B alignment, and AVX-512 headroom; (d) violates bounded-resource invariants (`RES-001`) | **Recommend (c) `4096` B**: `Haswell`, `EPYC`, and `Intel Core Ultra 7 155H` report `832` B (`XCR0=7`); PMM allocates 4 KiB frames regardless, so `4096` B is exact and simple | Locking or changing the single constant in `fpu.rs` and contract limits |
+These decisions close OD-1 through OD-3 only. They do **not** constitute WP-13 acceptance. The implementation remains awaiting the project owner's explicit WP-13 acceptance after this decision-record commit and its validation.
