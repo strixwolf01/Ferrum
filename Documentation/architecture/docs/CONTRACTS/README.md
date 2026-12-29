@@ -1,8 +1,8 @@
 # Ferrum Kernel — Architecture Contract Baseline
 
 **Status:** Proposed technical contract baseline; not an implementation specification and not an ABI freeze.  
-**Architecture baseline:** ADR-01–ADR-42 accepted, subject to each decision's stated scope.  
-**Source decisions:** `../DECISIONS.md`, `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
+**Architecture baseline:** ADR-01–ADR-43 accepted, subject to each decision's stated scope.  
+**Source decisions:** `../DECISIONS.md`, [ADR-43](../ADR-43-soft-float-kernel-fpu-simd.md), `../REVIEW-02.md`, `../REVIEW-06.md`, and `../../archive/Answers/NEXT-QUESTIONS-ANSWERS.md`.
 
 ## Freeze decision
 
