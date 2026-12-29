@@ -1,7 +1,7 @@
 # Ferrum Kernel — Architecture Decision Register
 
 **Status:** Working register. Do not renumber decisions.  
-**Accepted:** ADR-01–ADR-42.  
+**Accepted:** ADR-01–ADR-43.  
 **Proposed, not accepted:** None in this register.
 
 ## Accepted decisions
@@ -141,6 +141,11 @@
 
 ### ADR-42 — Hardware-proven DMA Isolation Boundary
 **Accepted.** The DMA isolation boundary is the smallest requester/resource unit that the actual platform can demonstrably isolate. An IOMMU isolation group or equivalent requester group is the default minimum boundary unless a platform contract and evidence prove a narrower one. Untrusted DMA is denied absent verified IOMMU or equivalent containment. DMA grants bind current device identity/generation, isolation context, buffers/ranges, direction, and lifetime; memory remains pinned until device stop/drain and required IOMMU/IOTLB completion. Reset scope is not presumed to equal function scope; unknown isolation or quiescence means quarantine, not reassignment. See [ADR-42](ADR-42-iommu-isolation-boundary.md).
+
+### [ADR-43 — Soft-float Kernel Baseline, Rust Inline-Assembly Dispatch, Eager FP/SIMD Switching, and Bounded XSAVE Sizing](ADR-43-soft-float-kernel-fpu-simd.md)
+**Accepted by owner (2026-12-29).** Keep the core `ferrum-kernel` crate on the generic soft-float `x86_64-unknown-none` baseline with `no-redzone`, static relocation, the kernel code model, and no `target-cpu=native` or global SIMD enablement. Optimized Kernel FP/SIMD operations remain in narrowly scoped Rust-owned `core::arch::asm!` wrappers with integer/pointer-only interfaces and immutable runtime dispatch published with Release/Acquire ordering; the dispatch defaults to the baseline. Keep `ferrum_context_switch` GPR-only and perform eager per-Thread FP/SIMD save/restore through the shared Rust switch helper before the GPR context switch. Select the strongest verified state mechanism in order `XSAVEOPT64` → `XSAVE64` → `FXSAVE64` → `None`; use deterministic clean state for Kernel-only transitions and the AMD `XSAVEERPTR`-gated x87 pointer mitigation. Bound the maximum XSAVE state area to **4096 bytes**. Kernel-side FP/SIMD use is permitted only through a non-reentrant, non-blocking `KernelFpuGuard` that enforces the required interrupt/preemption invariants. Debug, Release, and Userspace executable artifacts require instruction-level auditing. No standalone C or `.S` implementation is justified by the validated Rust toolchain.
+
+**Rationale and consequences.** This preserves the soft-float safety of early boot, interrupt, NMI, double-fault, machine-check, and panic paths; avoids LazyFP-style lazy acquisition; keeps the toolchain and ABI boundary Rust-first; and bounds per-Thread state allocation to one 4 KiB PMM frame. The decision does not enable AVX-512 execution, SMP, or a public ABI commitment. Those remain subject to their own readiness and review requirements.
 
 ## Open design questions — pending detailed contracts
 
