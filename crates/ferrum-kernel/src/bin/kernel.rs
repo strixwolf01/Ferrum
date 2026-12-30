@@ -1297,9 +1297,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                         let Some(ioapic_entry) = madt.ioapics[idx] else {
                             emit_fatal_and_halt(EVENT_STAGE, b"missing MADT I/O APIC entry");
                         };
-                    ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
-                    let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
-                    // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
+                        ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
+                        let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
+                        // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
                         Some(IoApic::new(
                             unsafe { X86Mmio32::new(ioapic_va as usize) },
                             ioapic_entry.gsi_base,

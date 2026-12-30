@@ -159,10 +159,7 @@ impl<M: Mmio32> IoApic<M> {
                 // Best-effort fail-closed recovery: retain the just-observed fields but force
                 // the route masked before reporting the failed unmask publication.
                 self.write_reg(base, readback as u32 | RTE_MASK as u32);
-                let remasked = self.read_reg(base);
-                if (remasked & RTE_MASK as u32) == 0 {
-                    return Err(IoApicError::ReadbackFailed);
-                }
+                let _ = self.read_reg(base);
                 return Err(IoApicError::ReadbackFailed);
             }
         }
