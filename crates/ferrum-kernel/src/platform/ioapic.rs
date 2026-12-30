@@ -141,13 +141,30 @@ impl<M: Mmio32> IoApic<M> {
             return Err(IoApicError::ReadbackFailed);
         }
 
-        self.write_reg(base, rte as u32);
-
-        let readback = self.read_rte(idx);
+        // Publish and verify the complete route while masked. Only after every field matches
+        // may the mask bit be cleared as a separate final operation.
+        let masked_rte = rte | RTE_MASK;
+        self.write_reg(base, masked_rte as u32);
+        let masked_readback = self.read_rte(idx);
         let verify_mask =
             RTE_MASK | RTE_POLARITY_LOW | RTE_TRIGGER_LEVEL | RTE_VECTOR_MASK | RTE_DESTINATION_MASK;
-        if (readback & verify_mask) != (rte & verify_mask) {
+        if (masked_readback & verify_mask) != (masked_rte & verify_mask) {
             return Err(IoApicError::ReadbackFailed);
+        }
+
+        if unmask {
+            self.write_reg(base, rte as u32);
+            let readback = self.read_rte(idx);
+            if (readback & verify_mask) != (rte & verify_mask) {
+                // Best-effort fail-closed recovery: retain the just-observed fields but force
+                // the route masked before reporting the failed unmask publication.
+                self.write_reg(base, readback as u32 | RTE_MASK as u32);
+                let remasked = self.read_reg(base);
+                if (remasked & RTE_MASK as u32) == 0 {
+                    return Err(IoApicError::ReadbackFailed);
+                }
+                return Err(IoApicError::ReadbackFailed);
+            }
         }
         Ok(())
     }
@@ -311,6 +328,19 @@ mod tests {
         assert_eq!(ioapic.init_and_mask_all(), Ok(24));
         let target = IOAPIC_REG_REDTBL_BASE + 1;
         ioapic.mmio.ignore_writes_to(target);
+
+        assert_eq!(
+            ioapic.configure_gsi(2, 0x31, 0x17, Polarity::ActiveHigh, TriggerMode::Edge, true),
+            Err(IoApicError::ReadbackFailed)
+        );
+        assert_eq!(ioapic.is_masked(2), Ok(true));
+    }
+
+    #[test]
+    fn ioapic_low_dword_publish_failure_does_not_unmask_route() {
+        let mut ioapic = IoApic::new(MockIoApic::new(23), 0);
+        assert_eq!(ioapic.init_and_mask_all(), Ok(24));
+        ioapic.mmio.ignore_writes_to(IOAPIC_REG_REDTBL_BASE + 4);
 
         assert_eq!(
             ioapic.configure_gsi(2, 0x31, 0x17, Polarity::ActiveHigh, TriggerMode::Edge, true),
