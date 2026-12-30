@@ -518,7 +518,7 @@ mod tests {
             }),
             Some(super::super::acpi::LapicEntry {
                 acpi_processor_uid: 8,
-                apic_id: 0x2A,
+                apic_id: 0x2B,
                 flags: 1,
             }),
         ];
