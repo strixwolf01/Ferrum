@@ -35,19 +35,19 @@ pub const fn build_runtime_gdt(boot_gdt: [u64; GDT_ENTRY_COUNT]) -> [u64; RUNTIM
     ]
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 #[repr(C, packed)]
 struct Gdtr {
     limit: u16,
     base: u64,
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 static mut RUNTIME_GDT: [u64; RUNTIME_GDT_ENTRY_COUNT] = [0; RUNTIME_GDT_ENTRY_COUNT];
 
 /// Promotes the active GDT from the 9-entry boot `_kernel_gdt` to the 12-entry
 /// `RUNTIME_GDT` containing Ring 3 selectors `0x53` (data/SS) and `0x5B` (code/CS).
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn install_runtime_gdt() -> Result<(), &'static str> {
     unsafe extern "C" {
         static _kernel_gdt: [u64; GDT_ENTRY_COUNT];
@@ -71,7 +71,7 @@ pub fn install_runtime_gdt() -> Result<(), &'static str> {
 }
 
 /// Updates `TSS.rsp0` for the currently executing Thread's Kernel stack.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn set_runtime_tss_rsp0(rsp0: u64) {
     unsafe extern "C" {
         static mut _kernel_tss: Tss64;
@@ -141,7 +141,7 @@ pub fn validate_tss(
 }
 
 /// Validates the Kernel-owned GDT and TSS populated by `entry.S`.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn validate_kernel_gdt_and_tss() -> Result<(), &'static str> {
     unsafe extern "C" {
         static _kernel_tss: Tss64;

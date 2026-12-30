@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ferrum-abi",
     "crates/ferrum-kernel",
     "crates/ferrum-rt",
 ]

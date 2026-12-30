@@ -505,9 +505,9 @@ pub(crate) fn adapt_limine_input_into(
         )?)?;
     }
 
-    // Firmware RSDP locator (rev <= 3: physical; rev >= 4: HHDM virtual).
+    // Firmware RSDP locator (Limine rev 3: physical; rev 0..=2 and rev >= 4: HHDM virtual).
     if let Some(rsdp_raw) = input.rsdp_addr {
-        let rsdp_phys = if input.protocol_revision <= 3 {
+        let rsdp_phys = if input.protocol_revision == 3 {
             rsdp_raw
         } else {
             hhdm_virt_to_phys(rsdp_raw, input.hhdm_offset)?

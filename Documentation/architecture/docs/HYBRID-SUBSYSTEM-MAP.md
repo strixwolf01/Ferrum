@@ -1,7 +1,7 @@
 # Ferrum Hybrid Architecture — Subsystem Responsibility Map
 
 **Status:** Architecture responsibility map; accepted boundaries plus explicitly marked open details.  
-**Normative inputs:** Accepted ADR-01–ADR-42 and the explicitly scoped frozen contracts.  
+**Normative inputs:** Accepted ADR-01–ADR-43 and the explicitly scoped frozen contracts.  
 **Decision effect:** Records the accepted responsibility decomposition, including ADR-32 and ADR-39–ADR-42. It does not authorize implementation or settle details explicitly left open.
 
 ## 1. How to read this map
@@ -39,7 +39,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Input | Input policy, device aggregation and event distribution | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Audio | Audio policy, mixing and application-facing interfaces | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Session / Application Runtime | User sessions, launch policy and application environment | Userspace | Future Userspace documentation | Deferred |
-| Diagnostic CLI | Restricted command interpreter for boot/Kernel inspection and repeatable tests | Placement and transport remain open; see [planned shell stage](../../diagnostics/BOOT-SHELL.md) | Diagnostics | Future stage after WP-13; not designed or implemented |
+| Diagnostic CLI | Restricted command interpreter for boot/Kernel inspection and repeatable tests | Placement and transport remain open; see [planned shell stage](../../diagnostics/BOOT-SHELL.md) | Diagnostics | Future stage (WP-15); not designed or implemented |
 
 ## 3. Cross-cutting boundary rules
 
@@ -79,7 +79,7 @@ The following remain open for narrower contracts or concrete consumers:
 6. **Trust implementation:** package formats, algorithms, key enrollment/rotation, update and recovery protocol, and platform-specific verified-boot evidence.
 7. **Public interfaces:** I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
 8. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
-9. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in POST-13-A; WP-13 and the shell stage are not authorized by this review.
+9. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in WP-15 (formerly POST-13-A); this review does not authorize WP-15 implementation.
 
 The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
 

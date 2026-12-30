@@ -2,4 +2,4 @@
 
 This directory will contain practical guidance for low-level Kernel development, debugging, fault injection, and invariant validation.
 
-The WP-00 baseline intentionally has no bootable Kernel, exception handlers, allocator, or device access. Do not treat the placeholder crate as an executable Kernel.
+See [CURRENT-STATUS.md](../CURRENT-STATUS.md) for implemented subsystems, [WP-14](../changes/WP-14.md) for the single-core/SMEP/SMAP readiness notes and unsafe-code audit summary, and [testing](../dev-tools/testing.md) for validation commands.

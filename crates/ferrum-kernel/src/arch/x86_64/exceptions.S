@@ -89,7 +89,7 @@ ISR_IRQ 0x2\lo
 
 .irp hi, 3,4,5,6,7,8,9,a,b,c,d,e,f
 .irp lo, 0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f
-ISR_NOERR 0x\hi\lo
+ISR_IRQ 0x\hi\lo
 .endr
 .endr
 

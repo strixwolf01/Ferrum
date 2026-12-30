@@ -710,20 +710,26 @@ impl FpuStateHandle {
         if save_mode == SaveMode::None {
             return Err((FpuError::SaveModeNone, backing));
         }
+        let Some(ext_bytes) = (backing.frame_count() as usize).checked_mul(4096) else {
+            return Err((FpuError::OversizedState, backing));
+        };
         let align = save_mode.required_align();
-        if byte_size < save_mode.min_state_size() || byte_size > buf.len() {
+        if byte_size < save_mode.min_state_size() || byte_size > buf.len() || buf.len() < ext_bytes
+        {
             return Err((FpuError::BufferTooSmall, backing));
         }
         if byte_size > MAX_SUPPORTED_XSAVE_SIZE {
             return Err((FpuError::OversizedState, backing));
         }
-        let virt_addr = buf.as_mut_ptr() as usize;
-        if !virt_addr.is_multiple_of(align) {
+        if !(buf.as_ptr() as usize).is_multiple_of(align) {
             return Err((FpuError::AlignmentError, backing));
         }
         if let Err(err) = init_clean_fpu_buffer(buf, save_mode, mxcsr_mask) {
             return Err((err, backing));
         }
+        // Capture `virt_addr` after `init_clean_fpu_buffer` completes so no mutable
+        // reborrow invalidates the stored pointer tag under Stacked Borrows / Miri.
+        let virt_addr = buf.as_mut_ptr() as usize;
         Ok(Self {
             backing,
             virt_addr,
@@ -1515,6 +1521,7 @@ pub unsafe fn switch_fpu_state(
     } else {
         // SAFETY: `CLEAN_INIT_TEMPLATE` is 64-byte aligned and initialized before `ready = FPU_STATE_READY`.
         let tpl = unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 };
+        // SAFETY: `validate_switch_args` verified IF=0 and `tpl` is immutable after init.
         unsafe {
             restore_fpu_state_common(save_mode, xcr0, needs_amd_clear, tpl);
         }
@@ -1558,6 +1565,7 @@ impl KernelFpuBackend for HardwareKernelFpuBackend {
     unsafe fn restore_clean(&mut self, snap: FpuReadySnapshot) {
         // SAFETY: CLEAN_INIT_TEMPLATE is immutable after init; IF=0 enforced by caller.
         let tpl = unsafe { core::ptr::addr_of!(CLEAN_INIT_TEMPLATE.0) as *const u8 };
+        // SAFETY: Caller guarantees IF=0, preemption disabled, and guard ownership.
         unsafe {
             restore_fpu_state_common(
                 snap.save_mode,

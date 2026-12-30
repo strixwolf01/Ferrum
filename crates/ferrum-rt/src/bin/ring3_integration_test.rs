@@ -13,16 +13,25 @@
 //!   to prove User-mode exception isolation with Kernel continuation.
 //! - `flags == 2`: Executes `SYS_PROC_EXIT(0)` to prove Process exit handoff back to Kernel.
 
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+compile_error!("ring3-integration-test must be built for x86_64-unknown-none");
+
 use core::panic::PanicInfo;
 
 use ferrum_rt::{
     ABI_VERSION_1, ERR_PERM_DENIED, ERR_UNKNOWN_SYSCALL, MAX_ABI_INLINE_PAYLOAD, SYS_ABI_INFO,
     SYS_DIAG_WRITE, UserAbiInfo, UserBootInfo, UserCompletionOutcome, UserCompletionToken,
-    UserIpcRecvRes, UserIpcSendReq, bump_alloc, sys_abi_info, sys_diag_write, sys_handle_close,
-    sys_ipc_cancel, sys_ipc_poll_completion, sys_ipc_recv, sys_ipc_send, sys_ipc_wait,
-    sys_proc_exit, sys_thread_exit, syscall0, syscall1, syscall4,
+    UserIpcRecvRes, UserIpcSendReq, WAIT_COND_COMPLETION, WAIT_COND_READABLE, bump_alloc,
+    sys_abi_info, sys_diag_write, sys_handle_close, sys_ipc_cancel, sys_ipc_poll_completion,
+    sys_ipc_recv, sys_ipc_send, sys_ipc_wait, sys_proc_exit, sys_thread_exit, syscall0, syscall1,
+    syscall4,
 };
 
+/// Ring 3 entry stub capturing the raw `RSP` delivered by `IRETQ` before jumping to Rust.
+///
+/// # Safety
+/// Must be entered only by the Kernel `IRETQ` transition with `rdi` pointing to a valid
+/// mapped `UserBootInfo` and `rsp % 16 == 8`.
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 #[unsafe(link_section = ".text._start")]
@@ -83,6 +92,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         let src = VecBuf([pat_lo, pat_hi, pat_lo ^ 0xFFFF, pat_hi ^ 0xFFFF]);
         let mut dst = VecBuf([0u64; 4]);
 
+        // SAFETY: `src` is 32-byte aligned on the stack; AVX path executes only when Kernel enabled YMM in XCR0.
         unsafe {
             // Load XMM0 (and YMM0 when AVX is enabled in XCR0 by Kernel).
             if has_avx {
@@ -100,9 +110,17 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
             }
         }
         // Trigger SYSCALL round-trip and blocking context switch to the sibling User Thread!
-        if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x3333, 0) != Ok(1) {
+        if sys_ipc_wait(
+            boot.ipc_ep_handle,
+            boot.ipc_ep_cap,
+            WAIT_COND_READABLE,
+            0x3333,
+            0,
+        ) != Ok(1)
+        {
             sys_proc_exit(40);
         }
+        // SAFETY: `dst` is 32-byte aligned writable stack buffer; AVX path matches `has_avx`.
         unsafe {
             if has_avx {
                 core::arch::asm!(
@@ -132,6 +150,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         #[repr(C, align(16))]
         struct X87Env([u8; 28]);
         let mut env = X87Env([0xFF; 28]);
+        // SAFETY: `env` is a 16-byte aligned 28-byte writable stack buffer for `fnstenv`.
         unsafe {
             core::arch::asm!(
                 "fnstenv [{env}]",
@@ -161,6 +180,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         let one: u32 = 0x3F80_0000; // 1.0f32
         let zero: u32 = 0;
         let mut after_mxcsr: u32 = 0;
+        // SAFETY: Operands point to live stack locals; intentionally unmasks ZE to exercise `#XM` / sticky flag path.
         unsafe {
             core::arch::asm!(
                 "ldmxcsr [{mx}]",
@@ -178,6 +198,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         if after_mxcsr != 0x1D84 {
             sys_proc_exit(92);
         }
+        // SAFETY: Intentionally raises `#UD` in Ring 3 under TCG fallback for fault-containment verification.
         unsafe {
             core::arch::asm!("ud2", options(nostack, noreturn));
         }
@@ -186,6 +207,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     // Mode 0: full Ring 3 syscall/UserCopy/IPC integration test ending in `SYS_THREAD_EXIT(42)`.
     // 1. Verify CPL=3 via `cs & 3 == 3`.
     let cs: u16;
+    // SAFETY: Reading CS is unprivileged and non-mutating.
     unsafe {
         core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
     }
@@ -198,6 +220,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     struct Align16([u64; 2]);
     let aligned_in = Align16([0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321]);
     let mut aligned_out = Align16([0u64; 2]);
+    // SAFETY: Both stack buffers are 16-byte aligned and live.
     unsafe {
         core::arch::asm!(
             "movaps xmm0, [{src}]",
@@ -223,9 +246,11 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     if sys_abi_info(&mut info).is_err() || info.version != ABI_VERSION_1 || info.size != 16 {
         sys_proc_exit(5);
     }
+    // SAFETY: Intentionally passes NULL to verify Kernel rejects invalid user pointer.
     if unsafe { syscall1(SYS_ABI_INFO, 0) }.as_result().is_ok() {
         sys_proc_exit(6);
     }
+    // SAFETY: Intentionally passes kernel-half address to verify Kernel rejects it.
     if unsafe { syscall1(SYS_ABI_INFO, 0xFFFF_8000_0000_0000) }
         .as_result()
         .is_ok()
@@ -240,6 +265,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     if sys_diag_write(boot.diag_handle, boot.diag_cap ^ 1, b"BAD").err() != Some(ERR_PERM_DENIED) {
         sys_proc_exit(9);
     }
+    // SAFETY: Intentionally passes unmapped user address to verify fault-contained copy rejection.
     if unsafe {
         syscall4(
             SYS_DIAG_WRITE,
@@ -258,9 +284,16 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
         sys_proc_exit(11);
     }
 
-    // 5. Verify `SYS_IPC_WAIT` (cond=0 `Readable`) blocks on empty channel,
+    // 5. Verify `SYS_IPC_WAIT` (`WAIT_COND_READABLE`) blocks on empty channel,
     //    resumes after `peer_dom` calls `send_async_waking`, and returns exact `Ok(1)`.
-    if sys_ipc_wait(boot.ipc_ep_handle, boot.ipc_ep_cap, 0, 0x2222, 0) != Ok(1) {
+    if sys_ipc_wait(
+        boot.ipc_ep_handle,
+        boot.ipc_ep_cap,
+        WAIT_COND_READABLE,
+        0x2222,
+        0,
+    ) != Ok(1)
+    {
         sys_proc_exit(20);
     }
     if sys_diag_write(boot.diag_handle, boot.diag_cap, b"Wp10WaitResumed").is_err() {
@@ -327,11 +360,11 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     if sys_ipc_poll_completion(&comp_tok, &mut outcome, false) != Ok(0) {
         sys_proc_exit(14);
     }
-    // Block on the pending Completion (`cond=2`). `peer_dom` receives `from-ring3` and wakes us!
+    // Block on the pending Completion (`WAIT_COND_COMPLETION`). `peer_dom` receives `from-ring3` and wakes us!
     if sys_ipc_wait(
         boot.ipc_ep_handle,
         boot.ipc_ep_cap,
-        2,
+        WAIT_COND_COMPLETION,
         &comp_tok as *const UserCompletionToken as u64,
         0,
     ) != Ok(1)
@@ -363,7 +396,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     if sys_ipc_wait(
         boot.ipc_ep_handle,
         boot.ipc_ep_cap,
-        2,
+        WAIT_COND_COMPLETION,
         &comp_tok2 as *const UserCompletionToken as u64,
         0,
     ) != Ok(1)
@@ -384,6 +417,7 @@ extern "C" fn ring3_start(boot_info_ptr: *const UserBootInfo, entry_rsp: u64) ->
     }
 
     // 9. Verify unknown syscall number fails deterministically.
+    // SAFETY: Syscall 99 is unassigned and takes no user pointers.
     if unsafe { syscall0(99) }.err != ERR_UNKNOWN_SYSCALL {
         sys_proc_exit(19);
     }

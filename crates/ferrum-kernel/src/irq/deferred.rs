@@ -13,7 +13,7 @@
 //!   `overflow_count` without corrupting any queued item.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub const DEFERRED_QUEUE_CAP: usize = 64;
 
@@ -54,16 +54,20 @@ pub enum DeferredQueueError {
 }
 
 /// Fixed-capacity SPSC ring buffer between hard IRQ (`IF=0`) and ordinary Kernel context.
+/// Atomic `enqueue_busy` / `drain_busy` flags enforce non-blocking exclusive slot access
+/// so `Sync` remains sound even if called from concurrent safe Rust contexts.
 pub struct DeferredQueue {
     head: AtomicUsize,
     tail: AtomicUsize,
     overflow_count: AtomicU64,
+    enqueue_busy: AtomicBool,
+    drain_busy: AtomicBool,
     slots: UnsafeCell<[DeferredWorkItem; DEFERRED_QUEUE_CAP]>,
 }
 
-// SAFETY: Single-core SPSC contract: hard IRQ producer (`IF=0`) exclusively mutates
-// `tail` and `slots[tail % CAP]` before `Release` publication; consumer exclusively
-// reads committed slots after `Acquire` on `tail` and advances `head`.
+// SAFETY: `enqueue_busy` guarantees at most one active producer mutating `tail` and
+// `slots[tail % CAP]`, and `drain_busy` guarantees at most one active consumer reading
+// committed slots (`Acquire` on `tail`) and advancing `head` (`Release`).
 unsafe impl Sync for DeferredQueue {}
 
 impl DeferredQueue {
@@ -72,38 +76,59 @@ impl DeferredQueue {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             overflow_count: AtomicU64::new(0),
+            enqueue_busy: AtomicBool::new(false),
+            drain_busy: AtomicBool::new(false),
             slots: UnsafeCell::new([DeferredWorkItem::empty(); DEFERRED_QUEUE_CAP]),
         }
     }
 
     /// Bounded, non-blocking enqueue safe for hard IRQ context (`IF=0`).
     pub fn enqueue_from_irq(&self, item: DeferredWorkItem) -> Result<(), DeferredQueueError> {
+        if self
+            .enqueue_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.overflow_count.fetch_add(1, Ordering::AcqRel);
+            return Err(DeferredQueueError::Full);
+        }
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= DEFERRED_QUEUE_CAP {
             self.overflow_count.fetch_add(1, Ordering::AcqRel);
+            self.enqueue_busy.store(false, Ordering::Release);
             return Err(DeferredQueueError::Full);
         }
         let idx = tail % DEFERRED_QUEUE_CAP;
-        // SAFETY: `tail - head < CAP` and producer exclusively owns `slots[idx]` until `tail` advances.
+        // SAFETY: `enqueue_busy` held exclusively and `tail - head < CAP`, so consumer cannot touch `slots[idx]`.
         unsafe {
             (*self.slots.get())[idx] = item;
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.enqueue_busy.store(false, Ordering::Release);
         Ok(())
     }
 
     /// Bounded, non-blocking drain of one committed item from ordinary Kernel context.
     pub fn drain_one(&self) -> Option<DeferredWorkItem> {
+        if self
+            .drain_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if head == tail {
+            self.drain_busy.store(false, Ordering::Release);
             return None;
         }
         let idx = head % DEFERRED_QUEUE_CAP;
-        // SAFETY: `head != tail` observed with `Acquire` guarantees `slots[idx]` is fully written.
+        // SAFETY: `drain_busy` held exclusively and `head != tail` with `Acquire` guarantees `slots[idx]` is committed.
         let item = unsafe { (*self.slots.get())[idx] };
         self.head.store(head.wrapping_add(1), Ordering::Release);
+        self.drain_busy.store(false, Ordering::Release);
         Some(item)
     }
 

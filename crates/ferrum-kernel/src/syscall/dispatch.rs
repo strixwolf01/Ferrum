@@ -376,42 +376,46 @@ fn exec_sys_ipc_send(
                     .domains
                     .lookup_lease(caller.domain, src_h)
                     .map_err(|_| ERR_PERM_DENIED)?;
-                let derive_spec = if req.transfer_mode == 2 {
-                    let (rights, scope) = mgrs
-                        .domains
-                        .authority(caller.domain)
-                        .map_err(|_| ERR_INTERNAL)?
-                        .with_inner(|inner| {
-                            let c_slot = inner.caps.slot_ref(src_c.slot_idx as usize);
-                            if c_slot.generation != src_c.generation {
-                                return Err(ERR_PERM_DENIED);
-                            }
-                            Ok((c_slot.rights, CapScope::Full))
-                        })
-                        .map_err(|_| ERR_INTERNAL)??;
-                    Some((rights, scope))
-                } else {
-                    None
-                };
-                let (msg, deadline, mode_opt) = decode_ipc_send_msg(&req, derive_spec)?;
-                let mode = mode_opt.unwrap_or(TransferMode::Move);
-                let out = mgrs
-                    .ipc
-                    .send_with_transfer(
-                        mgrs.domains,
-                        mgrs.revocation,
-                        mgrs.coord,
-                        auth,
-                        caller.thread,
-                        rx_dom,
-                        src_h,
-                        src_c,
-                        &src_lease,
-                        mode,
-                        msg,
-                        deadline,
-                    )
-                    .map_err(map_ipc_err);
+                let out = (|| {
+                    if (src_c.slot_idx as usize) >= crate::cap::MAX_CAPS_PER_DOMAIN {
+                        return Err(ERR_PERM_DENIED);
+                    }
+                    let derive_spec = if req.transfer_mode == 2 {
+                        let (rights, scope) = mgrs
+                            .domains
+                            .authority(caller.domain)
+                            .map_err(|_| ERR_INTERNAL)?
+                            .with_inner(|inner| {
+                                let c_slot = inner.caps.slot_ref(src_c.slot_idx as usize);
+                                if c_slot.generation != src_c.generation {
+                                    return Err(ERR_PERM_DENIED);
+                                }
+                                Ok((c_slot.rights, CapScope::Full))
+                            })
+                            .map_err(|_| ERR_INTERNAL)??;
+                        Some((rights, scope))
+                    } else {
+                        None
+                    };
+                    let (msg, deadline, mode_opt) = decode_ipc_send_msg(&req, derive_spec)?;
+                    let mode = mode_opt.unwrap_or(TransferMode::Move);
+                    mgrs.ipc
+                        .send_with_transfer(
+                            mgrs.domains,
+                            mgrs.revocation,
+                            mgrs.coord,
+                            auth,
+                            caller.thread,
+                            rx_dom,
+                            src_h,
+                            src_c,
+                            &src_lease,
+                            mode,
+                            msg,
+                            deadline,
+                        )
+                        .map_err(map_ipc_err)
+                })();
                 let _ = mgrs
                     .domains
                     .release_lease(mgrs.revocation, caller.domain, src_lease);

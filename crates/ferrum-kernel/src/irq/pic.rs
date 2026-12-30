@@ -118,6 +118,21 @@ impl<IO: PicPortIo> DualPic<IO> {
         Ok(())
     }
 
+    pub fn mask_all_including_cascade(&mut self) -> Result<(), PicError> {
+        self.master_mask = 0xFF;
+        self.slave_mask = 0xFF;
+        self.io.write_u8(PIC1_DATA, 0xFF);
+        self.io.io_wait();
+        self.io.write_u8(PIC2_DATA, 0xFF);
+        self.io.io_wait();
+        let m = self.io.read_u8(PIC1_DATA);
+        let s = self.io.read_u8(PIC2_DATA);
+        if m != 0xFF || s != 0xFF {
+            return Err(PicError::ControllerNotPresent);
+        }
+        Ok(())
+    }
+
     pub fn mask_irq(&mut self, irq: u8) -> Result<(), PicError> {
         if irq >= PIC_IRQ_COUNT {
             return Err(PicError::InvalidIrqLine);

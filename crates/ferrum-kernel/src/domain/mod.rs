@@ -469,7 +469,6 @@ impl DomainManager {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn force_max_generation_for_test(&self, slot_idx: usize) {
         if let Ok(mut slots) = self.slots.try_lock()
             && slot_idx < MAX_DOMAINS

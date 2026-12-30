@@ -14,10 +14,11 @@ use crate::boot::{
 };
 use crate::pmm::{PmmAllocator, PmmError, ReclaimOutcome, ReclamationEvidence};
 use crate::vmm::{
-    AddressSpaceState, HardwareTlb, KERNEL_HALF_BASE, KernelLayoutInfo, MAX_ADDRESS_SPACES,
-    MAX_MAPPINGS_PER_SPACE, MapPermissions, PAGE_SIZE, PTE_GLOBAL, PTE_HUGE_PAGE, PTE_NO_EXECUTE,
-    PTE_PRESENT, PageFaultClass, PageTable, PageTableEntry, PhysPageAccessor, VirtAddr, VirtRange,
-    VmmError, VmmManager, classify_page_fault,
+    AddressSpaceState, HardwareTlb, KERNEL_HALF_BASE, KERNEL_MMIO_LAPIC_VA, KernelLayoutInfo,
+    MAX_ADDRESS_SPACES, MAX_MAPPINGS_PER_SPACE, MapPermissions, PAGE_SIZE, PTE_CACHE_DISABLE,
+    PTE_GLOBAL, PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITE_THROUGH,
+    PageFaultClass, PageTable, PageTableEntry, PhysPageAccessor, PlatformMmioRegion, VirtAddr,
+    VirtRange, VmmError, VmmManager, classify_page_fault,
 };
 
 struct MockPhysMem {
@@ -1143,4 +1144,170 @@ fn vmm_unmap_pin_release_failure_quarantines_and_blocks_reuse() {
     );
     assert!(pmm.stats().quarantined_frames >= 1);
     assert_quarantined_slot_unreusable(&mut vmm, &mut pmm, &mut mem);
+}
+
+#[test]
+fn wp14_vmm_uc_mmio_and_user_copy_pin_lifecycle() {
+    let contract = make_contract();
+    let mut pmm = Box::new(PmmAllocator::uninit());
+    pmm.init_from_boot_contract(&contract).unwrap();
+    let mut mem = MockPhysMem::new();
+    let tlb = MockTlb::new();
+    let layout = default_layout();
+
+    // Reject MMIO overlapping Usable RAM.
+    let usable_pa = contract.memory_map.get(0).unwrap().range.start();
+    let mut vmm_bad = Box::new(VmmManager::uninit());
+    assert_eq!(
+        vmm_bad.init_kernel_space_with_mmio(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &contract,
+            layout,
+            true,
+            true,
+            &[PlatformMmioRegion {
+                virt_base: KERNEL_MMIO_LAPIC_VA,
+                phys_base: usable_pa,
+                page_count: 1,
+            }],
+        ),
+        Err(VmmError::InvalidRange)
+    );
+
+    // Reject MMIO below KERNEL_MMIO_BASE.
+    assert_eq!(
+        vmm_bad.init_kernel_space_with_mmio(
+            &mut pmm,
+            &mut mem,
+            &tlb,
+            &contract,
+            layout,
+            true,
+            true,
+            &[PlatformMmioRegion {
+                virt_base: KERNEL_HALF_BASE,
+                phys_base: 0xFEE0_0000,
+                page_count: 1,
+            }],
+        ),
+        Err(VmmError::InvalidRange)
+    );
+
+    // Valid UC MMIO maps with PWT=1, PCD=1, PAT=0, NX=1, U=0.
+    let mut vmm = Box::new(VmmManager::uninit());
+    vmm.init_kernel_space_with_mmio(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &contract,
+        layout,
+        true,
+        true,
+        &[PlatformMmioRegion {
+            virt_base: KERNEL_MMIO_LAPIC_VA,
+            phys_base: 0xFEE0_0000,
+            page_count: 1,
+        }],
+    )
+    .unwrap();
+    let pte = vmm
+        .translate_software(&mem, vmm.stats().kernel_root_phys, KERNEL_MMIO_LAPIC_VA)
+        .unwrap();
+    assert_eq!(pte.phys_addr(), 0xFEE0_0000);
+    assert_ne!(pte.raw() & PTE_WRITE_THROUGH, 0);
+    assert_ne!(pte.raw() & PTE_CACHE_DISABLE, 0);
+    assert_eq!(pte.raw() & PTE_HUGE_PAGE, 0);
+    assert_eq!(pte.raw() & PTE_USER, 0);
+    assert_ne!(pte.raw() & PTE_NO_EXECUTE, 0);
+
+    // Verify `init_kernel_space_with_discovery` clears `PML4[0]`, reclaims all 3 scratch PT
+    // frames (free frame count matches direct `init_kernel_space_with_mmio`), and installs UC MMIO.
+    let mut pmm_disc = Box::new(PmmAllocator::uninit());
+    pmm_disc.init_from_boot_contract(&contract).unwrap();
+    let mut mem_disc = MockPhysMem::new();
+    let tlb_disc = MockTlb::new();
+    let mut vmm_disc = Box::new(VmmManager::uninit());
+    let (_, host_read_err) = vmm_disc
+        .init_kernel_space_with_discovery(
+            &mut pmm_disc,
+            &mut mem_disc,
+            &tlb_disc,
+            &contract,
+            layout,
+            true,
+            true,
+            &[],
+            |read_phys| {
+                let mut b = [0u8; 8];
+                let err = read_phys(0x0FEC_9014, &mut b);
+                (
+                    err,
+                    [
+                        PlatformMmioRegion {
+                            virt_base: KERNEL_MMIO_LAPIC_VA,
+                            phys_base: 0xFEE0_0000,
+                            page_count: 1,
+                        },
+                        PlatformMmioRegion {
+                            virt_base: 0,
+                            phys_base: 0,
+                            page_count: 0,
+                        },
+                    ],
+                    1,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(host_read_err, Err(VmmError::HardwareAccessFailed));
+    assert_eq!(pmm_disc.stats().free_frames, pmm.stats().free_frames);
+    // SAFETY: `kernel_root_phys` is a valid Kernel-owned PML4 in `mem_disc`.
+    let disc_root = unsafe { mem_disc.page_ref(vmm_disc.stats().kernel_root_phys) }.unwrap();
+    assert!(!disc_root.entries[0].is_present());
+    let disc_pte = vmm_disc
+        .translate_software(
+            &mem_disc,
+            vmm_disc.stats().kernel_root_phys,
+            KERNEL_MMIO_LAPIC_VA,
+        )
+        .unwrap();
+    assert_eq!(disc_pte.phys_addr(), 0xFEE0_0000);
+    assert_ne!(disc_pte.raw() & PTE_CACHE_DISABLE, 0);
+
+    // Cross-page pin_user_copy_range + partial rollback on unmapped 2nd page + pin blocks unmap.
+    let as_h = vmm.create_address_space(&mut pmm, &mut mem).unwrap();
+    let f1 = pmm.allocate_frames(1, 1).unwrap();
+    let ur = VirtRange::from_base_pages(0x0040_0000, 1).unwrap();
+    vmm.map_user_range(
+        &mut pmm,
+        &mut mem,
+        &tlb,
+        &as_h,
+        ur,
+        &f1,
+        0,
+        MapPermissions::USER_RW,
+    )
+    .unwrap();
+    vmm.publish(&mem, &as_h).unwrap();
+    let tpin = vmm.pin_for_thread(&as_h).unwrap();
+    // Straddling into unmapped 2nd page must fail and roll back page-1 copy pin.
+    assert_eq!(
+        vmm.pin_user_copy_range_by_pin(&tpin, 0x0040_0FF0, 32, false),
+        Err(VmmError::UserCopyUnmapped)
+    );
+    let cpin = vmm
+        .pin_user_copy_range_by_pin(&tpin, 0x0040_0100, 64, true)
+        .unwrap();
+    assert_eq!(
+        vmm.unmap_user_range(&mut pmm, &mut mem, &tlb, &as_h, ur),
+        Err(VmmError::AddressSpaceActive)
+    );
+    vmm.unpin_user_copy_range(cpin).unwrap();
+    vmm.unpin_for_thread(tpin).unwrap();
+    vmm.unmap_and_reclaim_backing(&mut pmm, &mut mem, &tlb, &as_h, ur, f1)
+        .unwrap();
+    vmm.destroy_preserving(&mut pmm, &mut mem, as_h).unwrap();
 }

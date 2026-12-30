@@ -4,6 +4,8 @@
 
 pub mod elf64;
 pub mod process_loader;
+#[cfg(test)]
+mod tests;
 
 pub use elf64::{
     ElfError, LoadSegment, MAX_USER_ELF_PHDRS, MAX_USER_ELF_SIZE, MAX_USER_LOAD_SEGMENTS,

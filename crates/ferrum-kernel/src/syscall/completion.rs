@@ -450,6 +450,7 @@ impl UserCompletionTableInner {
         (out, n)
     }
 
+    #[cfg(test)]
     pub fn entry_state_for_test(&self, idx: usize) -> CompletionEntryState {
         self.entries[idx].state
     }
@@ -1168,6 +1169,7 @@ impl DomainRecvRecoveryTable {
             != FINALIZE_NONE
     }
 
+    #[cfg(test)]
     pub fn slot_state_for_test(
         &self,
         dom: ManagedDomainId,
@@ -1177,6 +1179,7 @@ impl DomainRecvRecoveryTable {
         Some(q[dom.slot_idx as usize].slots[idx].state)
     }
 
+    #[cfg(test)]
     pub fn slot_active_lease_for_test(&self, dom: ManagedDomainId, idx: usize) -> Option<bool> {
         let q = self.queues.try_lock().ok()?;
         Some(q[dom.slot_idx as usize].slots[idx].active_lease)

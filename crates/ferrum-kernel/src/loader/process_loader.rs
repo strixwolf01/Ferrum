@@ -462,7 +462,18 @@ fn load_and_spawn_user_process_inner(
             }
         };
         if params.hhdm_offset != 0 {
-            let dst_base = (params.hhdm_offset.saturating_add(extent.start_phys())) as *mut u8;
+            let Some(dst_addr) = params.hhdm_offset.checked_add(extent.start_phys()) else {
+                return Err(fail_with_reclaim(
+                    pmm,
+                    vmm,
+                    mem,
+                    as_handle,
+                    extent,
+                    LoadError::VmmMapFailed,
+                    fpu_opt.take(),
+                ));
+            };
+            let dst_base = dst_addr as *mut u8;
             // SAFETY: Allocated PMM frames are uniquely owned and mapped in HHDM when hhdm_offset != 0.
             unsafe {
                 core::ptr::write_bytes(dst_base, 0, (pages * PAGE_SIZE) as usize);
@@ -528,7 +539,19 @@ fn load_and_spawn_user_process_inner(
         }
     };
     if params.hhdm_offset != 0 {
-        let dst = (params.hhdm_offset.saturating_add(ustack_ext.start_phys())) as *mut u8;
+        let Some(dst_addr) = params.hhdm_offset.checked_add(ustack_ext.start_phys()) else {
+            return Err(fail_with_reclaim(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                ustack_ext,
+                LoadError::VmmMapFailed,
+                fpu_opt.take(),
+            ));
+        };
+        let dst = dst_addr as *mut u8;
+        // SAFETY: `ustack_ext` is exclusively owned and HHDM-mapped when `hhdm_offset != 0`.
         unsafe {
             core::ptr::write_bytes(dst, 0, (DEFAULT_USER_STACK_PAGES * PAGE_SIZE) as usize);
         }
@@ -592,7 +615,19 @@ fn load_and_spawn_user_process_inner(
         }
     };
     if params.hhdm_offset != 0 {
-        let dst = (params.hhdm_offset.saturating_add(binfo_ext.start_phys())) as *mut u8;
+        let Some(dst_addr) = params.hhdm_offset.checked_add(binfo_ext.start_phys()) else {
+            return Err(fail_with_reclaim(
+                pmm,
+                vmm,
+                mem,
+                as_handle,
+                binfo_ext,
+                LoadError::VmmMapFailed,
+                fpu_opt.take(),
+            ));
+        };
+        let dst = dst_addr as *mut u8;
+        // SAFETY: `binfo_ext` is exclusively owned, 4 KiB page-aligned, and HHDM-mapped when `hhdm_offset != 0`.
         unsafe {
             core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
             core::ptr::write(dst as *mut UserBootInfo, params.boot_info);

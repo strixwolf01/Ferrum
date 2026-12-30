@@ -173,11 +173,11 @@ pub fn validate_final_idt(idt: &Idt256) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 static mut FINAL_IDT: Idt256 = Idt256::empty();
 
 /// Builds, validates, and loads the final 256-entry Kernel IDT via `lidt`.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn install_final_idt() -> Result<(), &'static str> {
     unsafe extern "C" {
         static _isr_stub_table: [u64; IDT_VECTOR_COUNT];

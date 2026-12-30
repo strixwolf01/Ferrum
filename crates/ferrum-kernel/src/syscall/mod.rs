@@ -9,11 +9,13 @@ pub mod dispatch;
 pub mod entry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wp11_tests;
 
 use crate::cap::{
-    CapError, CapScope, HandleToken, RIGHT_READ, RIGHT_USE, RIGHT_WRITE, ResourceAuditEffect,
-    ResourceIdentity, ResourceKind, ResourceRights, RevocationAuthority, TransferCoordinator,
-    TransferMode,
+    CapError, CapScope, HandleToken, MAX_CAPS_PER_DOMAIN, MAX_HANDLES_PER_DOMAIN, RIGHT_READ,
+    RIGHT_USE, RIGHT_WRITE, ResourceAuditEffect, ResourceIdentity, ResourceKind, ResourceRights,
+    RevocationAuthority, TransferCoordinator, TransferMode,
 };
 use crate::domain::{DomainManager, ManagedDomainId};
 use crate::ipc::{
@@ -44,7 +46,7 @@ pub const DIAG_SINK_GEN: u32 = 1;
 pub static USER_COMPLETIONS: UserCompletionTable = UserCompletionTable::new();
 pub static DOMAIN_RECV_RECOVERY: DomainRecvRecoveryTable = DomainRecvRecoveryTable::new();
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 unsafe extern "C" {
     pub fn _syscall_entry();
     pub fn _user_thread_enter(frame_ptr: *const SyscallFrame) -> !;
@@ -61,7 +63,7 @@ unsafe extern "C" {
 
 /// Checks whether a `#PF` originates inside `_user_copy_bytes` within the exact
 /// pinned user range (`CR2` validated; unexpected Kernel faults remain fatal).
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn try_recover_user_copy_pf(
     frame: &mut crate::arch::x86_64::idt::ExceptionFrame,
     cr2: u64,
@@ -76,7 +78,8 @@ pub fn try_recover_user_copy_pf(
     if (frame.error_code & ((1 << 2) | (1 << 3))) != 0 {
         return false;
     }
-    let local = cpu_local_mut();
+    // SAFETY: Running on single-core BSP exception entry with IF=0 and Kernel GS active.
+    let local = unsafe { cpu_local_mut() };
     if local.user_copy_active == 0 {
         return false;
     }
@@ -95,7 +98,7 @@ pub fn try_recover_user_copy_pf(
 }
 
 /// Fault-contained copy from user memory (`pin -> drop lock -> copy -> unpin`).
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn copy_from_user(
     vmm: &mut VmmManager,
     as_pin: &AddressSpacePin,
@@ -124,7 +127,7 @@ pub fn copy_from_user(
 }
 
 /// Fault-contained copy to user memory (`pin -> drop lock -> copy -> unpin`).
-#[cfg(all(target_arch = "x86_64", feature = "kernel-image"))]
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
 pub fn copy_to_user(
     vmm: &mut VmmManager,
     as_pin: &AddressSpacePin,
@@ -180,6 +183,9 @@ pub fn unpack_handle_token(dom: ManagedDomainId, raw: u64) -> Result<HandleToken
     if dom_part != (dom.domain_id().0 & 0xFFFF) {
         return Err(ERR_DOMAIN_MISMATCH);
     }
+    if (slot_idx as usize) >= MAX_HANDLES_PER_DOMAIN {
+        return Err(ERR_PERM_DENIED);
+    }
     Ok(HandleToken {
         domain_id: dom.domain_id(),
         slot_idx,
@@ -194,6 +200,9 @@ pub fn unpack_cap_token(dom: ManagedDomainId, raw: u64) -> Result<crate::cap::Ca
     }
     if dom_part != (dom.domain_id().0 & 0xFFFF) {
         return Err(ERR_DOMAIN_MISMATCH);
+    }
+    if (slot_idx as usize) >= MAX_CAPS_PER_DOMAIN {
+        return Err(ERR_PERM_DENIED);
     }
     Ok(crate::cap::CapToken {
         domain_id: dom.domain_id(),
@@ -395,37 +404,44 @@ pub fn with_endpoint_auth<R>(
     let lease = domains
         .lookup_lease(caller_dom, handle)
         .map_err(|_| ERR_PERM_DENIED)?;
-    let res_id = domains
-        .authority(caller_dom)
-        .map_err(|_| ERR_INTERNAL)?
-        .with_inner(|inner| {
-            let h_slot = inner.handles.slot_ref(handle.slot_idx as usize);
-            if h_slot.generation != handle.generation {
-                return Err(ERR_PERM_DENIED);
-            }
-            let c_slot = inner.caps.slot_ref(cap.slot_idx as usize);
-            if c_slot.generation != cap.generation {
-                return Err(ERR_PERM_DENIED);
-            }
-            if c_slot.resource.kind != ResourceKind::Endpoint {
-                return Err(ERR_PERM_DENIED);
-            }
-            if (c_slot.rights.bits() & required_rights) != required_rights {
-                return Err(ERR_PERM_DENIED);
-            }
-            Ok(c_slot.resource)
-        })
-        .map_err(|_| ERR_INTERNAL)??;
-    let ep_id = EndpointId::from_resource_identity(res_id, caller_dom.domain_id())
-        .ok_or(ERR_INVALID_ARG)?;
-    let auth = EndpointAuth {
-        domain: caller_dom,
-        endpoint: ep_id,
-        handle,
-        cap,
-        lease: &lease,
-    };
-    let out = f(&auth, ep_id);
+    let out = (|| {
+        if (handle.slot_idx as usize) >= MAX_HANDLES_PER_DOMAIN
+            || (cap.slot_idx as usize) >= MAX_CAPS_PER_DOMAIN
+        {
+            return Err(ERR_PERM_DENIED);
+        }
+        let res_id = domains
+            .authority(caller_dom)
+            .map_err(|_| ERR_INTERNAL)?
+            .with_inner(|inner| {
+                let h_slot = inner.handles.slot_ref(handle.slot_idx as usize);
+                if h_slot.generation != handle.generation {
+                    return Err(ERR_PERM_DENIED);
+                }
+                let c_slot = inner.caps.slot_ref(cap.slot_idx as usize);
+                if c_slot.generation != cap.generation {
+                    return Err(ERR_PERM_DENIED);
+                }
+                if c_slot.resource.kind != ResourceKind::Endpoint {
+                    return Err(ERR_PERM_DENIED);
+                }
+                if (c_slot.rights.bits() & required_rights) != required_rights {
+                    return Err(ERR_PERM_DENIED);
+                }
+                Ok(c_slot.resource)
+            })
+            .map_err(|_| ERR_INTERNAL)??;
+        let ep_id = EndpointId::from_resource_identity(res_id, caller_dom.domain_id())
+            .ok_or(ERR_INVALID_ARG)?;
+        let auth = EndpointAuth {
+            domain: caller_dom,
+            endpoint: ep_id,
+            handle,
+            cap,
+            lease: &lease,
+        };
+        f(&auth, ep_id)
+    })();
     let _ = domains.release_lease(revocation, caller_dom, lease);
     out
 }
@@ -508,26 +524,14 @@ pub const fn decode_wait_condition(raw: u64) -> Result<IpcWaitCondition, u64> {
     }
 }
 
-/// Converts a `#[repr(C)]` POD ABI struct into a byte slice for `copy_to_user`.
-pub fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    // SAFETY: Caller passes fixed-layout `#[repr(C)]` ABI structs with no padding reads exposed
-    // (all structs have explicit reserved fields zero-initialized).
-    unsafe {
-        core::slice::from_raw_parts((val as *const T) as *const u8, core::mem::size_of::<T>())
-    }
+/// Converts an [`ferrum_abi::AbiPod`] struct into its exact wire byte slice.
+pub fn struct_as_bytes<T: ferrum_abi::AbiPod>(val: &T) -> &[u8] {
+    ferrum_abi::as_bytes(val)
 }
 
-/// Copies a staged byte slice into a zero-initialized `#[repr(C)]` ABI struct.
-pub fn bytes_as_struct<T: Copy>(bytes: &[u8]) -> Result<T, u64> {
-    if bytes.len() != core::mem::size_of::<T>() {
-        return Err(ERR_INVALID_ARG);
-    }
-    let mut out = core::mem::MaybeUninit::<T>::uninit();
-    // SAFETY: `bytes.len() == size_of::<T>()` and `T` is a plain `#[repr(C)]` integer struct.
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, bytes.len());
-        Ok(out.assume_init())
-    }
+/// Copies a staged byte slice into an [`ferrum_abi::AbiPod`] struct.
+pub fn bytes_as_struct<T: ferrum_abi::AbiPod>(bytes: &[u8]) -> Result<T, u64> {
+    ferrum_abi::from_bytes(bytes)
 }
 
 /// Unused-right helper for re-exports.

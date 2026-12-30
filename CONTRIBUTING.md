@@ -6,11 +6,11 @@ This repository contains the implementation of Ferrum Kernel. It is not a claim 
 
 ## Branch policy
 
-- `main` is the stable baseline.
-- All active development takes place on `dev` or a short-lived topic branch based on `dev`.
-- Work packages should be submitted as focused pull requests targeting `dev`.
-- Do not force-push shared branches or rewrite the stable baseline.
-- Changes to frozen architecture contracts require a design review before implementation changes.
+- `main` is the stable baseline and must remain untouched unless the owner explicitly authorizes a change there.
+- All active, authorized development takes place directly on `dev`.
+- Do not create a separate work branch or pull request unless explicitly requested or required to contain an exceptional risk.
+- Do not force-push shared branches or rewrite existing history.
+- Changes to frozen architecture contracts require explicit design review and owner approval before implementation changes.
 
 ## Licensing and provenance
 
@@ -29,13 +29,14 @@ This repository contains the implementation of Ferrum Kernel. It is not a claim 
 - Keep documentation close to the subsystem it describes.
 - Never claim a build, test, or hardware result that has not actually been run.
 
-## Before opening a pull request
+## Before committing on `dev`
 
 Run:
 
 ```sh
 bash scripts/test.sh
 bash scripts/build-kernel.sh
+python3 scripts/verify-qemu-runtime.py
 ```
 
-Include the commands executed, their results, relevant invariant identifiers, and known limitations in the pull request description.
+Include the commands executed, their results, relevant invariant identifiers, and known limitations in the commit or review record.

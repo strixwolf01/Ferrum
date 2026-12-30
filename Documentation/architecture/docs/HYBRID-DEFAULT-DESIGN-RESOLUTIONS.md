@@ -149,7 +149,7 @@ Do not force every Device Subsystem into one universal request struct or make I/
 
 ## 10. Diagnostic CLI
 
-The basic Boot/Kernel diagnostic shell remains POST-13-A in the Hybrid Roadmap. Its execution context, console transport, command set, and authorization are intentionally not decided here. WP-13 remains deferred and this document does not authorize WP-13 or POST-13-A implementation.
+The basic Boot/Kernel diagnostic shell remains WP-15 (formerly POST-13-A) in the Hybrid Roadmap. Its execution context, console transport, command set, and authorization are intentionally not decided here. *(Historical snapshot note: at the time this document was written, WP-13 was deferred; WP-13 was subsequently owner-accepted and closed on 2026-12-29 — see [WP-13](../../changes/WP-13.md).)* This document does not authorize WP-15 implementation.
 
 ## 11. Owner decisions resolved by ADR-39 through ADR-42
 
@@ -169,8 +169,8 @@ Public ABI and IPC schemas also remain intentionally deferred until their consum
 This document is an architecture-resolution record containing both accepted decisions and proposed defaults. It does not:
 - change the accepted ADR decisions;
 - freeze AC-05, AC-11, or AC-12;
-- change the WP-00–WP-13 implementation plan;
+- change the WP-00–WP-13 implementation plan *(historical snapshot: WP-13 was owner-accepted and closed on 2026-12-29)*;
 - authorize driver, DMA, interrupt, storage, network, or service implementation;
-- authorize WP-13 or POST-13-A.
+- authorize WP-15 (POST-13-A) *(historical snapshot: WP-13 has since been closed)*.
 
 Accepted ADRs and frozen contract scopes retain precedence.

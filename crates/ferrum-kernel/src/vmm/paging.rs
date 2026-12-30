@@ -12,10 +12,21 @@ pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_WRITE_THROUGH: u64 = 1 << 3;
+pub const PTE_CACHE_DISABLE: u64 = 1 << 4;
 pub const PTE_HUGE_PAGE: u64 = 1 << 7;
 pub const PTE_GLOBAL: u64 = 1 << 8;
 pub const PTE_NO_EXECUTE: u64 = 1 << 63;
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Architectural cacheability mode for 4 KiB leaf mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheMode {
+    /// Standard write-back RAM (`PAT=0, PCD=0, PWT=0` -> `PA0`).
+    WriteBack,
+    /// Strong uncacheable MMIO (`PAT=0, PCD=1, PWT=1` -> `PA3` = `UC`).
+    Uncacheable,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmmError {
@@ -272,6 +283,22 @@ impl PageTableEntry {
         nx_enabled: bool,
         width: PhysAddrWidth,
     ) -> Result<Self, VmmError> {
+        Self::from_leaf_cached(
+            phys_frame_addr,
+            perms,
+            CacheMode::WriteBack,
+            nx_enabled,
+            width,
+        )
+    }
+
+    pub const fn from_leaf_cached(
+        phys_frame_addr: u64,
+        perms: MapPermissions,
+        cache: CacheMode,
+        nx_enabled: bool,
+        width: PhysAddrWidth,
+    ) -> Result<Self, VmmError> {
         if let Err(e) = perms.validate() {
             return Err(e);
         }
@@ -287,6 +314,10 @@ impl PageTableEntry {
         }
         if perms.user {
             raw |= PTE_USER;
+        }
+        // Keep PAT (bit 7) == 0 so `PWT=1, PCD=1` selects `PA3` (architectural default UC).
+        if matches!(cache, CacheMode::Uncacheable) {
+            raw |= PTE_WRITE_THROUGH | PTE_CACHE_DISABLE;
         }
         // TLB-003: never set PTE_GLOBAL on first-slice mappings.
         if !perms.executable && nx_enabled {

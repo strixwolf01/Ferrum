@@ -203,8 +203,55 @@ fn completion_table_monotonic_tokens_and_domain_isolation() {
 
 #[test]
 fn recv_recovery_table_enforces_bound() {
-    let _tbl = DomainRecvRecoveryTable::new();
-    assert_eq!(MAX_PENDING_RECV_DELIVERIES, 8);
+    use super::abi::ERR_CAPACITY_EXCEEDED;
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::{EndpointId, EndpointSide, IPC_PROTOCOL_ID, IpcMessageHeader};
+
+    let domains = DomainManager::new();
+    let d = domains.create_domain(DomainKind::User, None).unwrap();
+    let ep = EndpointId {
+        channel_slot: 0,
+        channel_gen: 1,
+        side: EndpointSide::A,
+        endpoint_gen: 1,
+        domain_id: d.domain_id(),
+    };
+    let tbl = DomainRecvRecoveryTable::new();
+    let dummy_msg = crate::ipc::DeliveredMessage {
+        header: IpcMessageHeader {
+            protocol_id: IPC_PROTOCOL_ID,
+            version: 1,
+            msg_type: 0,
+            flags: 0,
+            declared_len: 0,
+            correlation_id: 0,
+        },
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+        payload_len: 0,
+        accepted_seq: 0,
+        transferred_cap: None,
+    };
+    let mut leases = std::vec::Vec::new();
+    for i in 0..MAX_PENDING_RECV_DELIVERIES {
+        let mut m = dummy_msg;
+        m.accepted_seq = (i + 1) as u64;
+        let lease = tbl.reserve_recv(d, ep).unwrap();
+        assert_eq!(tbl.publish_for_delivery(lease, m), Ok(()));
+        leases.push(lease);
+    }
+    // 9th simultaneous pending receive delivery must fail with capacity exhaustion.
+    assert_eq!(tbl.reserve_recv(d, ep).unwrap_err(), ERR_CAPACITY_EXCEEDED);
+    // Drain oldest-first and confirm slot reuse works after release.
+    let first = leases.remove(0);
+    assert_eq!(tbl.finish_delivery(first, true), Ok(None));
+    let mut reused = dummy_msg;
+    reused.accepted_seq = 99;
+    let l9 = tbl.reserve_recv(d, ep).unwrap();
+    assert_eq!(tbl.publish_for_delivery(l9, reused), Ok(()));
+    assert_eq!(tbl.finish_delivery(l9, true), Ok(None));
+    for l in leases {
+        assert_eq!(tbl.finish_delivery(l, true), Ok(None));
+    }
 }
 
 fn make_minimal_elf64(
@@ -687,7 +734,7 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
         &mut copy_tok_in,
         &mut fail_out,
     );
-    assert!(o_foreign.err == ERR_DOMAIN_MISMATCH || o_foreign.err != ABI_OK);
+    assert_eq!(o_foreign.err, ERR_DOMAIN_MISMATCH);
 
     // 8. SYS_IPC_WAIT on pending Completion invokes register_waiter (no silent polling).
     let o_wait_pending = dispatch_syscall(
@@ -874,9 +921,9 @@ fn dispatch_all_ten_syscalls_and_recovery_paths() {
         &mut fail_out,
     );
     assert_eq!(o_pexit.flow, SyscallFlow::ProcessExit(0));
+    assert_eq!(procs.exit_status(pid).unwrap().state, ProcessState::Exiting);
     let _ = mgrs;
     assert_eq!(diag_log.as_slice(), b"hello-diag");
-    let _ = ProcessState::Exited;
 }
 
 #[test]
@@ -3016,4 +3063,321 @@ fn wp10_completion_consume_finalization_and_wait_stale_token() {
         0
     );
     let _ = ERR_USER_COPY_FAULT;
+}
+
+#[test]
+fn wp14_security_negative_oob_cap_lease_nonleak_and_syscall_bounds() {
+    use super::abi::{
+        ERR_PERM_DENIED, IPC_REQ_FLAG_HAS_CAP, IPC_TRANSFER_MODE_DERIVE, SYS_DIAG_WRITE,
+        SYS_IPC_SEND, SYS_IPC_WAIT, pack_handle,
+    };
+    use super::dispatch::{SyscallCaller, SyscallManagers, dispatch_syscall};
+    use super::{
+        diagnostic_sink_identity, pack_cap_token, struct_as_bytes, unpack_cap_token,
+        with_endpoint_auth,
+    };
+    use crate::cap::{RevocationAuthority, TransferCoordinator};
+    use crate::domain::{DomainKind, DomainManager};
+    use crate::ipc::IpcManager;
+    use crate::proc::ProcessManager;
+    use crate::sched::Scheduler;
+    use crate::thread::{KernelStackDescriptor, ThreadAddressSpace, ThreadManager, ThreadPriority};
+
+    unsafe extern "C" fn host_dummy_trampoline() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    fn dummy_entry(_: usize) -> i32 {
+        0
+    }
+
+    let rev = RevocationAuthority::new();
+    let domains = DomainManager::new();
+    let coord = TransferCoordinator::new();
+    let ipc = IpcManager::new();
+    ipc.init().unwrap();
+    let completions = UserCompletionTable::new();
+    let recv_recovery = DomainRecvRecoveryTable::new();
+    let procs = ProcessManager::new();
+    let threads = ThreadManager::new();
+    let sched = Scheduler::new();
+    sched.init().unwrap();
+
+    let dom_a = domains.create_domain(DomainKind::User, None).unwrap();
+    let dom_b = domains.create_domain(DomainKind::User, None).unwrap();
+    let pair = ipc
+        .create_channel_pair(&domains, &rev, dom_a, dom_b)
+        .unwrap();
+    let pid = procs.begin_create(0x1400).unwrap();
+    procs.initialize_process(pid).unwrap();
+    procs.attach_domain(&domains, pid, dom_a).unwrap();
+    let ta = threads
+        .allocate_thread(
+            &domains,
+            dom_a,
+            Some(pid.as_process_ref()),
+            ThreadPriority::Normal,
+        )
+        .unwrap();
+    let mut stack = std::vec![0u128; 1024];
+    let sb = stack.as_mut_ptr() as usize;
+    threads
+        .initialize_thread(
+            ta,
+            KernelStackDescriptor {
+                bottom: sb,
+                top: sb + 16 * 1024,
+                backing: None,
+            },
+            host_dummy_trampoline,
+            dummy_entry,
+            0,
+            ThreadAddressSpace::KernelOnly,
+        )
+        .unwrap();
+    procs.attach_thread(&threads, pid, ta).unwrap();
+    procs
+        .commit_process(&domains, &threads, &sched, pid)
+        .unwrap();
+
+    // C1 regression: OOB cap slot_idx (>= 64) rejected cleanly without panic or lease leak.
+    let oob_cap = pack_handle(dom_a.domain_id().0, 9999, 1);
+    assert_eq!(unpack_cap_token(dom_a, oob_cap), Err(ERR_PERM_DENIED));
+    assert_eq!(
+        unpack_handle_token(dom_a, pack_handle(dom_a.domain_id().0, 9999, 1)),
+        Err(ERR_PERM_DENIED)
+    );
+    let auth_oob = with_endpoint_auth(
+        &domains,
+        &rev,
+        dom_a,
+        pack_handle_token(pair.handle_a),
+        oob_cap,
+        RIGHT_USE,
+        |_, _| Ok(()),
+    );
+    assert_eq!(auth_oob, Err(ERR_PERM_DENIED));
+
+    // Auth mismatch (valid handle, wrong cap gen) must NOT leak OperationLease.
+    let bad_gen_cap = pack_handle(dom_a.domain_id().0, pair.cap_a.slot_idx, 777);
+    for _ in 0..40 {
+        let r = with_endpoint_auth(
+            &domains,
+            &rev,
+            dom_a,
+            pack_handle_token(pair.handle_a),
+            bad_gen_cap,
+            RIGHT_USE,
+            |_, _| Ok(()),
+        );
+        assert_eq!(r, Err(ERR_PERM_DENIED));
+    }
+    let inflight = domains
+        .authority(dom_a)
+        .unwrap()
+        .with_inner(|d| {
+            d.handles
+                .slot_ref(pair.handle_a.slot_idx as usize)
+                .in_flight_refs
+        })
+        .unwrap();
+    assert_eq!(inflight, 0, "with_endpoint_auth leaked OperationLease");
+
+    // C2 regression: SYS_IPC_SEND Derive with OOB cap_token must not panic or leak src_lease.
+    let (diag_h, diag_c) = domains
+        .grant_root(
+            &rev,
+            dom_a,
+            diagnostic_sink_identity(),
+            ResourceRights::new(
+                ResourceKind::DiagnosticSink,
+                RIGHT_USE | RIGHT_WRITE | crate::cap::RIGHT_DERIVE,
+            )
+            .unwrap(),
+            CapScope::Full,
+        )
+        .unwrap();
+    let caller = SyscallCaller {
+        domain: dom_a,
+        thread: ta,
+        process: pid,
+        peer_domain: Some(dom_b),
+    };
+    let mut diag_log = std::vec::Vec::new();
+    let mut sink = |b: &[u8]| diag_log.extend_from_slice(b);
+    let mut mgrs = SyscallManagers {
+        domains: &domains,
+        revocation: &rev,
+        coord: &coord,
+        ipc: &ipc,
+        completions: &completions,
+        recv_recovery: &recv_recovery,
+        procs: &procs,
+        threads: &threads,
+        sched: &sched,
+        wait_queues: &[],
+        diag_sink: &mut sink,
+    };
+    let send_req = UserIpcSendReq {
+        size: 192,
+        version: ABI_VERSION_1,
+        flags: IPC_REQ_FLAG_HAS_CAP,
+        payload_len: 1,
+        msg_tag: 1,
+        request_cookie: 99,
+        deadline_ns: 0,
+        cap_handle: pack_handle_token(diag_h),
+        cap_token: oob_cap,
+        transfer_mode: IPC_TRANSFER_MODE_DERIVE,
+        reserved: 0,
+        payload: [0u8; MAX_ABI_INLINE_PAYLOAD],
+    };
+    let req_bytes = struct_as_bytes(&send_req);
+    let mut tok_out = [0u8; 24];
+    let mut copy_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&req_bytes[..dst.len()]);
+        Ok(())
+    };
+    let mut copy_out = |_addr: u64, src: &[u8]| {
+        tok_out[..src.len()].copy_from_slice(src);
+        Ok(())
+    };
+    let mut no_in = |_addr: u64, _dst: &mut [u8]| Err(ERR_INVALID_ARG);
+    let mut no_out = |_addr: u64, _src: &[u8]| Err(ERR_INVALID_ARG);
+    let r_derive_oob = dispatch_syscall(
+        SYS_IPC_SEND,
+        [
+            pack_handle_token(pair.handle_a),
+            pack_cap_token(pair.cap_a),
+            0x2000,
+            0x3000,
+            0,
+            0,
+        ],
+        caller,
+        &mut mgrs,
+        &mut copy_in,
+        &mut copy_out,
+    );
+    assert_eq!(r_derive_oob.err, ERR_PERM_DENIED);
+    // Repeated Derive mismatch (valid handle, wrong cap gen) must not leak src_lease.
+    let bad_src_req = UserIpcSendReq {
+        cap_token: pack_handle(dom_a.domain_id().0, diag_c.slot_idx, 999),
+        ..send_req
+    };
+    let bad_src_bytes = struct_as_bytes(&bad_src_req);
+    let mut copy_bad_in = |_addr: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&bad_src_bytes[..dst.len()]);
+        Ok(())
+    };
+    for _ in 0..40 {
+        let r = dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x2000,
+                0x3000,
+                0,
+                0,
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_bad_in,
+            &mut copy_out,
+        );
+        assert_eq!(r.err, ERR_PERM_DENIED);
+    }
+    let diag_inflight = domains
+        .authority(dom_a)
+        .unwrap()
+        .with_inner(|d| d.handles.slot_ref(diag_h.slot_idx as usize).in_flight_refs)
+        .unwrap();
+    assert_eq!(diag_inflight, 0, "exec_sys_ipc_send leaked src_lease");
+
+    // SYS_DIAG_WRITE len 0 and > 128 rejected; unknown flags and bad wait cond rejected.
+    assert_eq!(
+        dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(diag_h),
+                pack_cap_token(diag_c),
+                0x1000,
+                0,
+                0,
+                0
+            ],
+            caller,
+            &mut mgrs,
+            &mut no_in,
+            &mut no_out,
+        )
+        .err,
+        ERR_INVALID_ARG
+    );
+    assert_eq!(
+        dispatch_syscall(
+            SYS_DIAG_WRITE,
+            [
+                pack_handle_token(diag_h),
+                pack_cap_token(diag_c),
+                0x1000,
+                129,
+                0,
+                0
+            ],
+            caller,
+            &mut mgrs,
+            &mut no_in,
+            &mut no_out,
+        )
+        .err,
+        ERR_INVALID_ARG
+    );
+    assert_eq!(
+        dispatch_syscall(
+            SYS_IPC_WAIT,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                3,
+                0,
+                0,
+                0
+            ],
+            caller,
+            &mut mgrs,
+            &mut no_in,
+            &mut no_out,
+        )
+        .err,
+        ERR_INVALID_ARG
+    );
+    assert_eq!(
+        dispatch_syscall(
+            SYS_IPC_SEND,
+            [
+                pack_handle_token(pair.handle_a),
+                pack_cap_token(pair.cap_a),
+                0x2000,
+                0x3000,
+                1 << 7,
+                0
+            ],
+            caller,
+            &mut mgrs,
+            &mut copy_in,
+            &mut copy_out,
+        )
+        .err,
+        ERR_INVALID_ARG
+    );
+
+    // C3 sanity: sanitize_user_rflags strips DF(10), TF(8), AC(18), IOPL(12..13).
+    let dirty = (1u64 << 10) | (1u64 << 8) | (1u64 << 18) | (3u64 << 12) | 1u64;
+    let clean = sanitize_user_rflags(dirty);
+    assert_eq!(clean & ((1 << 10) | (1 << 8) | (1 << 18) | (3 << 12)), 0);
+    assert_ne!(clean & (1 << 9), 0);
+    assert_eq!(clean & 1, 1);
 }

@@ -14,12 +14,17 @@ pub mod boot;
 pub mod cap;
 pub mod diag;
 pub mod domain;
+#[cfg(test)]
+mod fuzz_targets;
 pub mod init_state;
 pub mod ipc;
 pub mod irq;
 pub mod loader;
+pub mod platform;
 pub mod pmm;
 pub mod proc;
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "kernel-image"))]
+pub mod runtime;
 pub mod sched;
 pub mod sync;
 pub mod syscall;

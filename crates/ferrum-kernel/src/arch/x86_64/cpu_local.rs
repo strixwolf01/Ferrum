@@ -118,9 +118,14 @@ pub fn install_wp10_cpu_local(tss_selector: u16, kernel_rsp: u64) -> Result<u64,
     Ok(addr)
 }
 
+/// Returns an exclusive reference to the single-core BSP [`CpuLocal`].
+///
+/// # Safety
+/// Caller must ensure single-core execution with Kernel GS active, `IF=0` (or
+/// non-reentrant context), and no other live reference to `CPU_LOCAL`.
 #[cfg(target_arch = "x86_64")]
-pub fn cpu_local_mut() -> &'static mut CpuLocal {
-    // SAFETY: Single-core Kernel access with Kernel GS active.
+pub unsafe fn cpu_local_mut() -> &'static mut CpuLocal {
+    // SAFETY: Caller enforces exclusivity and Kernel-GS invariant.
     unsafe { &mut *core::ptr::addr_of_mut!(CPU_LOCAL) }
 }
 

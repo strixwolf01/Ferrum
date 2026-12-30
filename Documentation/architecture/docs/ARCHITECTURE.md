@@ -109,8 +109,8 @@ Do not implement every listed subsystem immediately. Prefer a narrow vertical sl
 
 The contract set has deliberately different statuses:
 - AC-01–AC-04 are frozen for the first slice.
-- AC-06 is frozen for first-slice architecture and safety boundaries; hardware details remain open.
-- AC-07 is partially frozen only for the syscall entry/return and fault-contained user-copy subset.
+- AC-06 is frozen for first-slice architecture and safety boundaries, including the owner-approved WP-13 CPU/interrupt/FP-SIMD addenda; unrelated hardware details remain open.
+- AC-07 is partially frozen for the syscall entry/return and fault-contained user-copy subset, with the owner-approved WP-13 FP/SIMD state, Ring 3 ABI, and fault-containment addenda incorporated.
 - AC-05 remains proposed/deferred.
 - AC-08 is an acceptance/verification matrix, not a blanket freeze of every subsystem.
 

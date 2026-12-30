@@ -4,6 +4,7 @@ This is the engineering documentation index for Ferrum Kernel. The structure fol
 
 ## Start here
 
+- [Current architecture and implementation status](CURRENT-STATUS.md) — canonical status summary (WP-00–WP-14).
 - [Architecture and design records](architecture/README.md) — accepted architecture, ADRs, contracts, reviews, and planning.
 - [Boot](boot/README.md) — boot adapter, normalized Boot Contract, and early ownership.
 - [Kernel hacking](kernel-hacking/README.md) — practical low-level development guidance.

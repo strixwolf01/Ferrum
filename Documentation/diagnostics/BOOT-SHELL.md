@@ -1,6 +1,6 @@
 # Boot and Kernel Diagnostic CLI Shell
 
-**Status:** Planned future stage after WP-13; not designed, implemented, or authorized for implementation.
+**Status:** Planned future stage (WP-15; WP-13 closed 2026-12-29); not designed, implemented, or authorized for implementation.
 
 ## Purpose
 
@@ -26,7 +26,7 @@ The shell must not imply unrestricted Kernel memory editing or arbitrary registe
 - output framing and CI capture;
 - which Kernel subsystems expose safe inspection or self-test commands.
 
-These choices belong to a later architecture decision stage. See [POST-13-A in the Hybrid roadmap](../architecture/docs/HYBRID-ROADMAP.md#post-13-a--basic-boot-and-kernel-diagnostic-cli-shell).
+These choices belong to a later architecture decision stage. See [WP-15 in the Hybrid roadmap](../architecture/docs/HYBRID-ROADMAP.md#wp-15--basic-boot-and-kernel-diagnostic-cli-shell).
 
 ## Verification expectations
 

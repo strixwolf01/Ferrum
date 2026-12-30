@@ -29,8 +29,10 @@ test-wp08-sched = ["kernel-image"]
 test-wp09-ipc = ["kernel-image"]
 test-wp10-user = ["kernel-image"]
 test-wp13-fpu = ["kernel-image"]
+test-wp14-platform = ["kernel-image"]
 
 [dependencies]
+ferrum-abi = { path = "../ferrum-abi" }
 limine = "=0.5.0"
 
 [lib]

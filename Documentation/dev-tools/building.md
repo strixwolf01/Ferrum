@@ -16,7 +16,19 @@ Equivalent Cargo command:
 cargo build --locked --release --package ferrum-kernel --target x86_64-unknown-none
 ```
 
-The current output is a freestanding Rust library artifact, not a bootable Kernel image. Bootloader integration, the Kernel entry point, linker layout, and bootable image packaging belong to WP-01/WP-02.
+To build the freestanding Kernel ELF image (including `entry.S`, `exceptions.S`, and `syscall.S`):
+
+```sh
+cargo build --locked --release --package ferrum-kernel --bin kernel --features kernel-image --target x86_64-unknown-none
+```
+
+To build the Userspace binaries:
+
+```sh
+cargo build --locked --release --package ferrum-rt --features user-bin --target x86_64-unknown-none
+```
+
+For full bootable UEFI image packaging and runtime validation, run `python3 scripts/verify-qemu-runtime.py`. See [CURRENT-STATUS.md](../CURRENT-STATUS.md) for current work-package status.
 
 ## Reproducibility
 

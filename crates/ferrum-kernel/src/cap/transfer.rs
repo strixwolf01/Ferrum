@@ -245,7 +245,6 @@ impl TransferCoordinator {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn inject_post_commit_install_failure_once(&self) {
         let _ = self.with_inner(|c| c.fail_post_commit_install_once = true);
     }

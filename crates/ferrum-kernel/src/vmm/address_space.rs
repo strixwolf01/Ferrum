@@ -254,6 +254,27 @@ pub struct VmmManager {
     spaces: [AddressSpaceSlot; MAX_ADDRESS_SPACES],
 }
 
+/// Dedicated canonical upper-half window for platform MMIO (disjoint from HHDM & Kernel ELF).
+pub const KERNEL_MMIO_BASE: u64 = 0xFFFF_FF00_0000_0000;
+pub const KERNEL_MMIO_LAPIC_VA: u64 = KERNEL_MMIO_BASE;
+pub const KERNEL_MMIO_IOAPIC_VA: u64 = KERNEL_MMIO_BASE + PAGE_SIZE;
+/// Temporary lower-half 4 KiB RO+NX window (`PML4[0] -> PDPT[0] -> PD[0] -> PT[1]`)
+/// used strictly inside `init_kernel_space_with_discovery` before `VmmReady`, then torn down.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const TEMP_BOOTSTRAP_READ_VA: u64 = PAGE_SIZE;
+
+/// Maximum platform MMIO regions returned by pre-`VmmReady` discovery (`LAPIC` + `IOAPIC`).
+pub const MAX_DISCOVERED_MMIO: usize = 2;
+
+/// Validated platform MMIO range mapped Strong Uncacheable (`UC`, RW+NX, U=0)
+/// before initial `CR3` activation (`TLB-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformMmioRegion {
+    pub virt_base: u64,
+    pub phys_base: u64,
+    pub page_count: u64,
+}
+
 impl VmmManager {
     pub const fn uninit() -> Self {
         Self {
@@ -286,6 +307,83 @@ impl VmmManager {
         nx_enabled: bool,
         wp_enabled: bool,
     ) -> Result<VmmStats, VmmError> {
+        self.init_kernel_space_with_mmio(
+            pmm,
+            mem,
+            tlb,
+            contract,
+            layout,
+            nx_enabled,
+            wp_enabled,
+            &[],
+        )
+    }
+
+    /// Initializes the Kernel-owned 4-level root page table including validated Strong
+    /// Uncacheable (`UC`) platform MMIO mappings installed *before* initial `CR3` activation
+    /// so shared upper-half Kernel mappings remain immutable after `VmmReady` (`TLB-004`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_kernel_space_with_mmio(
+        &mut self,
+        pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        tlb: &dyn HardwareTlb,
+        contract: &BootContract,
+        layout: KernelLayoutInfo,
+        nx_enabled: bool,
+        wp_enabled: bool,
+        mmio: &[PlatformMmioRegion],
+    ) -> Result<VmmStats, VmmError> {
+        self.init_kernel_space_with_discovery(
+            pmm,
+            mem,
+            tlb,
+            contract,
+            layout,
+            nx_enabled,
+            wp_enabled,
+            mmio,
+            |_read_phys| {
+                (
+                    (),
+                    [PlatformMmioRegion {
+                        virt_base: 0,
+                        phys_base: 0,
+                        page_count: 0,
+                    }; MAX_DISCOVERED_MMIO],
+                    0,
+                )
+            },
+        )
+        .map(|(stats, ())| stats)
+    }
+
+    /// Initializes the Kernel-owned 4-level root page table with an optional temporary
+    /// `RO+NX` 4 KiB physical reader window (active only between `map_hhdm_regions` and
+    /// `map_platform_mmio_regions`) for pre-`VmmReady` ACPI/MADT discovery (`TLB-004`).
+    ///
+    /// Limine v8.7.0 (base rev 3) does not map ACPI/reserved tables in its HHDM; mapping
+    /// them one page at a time via a Kernel-owned scratch window avoids touching Limine's
+    /// page tables and guarantees `PML4[0]` is empty and all 3 scratch frames are reclaimed
+    /// before `VmmReady`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_kernel_space_with_discovery<T, F>(
+        &mut self,
+        pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        tlb: &dyn HardwareTlb,
+        contract: &BootContract,
+        layout: KernelLayoutInfo,
+        nx_enabled: bool,
+        wp_enabled: bool,
+        static_mmio: &[PlatformMmioRegion],
+        discover: F,
+    ) -> Result<(VmmStats, T), VmmError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(u64, &mut [u8]) -> Result<(), VmmError>,
+        ) -> (T, [PlatformMmioRegion; MAX_DISCOVERED_MMIO], usize),
+    {
         if self.initialized {
             return Err(VmmError::AlreadyInitialized);
         }
@@ -320,6 +418,173 @@ impl VmmManager {
             return Err(e);
         }
 
+        // Run pre-`VmmReady` discovery using a temporary lower-half `RO+NX` 4 KiB window.
+        let prev_cr3 = tlb.read_cr3();
+        let (scratch_pdpt, scratch_pd, scratch_pt) = match (
+            pmm.allocate_frames(1, 1),
+            pmm.allocate_frames(1, 1),
+            pmm.allocate_frames(1, 1),
+        ) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            (a, b, c) => {
+                let first_err = a
+                    .as_ref()
+                    .err()
+                    .or(b.as_ref().err())
+                    .or(c.as_ref().err())
+                    .copied()
+                    .unwrap_or(crate::pmm::PmmError::FragmentedOrExhausted);
+                if let Ok(h) = a {
+                    let _ = pmm.rollback_unpublished(h);
+                }
+                if let Ok(h) = b {
+                    let _ = pmm.rollback_unpublished(h);
+                }
+                if let Ok(h) = c {
+                    let _ = pmm.rollback_unpublished(h);
+                }
+                self.rollback_kernel_init(pmm);
+                return Err(VmmError::PmmError(first_err));
+            }
+        };
+        let pdpt_phys = scratch_pdpt.start_phys();
+        let pd_phys = scratch_pd.start_phys();
+        let pt_phys = scratch_pt.start_phys();
+        let wire_res = (|| -> Result<(), VmmError> {
+            // SAFETY: Scratch frames and `root_phys` are exclusively owned 4 KiB PMM frames.
+            unsafe {
+                mem.page_mut(pdpt_phys)?.zero();
+                mem.page_mut(pd_phys)?.zero();
+                mem.page_mut(pt_phys)?.zero();
+                mem.page_mut(root_phys)?.entries[0] =
+                    PageTableEntry::from_table(pdpt_phys, false, self.phys_addr_width)?;
+                mem.page_mut(pdpt_phys)?.entries[0] =
+                    PageTableEntry::from_table(pd_phys, false, self.phys_addr_width)?;
+                mem.page_mut(pd_phys)?.entries[0] =
+                    PageTableEntry::from_table(pt_phys, false, self.phys_addr_width)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = wire_res {
+            // SAFETY: `root_phys` is exclusively owned; clear lower-half slot before freeing scratch.
+            if let Ok(root_tbl) = unsafe { mem.page_mut(root_phys) } {
+                root_tbl.entries[0] = PageTableEntry::EMPTY;
+            }
+            let _ = pmm.rollback_unpublished(scratch_pt);
+            let _ = pmm.rollback_unpublished(scratch_pd);
+            let _ = pmm.rollback_unpublished(scratch_pdpt);
+            self.rollback_kernel_init(pmm);
+            return Err(e);
+        }
+
+        tlb.write_cr3(root_phys);
+        let phys_limit = contract.phys_addr_width.exclusive_limit();
+        let nx = self.nx_enabled;
+        let width = self.phys_addr_width;
+        let (discovered, disc_mmio, disc_len) = {
+            let mut reader = |phys_addr: u64, dst: &mut [u8]| -> Result<(), VmmError> {
+                if dst.is_empty() {
+                    return Ok(());
+                }
+                let end = phys_addr
+                    .checked_add(dst.len() as u64)
+                    .ok_or(VmmError::ArithmeticOverflow)?;
+                if end > phys_limit {
+                    return Err(VmmError::PhysAddressOutOfRange);
+                }
+                // Reject reads overlapping Kernel image or Usable/Unusable/Device ranges.
+                if phys_addr < contract.kernel_image.phys_range.end()
+                    && contract.kernel_image.phys_range.start() < end
+                {
+                    return Err(VmmError::InvalidRange);
+                }
+                for idx in 0..contract.memory_map.len() {
+                    if let Some(reg) = contract.memory_map.get(idx)
+                        && matches!(
+                            reg.class,
+                            MemoryClass::Usable | MemoryClass::Unusable | MemoryClass::Device
+                        )
+                        && phys_addr < reg.range.end()
+                        && reg.range.start() < end
+                    {
+                        return Err(VmmError::InvalidRange);
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                {
+                    let _ = (nx, width, pt_phys);
+                    Err(VmmError::HardwareAccessFailed)
+                }
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                {
+                    let mut copied = 0usize;
+                    while copied < dst.len() {
+                        let cur_pa = phys_addr + copied as u64;
+                        let page_pa = cur_pa & !(PAGE_SIZE - 1);
+                        let in_page = (cur_pa & (PAGE_SIZE - 1)) as usize;
+                        let chunk = (PAGE_SIZE as usize - in_page).min(dst.len() - copied);
+                        let leaf = PageTableEntry::from_leaf(
+                            page_pa,
+                            MapPermissions::KERNEL_R,
+                            nx,
+                            width,
+                        )?;
+                        // SAFETY: `pt_phys` is our exclusively owned scratch PT for `TEMP_BOOTSTRAP_READ_VA`.
+                        unsafe {
+                            mem.page_mut(pt_phys)?.entries[1] = leaf;
+                        }
+                        tlb.invlpg(TEMP_BOOTSTRAP_READ_VA);
+                        // SAFETY: `TEMP_BOOTSTRAP_READ_VA` maps `page_pa` RO+NX in the active `root_phys`
+                        // and `in_page + chunk <= PAGE_SIZE`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                (TEMP_BOOTSTRAP_READ_VA + in_page as u64) as *const u8,
+                                dst[copied..].as_mut_ptr(),
+                                chunk,
+                            );
+                        }
+                        // SAFETY: Unmap temporary PTE immediately after copying this page chunk.
+                        unsafe {
+                            mem.page_mut(pt_phys)?.entries[1] = PageTableEntry::EMPTY;
+                        }
+                        tlb.invlpg(TEMP_BOOTSTRAP_READ_VA);
+                        copied += chunk;
+                    }
+                    Ok(())
+                }
+            };
+            discover(&mut reader)
+        };
+
+        // Unconditionally clear `PML4[0]`, flush lower-half TLB entries, and reclaim scratch PT frames.
+        // SAFETY: `root_phys` is our active exclusively owned Kernel PML4.
+        let clear_res = unsafe { mem.page_mut(root_phys) }.map(|root_tbl| {
+            root_tbl.entries[0] = PageTableEntry::EMPTY;
+        });
+        tlb.write_cr3(root_phys);
+        let _ = pmm.rollback_unpublished(scratch_pt);
+        let _ = pmm.rollback_unpublished(scratch_pd);
+        let _ = pmm.rollback_unpublished(scratch_pdpt);
+        if let Err(e) = clear_res {
+            tlb.write_cr3(prev_cr3);
+            self.rollback_kernel_init(pmm);
+            return Err(e);
+        }
+
+        let bounded_disc = disc_len.min(MAX_DISCOVERED_MMIO);
+        if let Err(e) = self.map_platform_mmio_regions(pmm, mem, contract, static_mmio) {
+            tlb.write_cr3(prev_cr3);
+            self.rollback_kernel_init(pmm);
+            return Err(e);
+        }
+        if let Err(e) =
+            self.map_platform_mmio_regions(pmm, mem, contract, &disc_mmio[..bounded_disc])
+        {
+            tlb.write_cr3(prev_cr3);
+            self.rollback_kernel_init(pmm);
+            return Err(e);
+        }
+
         self.vmm_id = vmm_id;
         self.initialized = true;
         self.active_slot = None;
@@ -327,7 +592,69 @@ impl VmmManager {
         if (tlb.read_cr3() & !0xFFF) != root_phys {
             return Err(VmmError::HardwareAccessFailed);
         }
-        Ok(self.stats())
+        Ok((self.stats(), discovered))
+    }
+
+    fn map_platform_mmio_regions(
+        &mut self,
+        pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        contract: &BootContract,
+        mmio: &[PlatformMmioRegion],
+    ) -> Result<(), VmmError> {
+        let phys_limit = contract.phys_addr_width.exclusive_limit();
+        for reg in mmio {
+            if reg.page_count == 0 {
+                return Err(VmmError::ZeroLengthRange);
+            }
+            if reg.virt_base < KERNEL_MMIO_BASE
+                || (reg.virt_base & (PAGE_SIZE - 1)) != 0
+                || (reg.phys_base & (PAGE_SIZE - 1)) != 0
+            {
+                return Err(VmmError::InvalidRange);
+            }
+            let bytes = reg
+                .page_count
+                .checked_mul(PAGE_SIZE)
+                .ok_or(VmmError::ArithmeticOverflow)?;
+            let phys_end = reg
+                .phys_base
+                .checked_add(bytes)
+                .ok_or(VmmError::ArithmeticOverflow)?;
+            let virt_end = reg
+                .virt_base
+                .checked_add(bytes)
+                .ok_or(VmmError::ArithmeticOverflow)?;
+            if phys_end > phys_limit {
+                return Err(VmmError::PhysAddressOutOfRange);
+            }
+            if virt_end < reg.virt_base {
+                return Err(VmmError::ArithmeticOverflow);
+            }
+            // Refuse to map Usable RAM as uncacheable MMIO.
+            for idx in 0..contract.memory_map.len() {
+                if let Some(m) = contract.memory_map.get(idx)
+                    && m.class == MemoryClass::Usable
+                    && reg.phys_base < m.range.end()
+                    && m.range.start() < phys_end
+                {
+                    return Err(VmmError::InvalidRange);
+                }
+            }
+            for p in 0..reg.page_count {
+                let va = reg.virt_base + p * PAGE_SIZE;
+                let pa = reg.phys_base + p * PAGE_SIZE;
+                self.map_kernel_4k_cached(
+                    pmm,
+                    mem,
+                    va,
+                    pa,
+                    MapPermissions::KERNEL_RW,
+                    super::paging::CacheMode::Uncacheable,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn rollback_kernel_init(&mut self, pmm: &mut PmmAllocator) {
@@ -422,6 +749,25 @@ impl VmmManager {
         phys: u64,
         perms: MapPermissions,
     ) -> Result<(), VmmError> {
+        self.map_kernel_4k_cached(
+            pmm,
+            mem,
+            vaddr_u64,
+            phys,
+            perms,
+            super::paging::CacheMode::WriteBack,
+        )
+    }
+
+    fn map_kernel_4k_cached(
+        &mut self,
+        pmm: &mut PmmAllocator,
+        mem: &mut dyn PhysPageAccessor,
+        vaddr_u64: u64,
+        phys: u64,
+        perms: MapPermissions,
+        cache: super::paging::CacheMode,
+    ) -> Result<(), VmmError> {
         let vaddr = VirtAddr::new_aligned(vaddr_u64)?;
         let root_phys = self.kernel_root_phys;
         let width = self.phys_addr_width;
@@ -458,7 +804,7 @@ impl VmmManager {
             &mut self.kernel_pt_len,
         )?;
 
-        let leaf = PageTableEntry::from_leaf(phys, perms, nx, width)?;
+        let leaf = PageTableEntry::from_leaf_cached(phys, perms, cache, nx, width)?;
         // SAFETY: `pt_phys` is a valid Kernel-owned 4 KiB page-table frame.
         let pt = unsafe { mem.page_mut(pt_phys) }?;
         if pt.entries[vaddr.pt_index()].is_present() {
@@ -1616,6 +1962,60 @@ impl VmmSlot {
         nx_enabled: bool,
         wp_enabled: bool,
     ) -> Result<VmmStats, VmmError> {
+        self.init_kernel_space_with_mmio(mem, tlb, contract, layout, nx_enabled, wp_enabled, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_kernel_space_with_mmio(
+        &self,
+        mem: &mut dyn PhysPageAccessor,
+        tlb: &dyn HardwareTlb,
+        contract: &BootContract,
+        layout: KernelLayoutInfo,
+        nx_enabled: bool,
+        wp_enabled: bool,
+        mmio: &[PlatformMmioRegion],
+    ) -> Result<VmmStats, VmmError> {
+        self.init_kernel_space_with_discovery(
+            mem,
+            tlb,
+            contract,
+            layout,
+            nx_enabled,
+            wp_enabled,
+            mmio,
+            |_read_phys| {
+                (
+                    (),
+                    [PlatformMmioRegion {
+                        virt_base: 0,
+                        phys_base: 0,
+                        page_count: 0,
+                    }; MAX_DISCOVERED_MMIO],
+                    0,
+                )
+            },
+        )
+        .map(|(stats, ())| stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_kernel_space_with_discovery<T, F>(
+        &self,
+        mem: &mut dyn PhysPageAccessor,
+        tlb: &dyn HardwareTlb,
+        contract: &BootContract,
+        layout: KernelLayoutInfo,
+        nx_enabled: bool,
+        wp_enabled: bool,
+        static_mmio: &[PlatformMmioRegion],
+        discover: F,
+    ) -> Result<(VmmStats, T), VmmError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(u64, &mut [u8]) -> Result<(), VmmError>,
+        ) -> (T, [PlatformMmioRegion; MAX_DISCOVERED_MMIO], usize),
+    {
         if self
             .init_state
             .compare_exchange(VMM_UNINIT, VMM_INITING, Ordering::AcqRel, Ordering::Acquire)
@@ -1633,13 +2033,23 @@ impl VmmSlot {
             }
         };
         let res = KERNEL_PMM.with_allocator(|pmm| {
-            vmm_guard.init_kernel_space(pmm, mem, tlb, contract, layout, nx_enabled, wp_enabled)
+            vmm_guard.init_kernel_space_with_discovery(
+                pmm,
+                mem,
+                tlb,
+                contract,
+                layout,
+                nx_enabled,
+                wp_enabled,
+                static_mmio,
+                discover,
+            )
         });
         drop(vmm_guard);
         match res {
-            Ok(Ok(stats)) => {
+            Ok(Ok(out)) => {
                 self.init_state.store(VMM_READY, Ordering::Release);
-                Ok(stats)
+                Ok(out)
             }
             Ok(Err(e)) => {
                 self.init_state.store(VMM_UNINIT, Ordering::Release);

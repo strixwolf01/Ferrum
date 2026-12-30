@@ -7,7 +7,10 @@
 //! Debug builds validate rank ordering and non-recursion in fixed-capacity storage;
 //! Release builds track only an `active_locks` counter.
 
+#[cfg(debug_assertions)]
 use core::cell::UnsafeCell;
+#[cfg(debug_assertions)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use super::SyncError;
@@ -111,18 +114,21 @@ impl DebugLockStack {
 pub struct LockTracker {
     active_locks: AtomicU16,
     #[cfg(debug_assertions)]
+    stack_busy: AtomicBool,
+    #[cfg(debug_assertions)]
     stack: UnsafeCell<DebugLockStack>,
 }
 
-// SAFETY: `active_locks` is atomic; in Debug builds `stack` is only accessed
-// on the single-core CPU with local interrupts disabled on freestanding x86_64
-// (or thread-locally in host tests).
+// SAFETY: `active_locks` is atomic; in Debug builds `stack` is serialized by `stack_busy`
+// (and local interrupts are disabled around access on freestanding x86_64).
 unsafe impl Sync for LockTracker {}
 
 impl LockTracker {
     pub const fn new() -> Self {
         Self {
             active_locks: AtomicU16::new(0),
+            #[cfg(debug_assertions)]
+            stack_busy: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             stack: UnsafeCell::new(DebugLockStack::new()),
         }
@@ -137,9 +143,16 @@ impl LockTracker {
         {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             let was_if = crate::irq::save_and_disable_interrupts();
-            // SAFETY: Single-core CPU-local state (or host thread-local); local IRQ disabled
-            // on freestanding x86_64 so Hard IRQ cannot concurrently mutate `stack`.
+            while self
+                .stack_busy
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `stack_busy` held exclusively (and local IRQ disabled on freestanding x86_64).
             let res = unsafe { (*self.stack.get()).push(rank, lock_ptr) };
+            self.stack_busy.store(false, Ordering::Release);
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             crate::irq::restore_interrupts(was_if);
             res?;
@@ -158,9 +171,16 @@ impl LockTracker {
         {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             let was_if = crate::irq::save_and_disable_interrupts();
-            // SAFETY: Single-core CPU-local state (or host thread-local); local IRQ disabled
-            // on freestanding x86_64.
+            while self
+                .stack_busy
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `stack_busy` held exclusively (and local IRQ disabled on freestanding x86_64).
             let res = unsafe { (*self.stack.get()).pop(lock_ptr) };
+            self.stack_busy.store(false, Ordering::Release);
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             crate::irq::restore_interrupts(was_if);
             res?;

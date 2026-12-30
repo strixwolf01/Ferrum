@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 default = []
 user-bin = []
+
+[dependencies]
+ferrum-abi = { path = "../ferrum-abi" }
 
 [[bin]]
 name = "ring3-integration-test"

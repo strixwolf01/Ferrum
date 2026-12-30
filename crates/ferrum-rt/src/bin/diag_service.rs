@@ -10,6 +10,9 @@
 //! Communicates exclusively through the published `v1` syscall ABI and explicitly
 //! provisioned Capabilities (`UserBootInfo`).
 
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+compile_error!("diag-service must be built for x86_64-unknown-none");
+
 use core::panic::PanicInfo;
 
 use ferrum_rt::diag_proto::{
@@ -20,8 +23,9 @@ use ferrum_rt::diag_proto::{
 };
 use ferrum_rt::{
     ABI_VERSION_1, ERR_DOMAIN_MISMATCH, ERR_PERM_DENIED, ERR_WOULD_BLOCK, MAX_ABI_INLINE_PAYLOAD,
-    UserAbiInfo, UserBootInfo, UserCompletionToken, UserIpcRecvRes, UserIpcSendReq, sys_abi_info,
-    sys_diag_write, sys_ipc_recv, sys_ipc_send, sys_ipc_wait, sys_proc_exit,
+    UserAbiInfo, UserBootInfo, UserCompletionToken, UserIpcRecvRes, UserIpcSendReq,
+    WAIT_COND_READABLE, sys_abi_info, sys_diag_write, sys_ipc_recv, sys_ipc_send, sys_ipc_wait,
+    sys_proc_exit,
 };
 
 /// Hard bound on requests processed per service instance (no unbounded loops).
@@ -31,8 +35,6 @@ const MAX_SERVICE_REQUESTS: usize = 16;
 const EXIT_RESP_SEND_AFTER_COMMIT: u64 = 31;
 /// Distinct exit code when response send failed without a committed side effect.
 const EXIT_RESP_SEND_FAILED: u64 = 32;
-
-const IPC_WAIT_READABLE: u64 = 0;
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
@@ -48,6 +50,7 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
 
     // Verify Ring 3 execution (CPL == 3).
     let cs: u16;
+    // SAFETY: Reading the CS segment selector is unprivileged and non-mutating.
     unsafe {
         core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
     }
@@ -98,7 +101,7 @@ pub extern "C" fn _start(boot_info_ptr: *const UserBootInfo) -> ! {
         if sys_ipc_wait(
             boot.ipc_ep_handle,
             boot.ipc_ep_cap,
-            IPC_WAIT_READABLE,
+            WAIT_COND_READABLE,
             (iter as u64) + 1,
             0,
         ) != Ok(1)

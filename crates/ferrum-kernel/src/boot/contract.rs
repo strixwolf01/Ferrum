@@ -634,6 +634,7 @@ impl BootContractSlot {
             return Err(BootError::AlreadyPublished);
         }
 
+        // SAFETY: Exclusive writer while state is SLOT_PUBLISHING.
         let ptr = unsafe { (*self.value.get()).as_mut_ptr() };
         // SAFETY: Exclusive writer while state is SLOT_PUBLISHING.
         unsafe {

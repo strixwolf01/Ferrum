@@ -664,6 +664,7 @@ fn f03_ownership_reconciles_with_final_normalized_map() {
         RawLimineMemEntry {
             base: 0x130_0000,
             length: 0x10_0000,
+            // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
             entry_type: unsafe { core::mem::transmute::<u64, EntryType>(99) },
         },
         // Conflicting reclaimable: FirmwareReclaimable [0x140_0000, 0x150_0000) -> Reserved
@@ -932,12 +933,14 @@ fn r02_reserved_mapped_entry_maps_to_reserved_and_never_released() {
         RawLimineMemEntry {
             base: 0x30_0000,
             length: 0x10_0000,
+            // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
             entry_type: unsafe { core::mem::transmute::<u64, EntryType>(8) },
         },
         // Genuinely unrecognized type remains Unknown
         RawLimineMemEntry {
             base: 0x60_0000,
             length: 0x10_0000,
+            // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
             entry_type: unsafe { core::mem::transmute::<u64, EntryType>(99) },
         },
     ];
@@ -966,6 +969,7 @@ fn r02_reserved_mapped_entry_maps_to_reserved_and_never_released() {
         .expect("RESERVED_MAPPED segment present");
     assert_eq!(reserved_mapped_seg.class, MemoryClass::Reserved);
 
+    // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
     let unknown_type = unsafe { core::mem::transmute::<u64, EntryType>(99) };
     assert_eq!(
         super::limine::map_entry_type(unknown_type, 4),
@@ -1122,7 +1126,9 @@ fn r03_elf64_valid_et_exec_et_dyn_multi_segment_gaps_and_bss() {
 #[test]
 fn r02_revision_aware_reserved_mapped_classification() {
     let width = test_width();
+    // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
     let type_8 = unsafe { core::mem::transmute::<u64, EntryType>(8) };
+    // SAFETY: `EntryType` is `#[repr(transparent)]` over `u64` in pinned `limine = "=0.5.0"`.
     let type_99 = unsafe { core::mem::transmute::<u64, EntryType>(99) };
 
     // Revision 3: raw type 8 is unrecognized -> Unknown; revision 4: -> Reserved.

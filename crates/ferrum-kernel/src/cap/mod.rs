@@ -9,6 +9,8 @@
 pub mod capability;
 pub mod handle;
 #[cfg(test)]
+mod prop_tests;
+#[cfg(test)]
 mod tests;
 pub mod transfer;
 

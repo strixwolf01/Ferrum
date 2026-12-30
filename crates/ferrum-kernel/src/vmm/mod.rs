@@ -9,14 +9,16 @@ pub mod paging;
 mod tests;
 
 pub use address_space::{
-    AddressSpaceHandle, AddressSpacePin, AddressSpaceRef, AddressSpaceState, KERNEL_VMM,
-    KernelLayoutInfo, MAX_ADDRESS_SPACES, MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE,
-    MAX_PT_FRAMES_PER_SPACE, MAX_USER_COPY_LEN, MAX_USER_COPY_PAGES, MAX_USER_COPY_PINS,
-    MappingRecord, UserCopyPin, VmmManager, VmmSlot, VmmStats,
+    AddressSpaceHandle, AddressSpacePin, AddressSpaceRef, AddressSpaceState, KERNEL_MMIO_BASE,
+    KERNEL_MMIO_IOAPIC_VA, KERNEL_MMIO_LAPIC_VA, KERNEL_VMM, KernelLayoutInfo, MAX_ADDRESS_SPACES,
+    MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE, MAX_PT_FRAMES_PER_SPACE, MAX_USER_COPY_LEN,
+    MAX_USER_COPY_PAGES, MAX_USER_COPY_PINS, MappingRecord, PlatformMmioRegion, UserCopyPin,
+    VmmManager, VmmSlot, VmmStats,
 };
 pub use fault::{PageFaultClass, PageFaultInfo, classify_page_fault};
 pub use paging::{
-    HardwareTlb, HhdmPageAccessor, KERNEL_HALF_BASE, MapPermissions, PAGE_SIZE, PTE_GLOBAL,
-    PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PageTable, PageTableEntry,
-    PhysPageAccessor, USER_HALF_END, VirtAddr, VirtRange, VmmError,
+    CacheMode, HardwareTlb, HhdmPageAccessor, KERNEL_HALF_BASE, MapPermissions, PAGE_SIZE,
+    PTE_CACHE_DISABLE, PTE_GLOBAL, PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER,
+    PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable, PageTableEntry, PhysPageAccessor, USER_HALF_END,
+    VirtAddr, VirtRange, VmmError,
 };

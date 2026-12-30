@@ -7,9 +7,9 @@ use std::boxed::Box;
 use std::vec::Vec;
 
 use crate::boot::{
-    BootContract, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo, MemoryClass,
-    PhysAddrWidth, PhysRange, RawMemoryRegion, ReservationKind, ReservationOverlay,
-    normalize_memory_map_into,
+    BootContract, BootError, BootloaderInfo, BoundedBytes, CapacityKind, KernelImageInfo,
+    MAX_RAW_MEMORY_MAP_ENTRIES, MemoryClass, NormalizedMemoryMap, PhysAddrWidth, PhysRange,
+    RawMemoryRegion, ReservationKind, ReservationOverlay, normalize_memory_map_into,
 };
 use crate::pmm::{
     FRAME_SIZE, MAX_ALLOCATED_EXTENTS, MAX_FREE_EXTENTS, PmmAllocator, PmmError, PmmSlot,
@@ -213,19 +213,39 @@ fn pmm_mem007_mem008_identity_generations_rollback_and_quarantine() {
 #[test]
 fn pmm_metadata_exhaustion_and_property_invariants() {
     let w = PhysAddrWidth::new(36).unwrap();
+    // Verify MAX_RAW_MEMORY_MAP_ENTRIES saturation cleanly (256 disjoint usable regions succeed,
+    // 257 fails closed with CapacityOverflow(RawMemoryMap)), and MAX_ALLOCATED_EXTENTS exhaustion
+    // returns MetadataExhausted.
     let mut raw = Vec::new();
-    // Create 1025 disjoint 1-frame usable regions (exceeds MAX_FREE_EXTENTS = 1024).
-    for i in 0..(MAX_FREE_EXTENTS + 1) {
+    for i in 0..MAX_RAW_MEMORY_MAP_ENTRIES {
         let base = 0x100_000 + (i as u64) * 0x2000;
         raw.push(RawMemoryRegion {
             range: PhysRange::from_base_len(base, FRAME_SIZE, w).unwrap(),
             class: MemoryClass::Usable,
         });
     }
-    // NormalizedMemoryMap has MAX_NORMALIZED_REGIONS = 1024, so use 512 raw regions in 1 contract
-    // and test slot exhaustion at MAX_ALLOCATED_EXTENTS = 1024 instead.
-    raw.truncate(1);
-    raw[0] = RawMemoryRegion {
+    let full_contract = build_test_contract(&raw, &[]);
+    let mut pmm_full = Box::new(PmmAllocator::uninit());
+    pmm_full.init_from_boot_contract(&full_contract).unwrap();
+    assert!(pmm_full.verify_accounting().is_ok());
+
+    raw.push(RawMemoryRegion {
+        range: PhysRange::from_base_len(
+            0x100_000 + (MAX_RAW_MEMORY_MAP_ENTRIES as u64) * 0x2000,
+            FRAME_SIZE,
+            w,
+        )
+        .unwrap(),
+        class: MemoryClass::Usable,
+    });
+    let mut ovf_diags = full_contract.diagnostics;
+    let mut ovf_map = NormalizedMemoryMap::new();
+    assert_eq!(
+        normalize_memory_map_into(&raw, &[], w, &mut ovf_diags, &mut ovf_map),
+        Err(BootError::CapacityOverflow(CapacityKind::RawMemoryMap))
+    );
+
+    let single = [RawMemoryRegion {
         range: PhysRange::from_base_len(
             0x100_000,
             (MAX_ALLOCATED_EXTENTS as u64 + 10) * FRAME_SIZE,
@@ -233,8 +253,8 @@ fn pmm_metadata_exhaustion_and_property_invariants() {
         )
         .unwrap(),
         class: MemoryClass::Usable,
-    };
-    let contract = build_test_contract(&raw, &[]);
+    }];
+    let contract = build_test_contract(&single, &[]);
     let mut pmm = Box::new(PmmAllocator::uninit());
     pmm.init_from_boot_contract(&contract).unwrap();
 

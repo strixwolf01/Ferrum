@@ -7,4 +7,4 @@ cd "$repo_root"
 cargo build --locked --release --package ferrum-kernel --target x86_64-unknown-none
 printf '\nKernel crate build completed.\n'
 printf 'Artifact directory: %s\n' "$repo_root/target/x86_64-unknown-none/release"
-printf 'Note: WP-00 does not yet produce a bootable image; boot entry and image packaging are introduced by WP-01/WP-02.\n'
+printf 'Note: builds the freestanding library crate; pass --bin kernel --features kernel-image (or run scripts/verify-qemu-runtime.py) for the bootable UEFI Kernel image.\n'

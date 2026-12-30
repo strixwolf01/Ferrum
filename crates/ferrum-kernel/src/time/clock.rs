@@ -44,11 +44,15 @@ impl MonotonicInstant {
     }
 }
 
-/// Lock-free single-core monotonic clock updated by timer IRQ and readable from Kernel context.
+/// Lock-free single-core monotonic clock updated by timer IRQ (and optionally
+/// refined by a calibrated Invariant TSC) and readable from Kernel context.
 pub struct MonotonicClock {
     ticks: AtomicU64,
     ns_per_tick: AtomicU64,
     last_ns: AtomicU64,
+    tsc_hz: AtomicU64,
+    tsc_base: AtomicU64,
+    tsc_base_ns: AtomicU64,
 }
 
 impl MonotonicClock {
@@ -57,11 +61,46 @@ impl MonotonicClock {
             ticks: AtomicU64::new(0),
             ns_per_tick: AtomicU64::new(ns_per_tick),
             last_ns: AtomicU64::new(0),
+            tsc_hz: AtomicU64::new(0),
+            tsc_base: AtomicU64::new(0),
+            tsc_base_ns: AtomicU64::new(0),
         }
     }
 
     pub fn configure_ns_per_tick(&self, ns_per_tick: u64) {
         self.ns_per_tick.store(ns_per_tick, Ordering::Release);
+    }
+
+    /// Enables Invariant-TSC monotonic refinement after frequency verification.
+    pub fn configure_invariant_tsc(&self, tsc_hz: u64, base_tsc: u64) {
+        if tsc_hz == 0 {
+            return;
+        }
+        let base_ns = self.last_ns.load(Ordering::Acquire);
+        self.tsc_base.store(base_tsc, Ordering::Release);
+        self.tsc_base_ns.store(base_ns, Ordering::Release);
+        self.tsc_hz.store(tsc_hz, Ordering::Release);
+    }
+
+    pub fn has_invariant_tsc(&self) -> bool {
+        self.tsc_hz.load(Ordering::Acquire) != 0
+    }
+
+    /// Computes a non-decreasing monotonic instant from a raw TSC sample when
+    /// calibrated Invariant TSC is enabled; falls back to tick-based `now()` otherwise.
+    pub fn now_with_tsc(&self, raw_tsc: u64) -> MonotonicInstant {
+        let hz = self.tsc_hz.load(Ordering::Acquire);
+        if hz == 0 {
+            return self.now();
+        }
+        let base_tsc = self.tsc_base.load(Ordering::Acquire);
+        let base_ns = self.tsc_base_ns.load(Ordering::Acquire);
+        let delta_cycles = raw_tsc.saturating_sub(base_tsc);
+        let delta_ns = ((delta_cycles as u128).saturating_mul(1_000_000_000u128) / (hz as u128))
+            .min(u64::MAX as u128) as u64;
+        let candidate = base_ns.saturating_add(delta_ns);
+        let prev = self.last_ns.fetch_max(candidate, Ordering::AcqRel);
+        MonotonicInstant::from_nanos(if candidate > prev { candidate } else { prev })
     }
 
     /// Advances the monotonic clock by one timer tick from hard IRQ context.
@@ -114,5 +153,16 @@ mod tests {
             0
         );
         assert!(MonotonicInstant::from_nanos(100).has_reached(MonotonicInstant::from_nanos(100)));
+
+        // Invariant TSC refinement stays strictly monotonic under forward & backward samples.
+        assert!(!clk.has_invariant_tsc());
+        clk.configure_invariant_tsc(1_000_000_000, 10_000); // 1 ns per cycle
+        assert!(clk.has_invariant_tsc());
+        let t_a = clk.now_with_tsc(15_000);
+        let t_b = clk.now_with_tsc(12_000); // backward jitter
+        let t_c = clk.now_with_tsc(5_000); // before base
+        assert!(t_a >= MonotonicInstant::from_nanos(20_000_000));
+        assert!(t_b >= t_a);
+        assert!(t_c >= t_b);
     }
 }

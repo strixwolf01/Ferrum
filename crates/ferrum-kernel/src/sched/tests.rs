@@ -2,6 +2,8 @@
 
 use std::boxed::Box;
 
+use std::vec::Vec;
+
 use crate::cap::{
     CapScope, RIGHT_READ, RIGHT_USE, ResourceIdentity, ResourceKind, ResourceRights,
     RevocationAuthority,
@@ -17,12 +19,10 @@ use crate::thread::{
     ThreadState, host_dummy_trampoline,
 };
 
-#[repr(C, align(16))]
-struct TestStack([u8; 16 * 1024]);
-
-fn boxed_stack() -> (Box<TestStack>, KernelStackDescriptor) {
-    let mut b = Box::new(TestStack([0u8; 16 * 1024]));
-    let bot = b.0.as_mut_ptr() as usize;
+fn boxed_stack() -> (Vec<u128>, KernelStackDescriptor) {
+    // Moving a `Vec` keeps the heap allocation's backing tag intact under Stacked Borrows / Miri.
+    let mut b = std::vec![0u128; 1024];
+    let bot = b.as_mut_ptr() as usize;
     let top = bot + 16 * 1024;
     (
         b,
