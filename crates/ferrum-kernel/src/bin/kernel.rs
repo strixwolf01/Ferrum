@@ -1291,22 +1291,23 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         let pit_ch2 = X86PitCh2Io;
         if let Some(ref madt) = madt_opt {
             let mut ioapic_gsi_bases = [0u32; MAX_IOAPICS];
-            let mut ioapics = core::array::from_fn(|idx| {
-                if idx < madt.ioapic_count {
-                    let Some(ioapic_entry) = madt.ioapics[idx] else {
-                        return None;
-                    };
+            let mut ioapics: [Option<IoApic<X86Mmio32>>; MAX_IOAPICS] =
+                core::array::from_fn(|idx| {
+                    if idx < madt.ioapic_count {
+                        let Some(ioapic_entry) = madt.ioapics[idx] else {
+                            emit_fatal_and_halt(EVENT_STAGE, b"missing MADT I/O APIC entry");
+                        };
                     ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
                     let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
                     // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
-                    Some(IoApic::new(
-                        unsafe { X86Mmio32::new(ioapic_va as usize) },
-                        ioapic_entry.gsi_base,
-                    ))
-                } else {
-                    None
-                }
-            });
+                        Some(IoApic::new(
+                            unsafe { X86Mmio32::new(ioapic_va as usize) },
+                            ioapic_entry.gsi_base,
+                        ))
+                    } else {
+                        None
+                    }
+                });
             // Initialization masks every present controller; range validation runs only after
             // all controllers are initialized. Any failure blocks APIC cutover.
             let ioapic_entry_counts = match init_and_mask_ioapic_set(&mut ioapics) {
@@ -1316,7 +1317,6 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             let ioapic_total_entries = ioapic_entry_counts
                 .iter()
                 .fold(0u16, |total, entries| total + (*entries as u16));
-            let ioapic_ok = true;
             #[cfg(feature = "test-wp14-platform")]
             {
                 wp14_ioapic_entries = ioapic_entry_counts;
@@ -1337,8 +1337,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             {
                 wp14_tsc = tsc_res;
             }
-            if ioapic_ok
-                && lapic_init_res.is_ok()
+            if lapic_init_res.is_ok()
                 && let Ok(initial_count) = cal_res
                 && VECTOR_TABLE
                     .bind_external_vector(VECTOR_APIC_TIMER, IrqSource::LapicTimer)
