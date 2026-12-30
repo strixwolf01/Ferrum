@@ -54,6 +54,7 @@ use ferrum_kernel::irq::{
 };
 use ferrum_kernel::platform::{
     AcpiError, ClosureAcpiReader, IoApic, LocalApic, MAX_IOAPICS, TscAssessment, X86Mmio32,
+    init_and_mask_ioapic_set,
     X86PitCh2Io, assess_and_calibrate_tsc, calibrate_lapic_timer, discover_madt,
     probe_platform_cpu_caps, validate_xapic_caps,
 };
@@ -1289,38 +1290,33 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     if want_apic {
         let pit_ch2 = X86PitCh2Io;
         if let Some(ref madt) = madt_opt {
-            let mut ioapic_entry_counts = [0u8; MAX_IOAPICS];
             let mut ioapic_gsi_bases = [0u32; MAX_IOAPICS];
-            let mut ioapic_ok = madt.ioapic_count > 0 && madt.ioapic_count <= MAX_IOAPICS;
-            let mut ioapic_total_entries = 0u16;
-            for idx in 0..madt.ioapic_count.min(MAX_IOAPICS) {
-                let Some(ioapic_entry) = madt.ioapics[idx] else {
-                    ioapic_ok = false;
-                    break;
-                };
-                let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
-                // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
-                let mut ioapic = IoApic::new(
-                    unsafe { X86Mmio32::new(ioapic_va as usize) },
-                    ioapic_entry.gsi_base,
-                );
-                match ioapic.init_and_mask_all() {
-                    Ok(entries) => {
-                        ioapic_entry_counts[idx] = entries;
-                        ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
-                        ioapic_total_entries = ioapic_total_entries.saturating_add(entries as u16);
-                    }
-                    Err(_) => {
-                        ioapic_ok = false;
-                        break;
-                    }
+            let mut ioapics = core::array::from_fn(|idx| {
+                if idx < madt.ioapic_count {
+                    let Some(ioapic_entry) = madt.ioapics[idx] else {
+                        return None;
+                    };
+                    ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
+                    let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
+                    // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
+                    Some(IoApic::new(
+                        unsafe { X86Mmio32::new(ioapic_va as usize) },
+                        ioapic_entry.gsi_base,
+                    ))
+                } else {
+                    None
                 }
-            }
-            // If any discovered controller cannot be proven masked, do not enable interrupts
-            // under an ambiguous PIC/IOAPIC ownership state.
-            if !ioapic_ok {
-                emit_fatal_and_halt(EVENT_STAGE, b"ioapic mask-all failed");
-            }
+            });
+            // Initialization masks every present controller; range validation runs only after
+            // all controllers are initialized. Any failure blocks APIC cutover.
+            let ioapic_entry_counts = match init_and_mask_ioapic_set(&mut ioapics) {
+                Ok(counts) => counts,
+                Err(_) => emit_fatal_and_halt(EVENT_STAGE, b"ioapic initialization or GSI range validation failed"),
+            };
+            let ioapic_total_entries = ioapic_entry_counts
+                .iter()
+                .fold(0u16, |total, entries| total + (*entries as u16));
+            let ioapic_ok = true;
             #[cfg(feature = "test-wp14-platform")]
             {
                 wp14_ioapic_entries = ioapic_entry_counts;

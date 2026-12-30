@@ -24,6 +24,8 @@ const RTE_DESTINATION_MASK: u64 = 0xFF << 56;
 pub enum IoApicError {
     InvalidEntryCount,
     InvalidGsi,
+    InvalidGsiRange,
+    OverlappingGsiRanges,
     InvalidVector,
     ReadbackFailed,
 }
@@ -131,6 +133,14 @@ impl<M: Mmio32> IoApic<M> {
             return Err(IoApicError::ReadbackFailed);
         }
         self.write_reg(base + 1, (rte >> 32) as u32);
+
+        // Verify the destination while the old low dword is still masked. If the high-dword
+        // write did not take effect, return without ever publishing an unmasked low dword.
+        let expected_destination = (rte >> 32) as u32;
+        if self.read_reg(base + 1) != expected_destination {
+            return Err(IoApicError::ReadbackFailed);
+        }
+
         self.write_reg(base, rte as u32);
 
         let readback = self.read_rte(idx);
@@ -153,6 +163,50 @@ impl<M: Mmio32> IoApic<M> {
     }
 }
 
+/// Initializes every present controller, proves all RTEs masked, then rejects invalid
+/// or overlapping GSI ranges. Callers must not switch interrupt-controller ownership on error.
+pub fn init_and_mask_ioapic_set<M: Mmio32, const N: usize>(
+    ioapics: &mut [Option<IoApic<M>>; N],
+) -> Result<[u8; N], IoApicError> {
+    let mut counts = [0u8; N];
+    for (idx, ioapic) in ioapics.iter_mut().enumerate() {
+        if let Some(controller) = ioapic.as_mut() {
+            counts[idx] = controller.init_and_mask_all()?;
+        }
+    }
+
+    for left in 0..N {
+        let Some(left_controller) = ioapics[left].as_ref() else {
+            continue;
+        };
+        let left_count = counts[left] as u32;
+        let left_end = left_controller
+            .gsi_base
+            .checked_add(left_count)
+            .ok_or(IoApicError::InvalidGsiRange)?;
+        if left_count == 0 {
+            return Err(IoApicError::InvalidGsiRange);
+        }
+        for right in (left + 1)..N {
+            let Some(right_controller) = ioapics[right].as_ref() else {
+                continue;
+            };
+            let right_count = counts[right] as u32;
+            let right_end = right_controller
+                .gsi_base
+                .checked_add(right_count)
+                .ok_or(IoApicError::InvalidGsiRange)?;
+            if right_count == 0 {
+                return Err(IoApicError::InvalidGsiRange);
+            }
+            if left_controller.gsi_base < right_end && right_controller.gsi_base < left_end {
+                return Err(IoApicError::OverlappingGsiRanges);
+            }
+        }
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +216,7 @@ mod tests {
         sel: RefCell<u32>,
         regs: RefCell<[u32; 64]>,
         writes: RefCell<Vec<(u32, u32)>>,
+        ignored_write_reg: RefCell<Option<u32>>,
     }
     impl MockIoApic {
         fn new(max_redir: u8) -> Self {
@@ -171,7 +226,12 @@ mod tests {
                 sel: RefCell::new(0),
                 regs: RefCell::new(regs),
                 writes: RefCell::new(Vec::new()),
+                ignored_write_reg: RefCell::new(None),
             }
+        }
+
+        fn ignore_writes_to(&self, reg: u32) {
+            *self.ignored_write_reg.borrow_mut() = Some(reg);
         }
     }
     impl Mmio32 for MockIoApic {
@@ -190,8 +250,10 @@ mod tests {
                 let selected = *self.sel.borrow();
                 self.writes.borrow_mut().push((selected, val));
                 let r = selected as usize;
-                if let Some(slot) = self.regs.borrow_mut().get_mut(r) {
-                    *slot = val;
+                if *self.ignored_write_reg.borrow() != Some(selected) {
+                    if let Some(slot) = self.regs.borrow_mut().get_mut(r) {
+                        *slot = val;
+                    }
                 }
             }
         }
@@ -241,5 +303,56 @@ mod tests {
         let unmasked_rte = ioapic.read_rte(2);
         assert_eq!((unmasked_rte >> 56) as u8, 0x17);
         assert_eq!((unmasked_rte & RTE_VECTOR_MASK) as u8, 0x31);
+    }
+
+    #[test]
+    fn ioapic_destination_readback_failure_never_unmasks_route() {
+        let mut ioapic = IoApic::new(MockIoApic::new(23), 0);
+        assert_eq!(ioapic.init_and_mask_all(), Ok(24));
+        let target = IOAPIC_REG_REDTBL_BASE + 1;
+        ioapic.mmio.ignore_writes_to(target);
+
+        assert_eq!(
+            ioapic.configure_gsi(2, 0x31, 0x17, Polarity::ActiveHigh, TriggerMode::Edge, true),
+            Err(IoApicError::ReadbackFailed)
+        );
+        assert_eq!(ioapic.is_masked(2), Ok(true));
+    }
+
+    #[test]
+    fn ioapic_set_rejects_overlap_and_fails_closed_on_second_controller() {
+        let mut overlapping = [
+            Some(IoApic::new(MockIoApic::new(23), 0)),
+            Some(IoApic::new(MockIoApic::new(23), 16)),
+        ];
+        assert_eq!(
+            init_and_mask_ioapic_set(&mut overlapping),
+            Err(IoApicError::OverlappingGsiRanges)
+        );
+        assert!(overlapping.iter().flatten().all(|io| {
+            (0..io.entry_count() as u32).all(|rel| io.is_masked(io.gsi_base + rel) == Ok(true))
+        }));
+
+        let first = IoApic::new(MockIoApic::new(23), 0);
+        let second_mmio = MockIoApic::new(23);
+        second_mmio.ignore_writes_to(IOAPIC_REG_REDTBL_BASE);
+        let second = IoApic::new(second_mmio, 24);
+        let mut failing = [Some(first), Some(second)];
+        assert_eq!(
+            init_and_mask_ioapic_set(&mut failing),
+            Err(IoApicError::ReadbackFailed)
+        );
+    }
+
+    #[test]
+    fn ioapic_set_accepts_adjacent_non_overlapping_ranges() {
+        let mut controllers = [
+            Some(IoApic::new(MockIoApic::new(23), 0)),
+            Some(IoApic::new(MockIoApic::new(23), 24)),
+        ];
+        assert_eq!(
+            init_and_mask_ioapic_set(&mut controllers),
+            Ok([24, 24])
+        );
     }
 }
