@@ -264,7 +264,8 @@ pub const KERNEL_MMIO_IOAPIC_VA: u64 = KERNEL_MMIO_BASE + PAGE_SIZE;
 const TEMP_BOOTSTRAP_READ_VA: u64 = PAGE_SIZE;
 
 /// Maximum platform MMIO regions returned by pre-`VmmReady` discovery (`LAPIC` + `IOAPIC`).
-pub const MAX_DISCOVERED_MMIO: usize = 2;
+/// One LAPIC page plus one page for each bounded MADT I/O APIC entry.
+pub const MAX_DISCOVERED_MMIO: usize = 1 + crate::platform::MAX_IOAPICS;
 
 /// Validated platform MMIO range mapped Strong Uncacheable (`UC`, RW+NX, U=0)
 /// before initial `CR3` activation (`TLB-004`).

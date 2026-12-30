@@ -10,14 +10,14 @@
 |---|---|---|
 | WP-00 – WP-12 | ACCEPTED / CLOSED (WP-10–WP-12 owner-accepted 2026-12-21) | [changes/README.md](changes/README.md), [WP-12](changes/WP-12.md) |
 | WP-13 — CPU Capability Enablement | ACCEPTED / CLOSED (owner-accepted 2026-12-29) | [WP-13](changes/WP-13.md), [CPU-CAPABILITY-ENABLEMENT.md](architecture/CPU-CAPABILITY-ENABLEMENT.md) |
-| WP-14 — Kernel Engineering and x86_64 Platform Foundations | **IMPLEMENTATION COMPLETE — AWAITING OWNER REVIEW** (not accepted/closed) | [WP-14](changes/WP-14.md), [WP-14-DESIGN](changes/WP-14-DESIGN.md) |
+| WP-14 — Kernel Engineering and x86_64 Platform Foundations | **IMPLEMENTATION COMPLETE — CORRECTIVE REVISION LANDED; AWAITING OWNER REVIEW** (not accepted/closed) | [WP-14](changes/WP-14.md), [WP-14-DESIGN](changes/WP-14-DESIGN.md) |
 | WP-15 – WP-20 | Proposed, design-only; not authorized for implementation | [HYBRID-ROADMAP.md](architecture/docs/HYBRID-ROADMAP.md) |
 
 ## 2. Implemented Workspace & Architecture
 
 - **Workspace crates:** `ferrum-abi` (shared `no_std` Kernel/Userspace wire definitions, layout checks, validators), `ferrum-kernel` (freestanding `x86_64-unknown-none` soft-float Kernel + host-testable library), `ferrum-rt` (Userspace runtime, `diag-service`, `ring3-integration-test`).
 - **Frozen / Accepted baseline:** ADR-01–ADR-43 accepted; AC-01–AC-04 frozen for first slice; AC-06 frozen for first-slice architecture/safety boundaries including WP-13 addenda; AC-07 partially frozen for syscall entry/return, fault-contained user-copy, and WP-13 FP/SIMD addenda; AC-05 remains proposed/deferred; AC-08 is the verification matrix.
-- **Runtime boot path (single-core x86_64 UEFI via Limine base rev 3):** serial diagnostics → Boot Contract → NX/GDT/TSS/GS/256-entry IDT → PIC/PIT baseline & progress → PMM → pre-VMM ACPI/MADT discovery (`TLB-004`) → VMM with Strong Uncacheable (`PAT=0, PCD=1, PWT=1`) LAPIC/IOAPIC MMIO → single-core xAPIC/IOAPIC/calibrated APIC timer cutover (with explicit PIC/PIT fallback and `Invariant TSC` gating) → WP-11 diagnostic Userspace service.
+- **Runtime boot path (single-core x86_64 UEFI via Limine base rev 3):** serial diagnostics → Boot Contract → NX/GDT/TSS/GS/256-entry IDT → PIC/PIT baseline & progress → PMM → pre-VMM ACPI/MADT discovery (`TLB-004`) → VMM with Strong Uncacheable (`PAT=0, PCD=1, PWT=1`) LAPIC and all discovered I/O APIC MMIO pages → NMI UID-to-APIC-ID resolution → all-controller I/O APIC masking before single-core xAPIC/APIC-timer cutover (with PIC/PIT fallback and `Invariant TSC` gating) → WP-11 diagnostic Userspace service.
 
 ## 3. Explicitly Deferred / Out of Scope
 

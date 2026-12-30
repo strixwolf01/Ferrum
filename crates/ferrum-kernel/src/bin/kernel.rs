@@ -53,9 +53,9 @@ use ferrum_kernel::irq::{
     set_active_irq_controller,
 };
 use ferrum_kernel::platform::{
-    AcpiError, ClosureAcpiReader, IoApic, LocalApic, TscAssessment, X86Mmio32, X86PitCh2Io,
-    assess_and_calibrate_tsc, calibrate_lapic_timer, discover_madt, probe_platform_cpu_caps,
-    validate_xapic_caps,
+    AcpiError, ClosureAcpiReader, IoApic, LocalApic, MAX_IOAPICS, TscAssessment, X86Mmio32,
+    X86PitCh2Io, assess_and_calibrate_tsc, calibrate_lapic_timer, discover_madt,
+    probe_platform_cpu_caps, validate_xapic_caps,
 };
 use ferrum_kernel::pmm::KERNEL_PMM;
 use ferrum_kernel::runtime::{
@@ -68,7 +68,7 @@ use ferrum_kernel::vmm::fault::{PageFaultClass, classify_page_fault, read_cr2};
 use ferrum_kernel::vmm::paging::X86Tlb;
 use ferrum_kernel::vmm::{
     HhdmPageAccessor, KERNEL_MMIO_IOAPIC_VA, KERNEL_MMIO_LAPIC_VA, KERNEL_VMM, KernelLayoutInfo,
-    PlatformMmioRegion, VirtRange,
+    MAX_DISCOVERED_MMIO, PAGE_SIZE, PlatformMmioRegion, VirtRange,
 };
 
 core::arch::global_asm!(include_str!("../arch/x86_64/entry.S"));
@@ -1226,7 +1226,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 phys_base: 0,
                 page_count: 0,
             };
-            let mut mmio_buf = [empty; 2];
+            let mut mmio_buf = [empty; MAX_DISCOVERED_MMIO];
             if !want_apic {
                 return (None, mmio_buf, 0);
             }
@@ -1243,20 +1243,32 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             if validate_xapic_caps(&platform_caps, madt.lapic_phys_addr).is_err() {
                 return (None, mmio_buf, 0);
             }
-            let Some(ioapic) = madt.ioapics[0] else {
+            if madt.ioapic_count == 0 || madt.ioapic_count > MAX_IOAPICS {
                 return (None, mmio_buf, 0);
-            };
+            }
             mmio_buf[0] = PlatformMmioRegion {
                 virt_base: KERNEL_MMIO_LAPIC_VA,
                 phys_base: madt.lapic_phys_addr,
                 page_count: 1,
             };
-            mmio_buf[1] = PlatformMmioRegion {
-                virt_base: KERNEL_MMIO_IOAPIC_VA,
-                phys_base: ioapic.phys_addr,
-                page_count: 1,
-            };
-            (Some(madt), mmio_buf, 2)
+            for idx in 0..madt.ioapic_count {
+                let Some(ioapic) = madt.ioapics[idx] else {
+                    return (None, mmio_buf, 0);
+                };
+                if madt.ioapics[..idx]
+                    .iter()
+                    .flatten()
+                    .any(|previous| previous.phys_addr == ioapic.phys_addr)
+                {
+                    return (None, mmio_buf, 0);
+                }
+                mmio_buf[idx + 1] = PlatformMmioRegion {
+                    virt_base: KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE,
+                    phys_base: ioapic.phys_addr,
+                    page_count: 1,
+                };
+            }
+            (Some(madt), mmio_buf, madt.ioapic_count + 1)
         },
     ) else {
         emit_fatal_and_halt(EVENT_STAGE, b"vmm kernel space init failed");
@@ -1271,28 +1283,57 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
 
     // Stage 6 (WP-14): Single-core LAPIC/IOAPIC/TSC/APIC timer cutover with PIC/PIT fallback.
     #[cfg(feature = "test-wp14-platform")]
-    let (mut wp14_ioapic_entries, mut wp14_ioapic_gsi_base, mut wp14_tsc) =
-        (0u8, 0u32, TscAssessment::NonInvariantFallback);
+    let (mut wp14_ioapic_entries, mut wp14_ioapic_gsi_bases, mut wp14_ioapic_count, mut wp14_tsc) =
+        ([0u8; MAX_IOAPICS], [0u32; MAX_IOAPICS], 0u8, TscAssessment::NonInvariantFallback);
     let mut wp14_ticks = 0u64;
     if want_apic {
         let pit_ch2 = X86PitCh2Io;
         if let Some(ref madt) = madt_opt {
-            let ioapic_entry = madt.ioapics[0].unwrap();
+            let mut ioapic_entry_counts = [0u8; MAX_IOAPICS];
+            let mut ioapic_gsi_bases = [0u32; MAX_IOAPICS];
+            let mut ioapic_ok = madt.ioapic_count > 0 && madt.ioapic_count <= MAX_IOAPICS;
+            let mut ioapic_total_entries = 0u16;
+            for idx in 0..madt.ioapic_count.min(MAX_IOAPICS) {
+                let Some(ioapic_entry) = madt.ioapics[idx] else {
+                    ioapic_ok = false;
+                    break;
+                };
+                let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
+                // SAFETY: Every MADT I/O APIC page was mapped UC and supervisor-only before `VmmReady`.
+                let mut ioapic = IoApic::new(
+                    unsafe { X86Mmio32::new(ioapic_va as usize) },
+                    ioapic_entry.gsi_base,
+                );
+                match ioapic.init_and_mask_all() {
+                    Ok(entries) => {
+                        ioapic_entry_counts[idx] = entries;
+                        ioapic_gsi_bases[idx] = ioapic_entry.gsi_base;
+                        ioapic_total_entries = ioapic_total_entries.saturating_add(entries as u16);
+                    }
+                    Err(_) => {
+                        ioapic_ok = false;
+                        break;
+                    }
+                }
+            }
+            // If any discovered controller cannot be proven masked, do not enable interrupts
+            // under an ambiguous PIC/IOAPIC ownership state.
+            if !ioapic_ok {
+                emit_fatal_and_halt(EVENT_STAGE, b"ioapic mask-all failed");
+            }
             #[cfg(feature = "test-wp14-platform")]
             {
-                wp14_ioapic_gsi_base = ioapic_entry.gsi_base;
+                wp14_ioapic_entries = ioapic_entry_counts;
+                wp14_ioapic_gsi_bases = ioapic_gsi_bases;
+                wp14_ioapic_count = madt.ioapic_count as u8;
             }
-            // SAFETY: Both pages were mapped Strong Uncacheable (UC), supervisor-only before `VmmReady`.
             let lapic = LocalApic::new(unsafe { X86Mmio32::new(KERNEL_MMIO_LAPIC_VA as usize) });
-            // SAFETY: Both pages were mapped Strong Uncacheable (UC), supervisor-only before `VmmReady`.
-            let mut ioapic = IoApic::new(
-                unsafe { X86Mmio32::new(KERNEL_MMIO_IOAPIC_VA as usize) },
-                ioapic_entry.gsi_base,
-            );
-            let ioapic_res = ioapic.init_and_mask_all();
             let lapic_init_res = lapic.init(VECTOR_APIC_SPURIOUS, VECTOR_APIC_ERROR);
             if lapic_init_res.is_ok() {
-                lapic.configure_nmi_entries(&madt.nmis[..madt.nmi_count]);
+                lapic.configure_nmi_entries(
+                    &madt.nmis[..madt.nmi_count],
+                    &madt.lapics[..madt.lapic_count],
+                );
             }
             let cal_res = calibrate_lapic_timer(&lapic, &pit_ch2);
             let tsc_res = assess_and_calibrate_tsc(&platform_caps, &pit_ch2);
@@ -1300,7 +1341,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             {
                 wp14_tsc = tsc_res;
             }
-            if let Ok(entries) = ioapic_res
+            if ioapic_ok
                 && lapic_init_res.is_ok()
                 && let Ok(initial_count) = cal_res
                 && VECTOR_TABLE
@@ -1319,10 +1360,6 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 unsafe { (*core::ptr::addr_of_mut!(EARLY_PIC)).mask_all_including_cascade() }
                     .is_ok()
             {
-                #[cfg(feature = "test-wp14-platform")]
-                {
-                    wp14_ioapic_entries = entries;
-                }
                 match tsc_res {
                     TscAssessment::InvariantCrystal { hz }
                     | TscAssessment::InvariantPitCalibrated { hz } => {
@@ -1338,7 +1375,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 push_bytes(&mut msg, &mut pos, b"ApicReady id=");
                 pos += format_u64_dec(lapic.read_id() as u64, &mut msg[pos..]);
                 push_bytes(&mut msg, &mut pos, b" ioapic_rtes=");
-                pos += format_u64_dec(entries as u64, &mut msg[pos..]);
+                pos += format_u64_dec(ioapic_total_entries as u64, &mut msg[pos..]);
                 emit_info(&msg[..pos]);
                 let mut cmsg = [0u8; 64];
                 let mut cpos = 0usize;
@@ -1432,7 +1469,8 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
     #[cfg(feature = "test-wp14-platform")]
     kernel_tests::wp14::run(
         wp14_ioapic_entries,
-        wp14_ioapic_gsi_base,
+        wp14_ioapic_gsi_bases,
+        wp14_ioapic_count,
         wp14_tsc,
         wp14_ticks,
     );

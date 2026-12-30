@@ -349,10 +349,28 @@ impl<M: Mmio32> LocalApic<M> {
 
     /// Configures Local APIC `LINT0`/`LINT1` NMI delivery from validated MADT Type 4 entries
     /// (ACPI 6.5 §5.2.12.7). Preserves hardware NMI reachability (e.g. `IST2` emergency handler).
-    pub fn configure_nmi_entries(&self, nmis: &[Option<super::acpi::LapicNmiEntry>]) {
+    pub fn configure_nmi_entries(
+        &self,
+        nmis: &[Option<super::acpi::LapicNmiEntry>],
+        lapics: &[Option<super::acpi::LapicEntry>],
+    ) {
         let local_id = self.read_id();
         for nmi in nmis.iter().flatten() {
-            if nmi.acpi_processor_uid != 0xFF && nmi.acpi_processor_uid != local_id {
+            // MADT Type 4 carries an ACPI Processor UID, not a Local APIC ID.
+            // Resolve the UID through an enabled MADT Type 0 entry before targeting this LAPIC.
+            let targets_local = nmi.acpi_processor_uid == 0xFF
+                || {
+                    let mut matches = lapics.iter().flatten().filter(|entry| {
+                        entry.acpi_processor_uid == nmi.acpi_processor_uid
+                            && (entry.flags & 1) != 0
+                    });
+                    matches
+                        .next()
+                        .is_some_and(|entry| {
+                            entry.apic_id == local_id && matches.next().is_none()
+                        })
+                };
+            if !targets_local {
                 continue;
             }
             let reg = match nmi.lint {
@@ -483,20 +501,58 @@ mod tests {
             Err(ApicError::PatPa3NotUncacheable)
         );
 
-        let lapic = LocalApic::new(MockMmio::new());
+        let mock = MockMmio::new();
+        mock.write_u32(LAPIC_REG_ID, 0x2A00_0000);
+        let lapic = LocalApic::new(mock);
         assert_eq!(
             lapic.init(0xF0, 0xFE),
             Err(ApicError::InvalidSpuriousVector)
         );
         assert_eq!(lapic.init(0xFF, 0x10), Err(ApicError::InvalidErrorVector));
         assert_eq!(lapic.init(0xFF, 0xFE), Ok(()));
-        lapic.configure_nmi_entries(&[Some(super::super::acpi::LapicNmiEntry {
-            acpi_processor_uid: 0xFF,
-            polarity: super::super::acpi::Polarity::ActiveHigh,
-            trigger: super::super::acpi::TriggerMode::Edge,
-            lint: 1,
-        })]);
+        let lapic_entries = [
+            Some(super::super::acpi::LapicEntry {
+                acpi_processor_uid: 7,
+                apic_id: 0x2A,
+                flags: 1,
+            }),
+            Some(super::super::acpi::LapicEntry {
+                acpi_processor_uid: 8,
+                apic_id: 0x2A,
+                flags: 1,
+            }),
+        ];
+        lapic.configure_nmi_entries(
+            &[Some(super::super::acpi::LapicNmiEntry {
+                acpi_processor_uid: 7,
+                polarity: super::super::acpi::Polarity::ActiveHigh,
+                trigger: super::super::acpi::TriggerMode::Edge,
+                lint: 1,
+            })],
+            &lapic_entries,
+        );
         assert_eq!(lapic.mmio.read_u32(LAPIC_REG_LVT_LINT1), LVT_DELIVERY_NMI);
+        // UID 8 must not be treated as APIC ID 8 (or accidentally match this LAPIC).
+        lapic.configure_nmi_entries(
+            &[Some(super::super::acpi::LapicNmiEntry {
+                acpi_processor_uid: 8,
+                polarity: super::super::acpi::Polarity::ActiveHigh,
+                trigger: super::super::acpi::TriggerMode::Edge,
+                lint: 0,
+            })],
+            &lapic_entries,
+        );
+        assert_eq!(lapic.mmio.read_u32(LAPIC_REG_LVT_LINT0), LVT_MASK);
+        lapic.configure_nmi_entries(
+            &[Some(super::super::acpi::LapicNmiEntry {
+                acpi_processor_uid: 0xFF,
+                polarity: super::super::acpi::Polarity::ActiveHigh,
+                trigger: super::super::acpi::TriggerMode::Edge,
+                lint: 0,
+            })],
+            &lapic_entries,
+        );
+        assert_eq!(lapic.mmio.read_u32(LAPIC_REG_LVT_LINT0), LVT_DELIVERY_NMI);
         assert_eq!(
             lapic.arm_timer_periodic(0x10, 100),
             Err(ApicError::InvalidTimerVector)

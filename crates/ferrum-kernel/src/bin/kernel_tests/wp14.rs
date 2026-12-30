@@ -8,12 +8,18 @@ use ferrum_kernel::irq::{
     ActiveIrqController, IrqSource, VECTOR_APIC_ERROR, VECTOR_APIC_SPURIOUS, VECTOR_APIC_TIMER,
     VECTOR_TABLE, active_irq_controller,
 };
-use ferrum_kernel::platform::{IoApic, TscAssessment, X86Mmio32};
+use ferrum_kernel::platform::{IoApic, MAX_IOAPICS, TscAssessment, X86Mmio32};
 use ferrum_kernel::runtime::{emit_fatal_and_halt, emit_info};
 use ferrum_kernel::time::clock::MONOTONIC_CLOCK;
-use ferrum_kernel::vmm::{KERNEL_MMIO_IOAPIC_VA, KERNEL_MMIO_LAPIC_VA};
+use ferrum_kernel::vmm::{KERNEL_MMIO_IOAPIC_VA, KERNEL_MMIO_LAPIC_VA, PAGE_SIZE};
 
-pub fn run(ioapic_entries: u8, ioapic_gsi_base: u32, tsc: TscAssessment, ticks_seen: u64) {
+pub fn run(
+    ioapic_entries: [u8; MAX_IOAPICS],
+    ioapic_gsi_bases: [u32; MAX_IOAPICS],
+    ioapic_count: u8,
+    tsc: TscAssessment,
+    ticks_seen: u64,
+) {
     match active_irq_controller() {
         ActiveIrqController::Apic => {
             if ticks_seen < 3
@@ -23,16 +29,24 @@ pub fn run(ioapic_entries: u8, ioapic_gsi_base: u32, tsc: TscAssessment, ticks_s
             {
                 emit_fatal_and_halt(EVENT_STAGE, b"wp14 apic vector state invalid");
             }
-            // Verify every IOAPIC redirection entry remains masked until handlers are bound.
-            // SAFETY: `KERNEL_MMIO_IOAPIC_VA` was mapped UC before `VmmReady` and remains mapped.
-            let ioapic_mmio = unsafe { X86Mmio32::new(KERNEL_MMIO_IOAPIC_VA as usize) };
-            let mut ioapic = IoApic::new(ioapic_mmio, ioapic_gsi_base);
-            if ioapic.init_and_mask_all().ok() != Some(ioapic_entries) || ioapic_entries == 0 {
-                emit_fatal_and_halt(EVENT_STAGE, b"wp14 ioapic mask verify failed");
+            // Verify every mapped I/O APIC redirection entry remains masked until handlers bind.
+            if ioapic_count == 0 || ioapic_count as usize > MAX_IOAPICS {
+                emit_fatal_and_halt(EVENT_STAGE, b"wp14 ioapic count invalid");
             }
-            for rel in 0..(ioapic_entries as u32) {
-                if ioapic.is_masked(ioapic_gsi_base + rel) != Ok(true) {
-                    emit_fatal_and_halt(EVENT_STAGE, b"wp14 ioapic rte unmasked");
+            for idx in 0..ioapic_count as usize {
+                let ioapic_va = KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE;
+                // SAFETY: Every discovered I/O APIC page was mapped UC before `VmmReady`.
+                let ioapic_mmio = unsafe { X86Mmio32::new(ioapic_va as usize) };
+                let mut ioapic = IoApic::new(ioapic_mmio, ioapic_gsi_bases[idx]);
+                if ioapic_entries[idx] == 0
+                    || ioapic.init_and_mask_all().ok() != Some(ioapic_entries[idx])
+                {
+                    emit_fatal_and_halt(EVENT_STAGE, b"wp14 ioapic mask verify failed");
+                }
+                for rel in 0..(ioapic_entries[idx] as u32) {
+                    if ioapic.is_masked(ioapic_gsi_bases[idx] + rel) != Ok(true) {
+                        emit_fatal_and_halt(EVENT_STAGE, b"wp14 ioapic rte unmasked");
+                    }
                 }
             }
             emit_info(b"Wp14IoApicMaskedOk");
