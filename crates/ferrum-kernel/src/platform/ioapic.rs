@@ -127,6 +127,9 @@ impl<M: Mmio32> IoApic<M> {
         let base = IOAPIC_REG_REDTBL_BASE + (idx as u32) * 2;
         let old_low = self.read_reg(base);
         self.write_reg(base, old_low | (RTE_MASK as u32));
+        if (self.read_reg(base) & (RTE_MASK as u32)) == 0 {
+            return Err(IoApicError::ReadbackFailed);
+        }
         self.write_reg(base + 1, (rte >> 32) as u32);
         self.write_reg(base, rte as u32);
 
