@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Provide a very small command-line interface for boot-time and Kernel diagnostics, repeatable self-tests, and useful QEMU/OVMF debugging. This is a diagnostic and development facility, not a general-purpose user shell.
+Provide a very small command-line interface for boot-time and Kernel diagnostics, repeatable self-tests, and useful QEMU/OVMF debugging. This is a small interactive Ferrum command environment with diagnostic and development capabilities, not a general-purpose POSIX-compatible shell or a copy of a traditional UNIX shell.
 
 ## Intended scope
 
@@ -18,15 +18,13 @@ Planning-level outcomes:
 
 The shell must not imply unrestricted Kernel memory editing or arbitrary register mutation. It must not be required for normal boot or panic reporting.
 
-## Decisions intentionally left open
+## Approved owner decisions
 
-- Kernel diagnostic context versus a tiny Userspace process;
-- serial-only first transport versus later console/input support;
-- command registration, authorization, and test-only command gating;
-- output framing and CI capture;
-- which Kernel subsystems expose safe inspection or self-test commands.
+The owner approved all ten WP-15 decisions (D-01 through D-10). The approved directions are recorded in [WP-15 design](../changes/WP-15-DESIGN.md#9-owner-decision-record): Userspace Process context, initial Serial Console transport subject to verified input support, bounded Ferrum-native minimal grammar, explicit static command registration, Capability-based authorization, test-image-gated self-tests, guarded restart/poweroff, stable result classes, and subsystem-driven expansion.
 
-These choices belong to a later architecture decision stage. See [WP-15 in the Hybrid roadmap](../architecture/docs/HYBRID-ROADMAP.md#wp-15--basic-boot-and-kernel-diagnostic-cli-shell).
+The initial shell must not become a full POSIX-compatible shell or a copy of a traditional UNIX shell. POSIX-like syntax or concepts are not forbidden categorically; selective adoption is acceptable when useful and justified. The design must not take on full POSIX compatibility obligations.
+
+These decisions settle the owner-level choices but do not authorize implementation or constitute formal WP-15 design acceptance.
 
 ## Verification expectations
 
@@ -35,7 +33,7 @@ The eventual stage should include parser boundary tests, malformed and oversized
 
 ## Ferrum-native direction
 
-The command environment is intended to be a small interactive system interface, not merely a diagnostic menu. Ferrum defines its own command vocabulary and semantics; POSIX shell compatibility, GNU Coreutils, BusyBox, and external command lookup are not goals.
+The command environment is intended to be a small interactive system interface, not merely a diagnostic menu. Ferrum defines its own scope and retains its own command vocabulary and semantics where useful. A full POSIX-compatible shell, a traditional UNIX-shell clone, GNU Coreutils, BusyBox, and external command lookup are not goals. POSIX-like syntax or concepts may be adopted selectively; resemblance alone is not prohibited.
 
 Proposed initial commands: guide, say, reset-view, about, inspect, cpu, ram, threads, tasks, clock, and test-gated verify. restart and poweroff require explicit authorization and platform support. Exact command behavior and bounds are specified in WP-15.
 
