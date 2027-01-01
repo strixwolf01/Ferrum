@@ -9,9 +9,9 @@
 
 ## 1. Objective
 
-Provide a very small, deterministic command-line interface for interacting with Ferrum during boot and early Kernel operation. It must expose bounded diagnostic information and invoke explicitly registered, safe Kernel self-tests in a way that can be automated through QEMU/OVMF and serial logs.
+Provide a very small, deterministic interactive command environment for Ferrum Userspace once the required Userspace infrastructure is ready. It exposes bounded diagnostic information and invokes explicitly registered, safe Kernel self-tests through reviewed interfaces, with automation support through QEMU/OVMF and structured Serial output.
 
-This is a diagnostic and development interface, not a general-purpose user shell.
+This Userspace Shell does not replace earlier Boot Diagnostics or Panic Reporting, which remain available before the Shell can start. It is a diagnostic and development interface, not a general-purpose user shell.
 
 ## 2. Scope
 
