@@ -37,6 +37,31 @@ compile_error!(
 )))]
 compile_error!("Ferrum Kernel image requires the x86_64-unknown-none target");
 
+#[cfg(any(
+    feature = "test-wp15-console",
+    not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+        feature = "test-wp10-user",
+        feature = "test-wp13-fpu",
+        feature = "test-wp14-platform",
+    ))
+))]
+#[path = "kernel_tests/wp15.rs"]
+mod kernel_shell;
 mod kernel_tests;
 
 use core::panic::PanicInfo;
@@ -86,6 +111,7 @@ static EARLY_PIT: PitTimer<X86PitIo> = PitTimer::new(X86PitIo);
 #[cfg(any(
     feature = "test-wp10-user",
     feature = "test-wp13-fpu",
+    feature = "test-wp15-console",
     not(any(
         feature = "test-fault-ud2",
         feature = "test-fault-gp",
@@ -103,6 +129,7 @@ static EARLY_PIT: PitTimer<X86PitIo> = PitTimer::new(X86PitIo);
         feature = "test-wp08-sched",
         feature = "test-wp09-ipc",
         feature = "test-wp14-platform",
+        feature = "test-wp15-console",
     ))
 ))]
 fn emit_fpu_status(snap: &ferrum_kernel::arch::x86_64::fpu::FpuReadySnapshot) {
@@ -580,6 +607,7 @@ pub extern "C" fn ferrum_nmi_emergency(
     feature = "test-wp10-user",
     feature = "test-wp13-fpu",
     feature = "test-wp14-platform",
+    feature = "test-wp15-console",
 )))]
 fn run_wp11_diag_service(wp11_staged_elf: Option<(ferrum_kernel::pmm::FrameExtentHandle, usize)>) {
     use ferrum_kernel::arch::x86_64::cpu::enable_syscall_msrs;
@@ -1185,6 +1213,7 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         feature = "test-wp10-user",
         feature = "test-wp13-fpu",
         feature = "test-wp14-platform",
+        feature = "test-wp15-console",
     )))]
     let wp11_staged_elf: Option<(ferrum_kernel::pmm::FrameExtentHandle, usize)> =
         Some(runtime::stage_boot_module(
@@ -1194,6 +1223,49 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             b"diag-service",
             b"wp11 module not found",
         ));
+
+    #[cfg(not(any(
+        feature = "test-fault-ud2",
+        feature = "test-fault-gp",
+        feature = "test-fault-df",
+        feature = "test-wp03-queue-overflow",
+        feature = "test-wp03-storm",
+        feature = "test-wp03-timer-fail",
+        feature = "test-wp04-pmm",
+        feature = "test-wp05-vmm",
+        feature = "test-wp05-pf",
+        feature = "test-wp05-nx",
+        feature = "test-wp05-ro-write",
+        feature = "test-wp06-sync",
+        feature = "test-wp07-cap",
+        feature = "test-wp08-sched",
+        feature = "test-wp09-ipc",
+        feature = "test-wp10-user",
+        feature = "test-wp13-fpu",
+        feature = "test-wp14-platform",
+        feature = "test-wp15-console",
+    )))]
+    let wp15_prod_shell_elf: Option<(ferrum_kernel::pmm::FrameExtentHandle, usize)> =
+        if runtime::cmdline_contains(contract, b"ferrum.shell=1") {
+            Some(runtime::stage_boot_module(
+                contract,
+                hhdm_offset,
+                b"ferrum-shell.elf",
+                b"ferrum-shell",
+                b"wp15 shell module not found",
+            ))
+        } else {
+            None
+        };
+
+    #[cfg(feature = "test-wp15-console")]
+    let wp15_test_shell_elf = runtime::stage_boot_module(
+        contract,
+        hhdm_offset,
+        b"ferrum-shell.elf",
+        b"ferrum-shell",
+        b"wp15 shell module not found",
+    );
 
     #[cfg(any(feature = "test-wp10-user", feature = "test-wp13-fpu"))]
     let wp10_staged_elf: Option<(u64, usize)> = {
@@ -1207,71 +1279,118 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         Some((ext.start_phys(), len))
     };
 
+    // WP-15: Validate & reconcile optional normalized FramebufferInfo before VMM activation.
+    // Failure disables GOP locally without affecting Serial, Boot Contract, or VMM.
+    let validated_fb = ferrum_kernel::console::validate_and_reconcile_framebuffer(contract).ok();
+    let fb_static_mmio = validated_fb.map(|fb| {
+        [PlatformMmioRegion {
+            virt_base: ferrum_kernel::vmm::KERNEL_MMIO_FB_VA,
+            phys_base: fb.mapped_phys_start,
+            page_count: fb.mapped_page_count,
+        }]
+    });
     let mut hhdm_mem = HhdmPageAccessor {
         hhdm_offset,
         phys_limit: contract.phys_addr_width.exclusive_limit(),
     };
     let hw_tlb = X86Tlb;
-    let Ok((_vmm_stats, madt_opt)) = KERNEL_VMM.init_kernel_space_with_discovery(
-        &mut hhdm_mem,
-        &hw_tlb,
-        contract,
-        layout,
-        cpu_caps.nx_enabled,
-        cpu_caps.wp_enabled,
-        &[],
-        |read_phys| {
-            let empty = PlatformMmioRegion {
-                virt_base: 0,
-                phys_base: 0,
-                page_count: 0,
+    type PhysReader<'a> =
+        &'a mut dyn FnMut(u64, &mut [u8]) -> Result<(), ferrum_kernel::vmm::VmmError>;
+    let discover_madt_mmio = |read_phys: PhysReader<'_>| {
+        let empty = PlatformMmioRegion {
+            virt_base: 0,
+            phys_base: 0,
+            page_count: 0,
+        };
+        let mut mmio_buf = [empty; MAX_DISCOVERED_MMIO];
+        if !want_apic {
+            return (None, mmio_buf, 0);
+        }
+        let Some(fw) = contract.firmware else {
+            return (None, mmio_buf, 0);
+        };
+        let mut reader = ClosureAcpiReader(|pa: u64, dst: &mut [u8]| {
+            read_phys(pa, dst).map_err(|_| AcpiError::UnmappedTable)
+        });
+        let Ok(madt) = discover_madt(&mut reader, fw.phys_addr, contract.phys_addr_width) else {
+            return (None, mmio_buf, 0);
+        };
+        if validate_xapic_caps(&platform_caps, madt.lapic_phys_addr).is_err() {
+            return (None, mmio_buf, 0);
+        }
+        if madt.ioapic_count == 0 || madt.ioapic_count > MAX_IOAPICS {
+            return (None, mmio_buf, 0);
+        }
+        mmio_buf[0] = PlatformMmioRegion {
+            virt_base: KERNEL_MMIO_LAPIC_VA,
+            phys_base: madt.lapic_phys_addr,
+            page_count: 1,
+        };
+        for idx in 0..madt.ioapic_count {
+            let Some(ioapic) = madt.ioapics[idx] else {
+                return (None, mmio_buf, 0);
             };
-            let mut mmio_buf = [empty; MAX_DISCOVERED_MMIO];
-            if !want_apic {
+            if madt.ioapics[..idx]
+                .iter()
+                .flatten()
+                .any(|previous| previous.phys_addr == ioapic.phys_addr)
+            {
                 return (None, mmio_buf, 0);
             }
-            let Some(fw) = contract.firmware else {
-                return (None, mmio_buf, 0);
-            };
-            let mut reader = ClosureAcpiReader(|pa: u64, dst: &mut [u8]| {
-                read_phys(pa, dst).map_err(|_| AcpiError::UnmappedTable)
-            });
-            let Ok(madt) = discover_madt(&mut reader, fw.phys_addr, contract.phys_addr_width)
-            else {
-                return (None, mmio_buf, 0);
-            };
-            if validate_xapic_caps(&platform_caps, madt.lapic_phys_addr).is_err() {
-                return (None, mmio_buf, 0);
-            }
-            if madt.ioapic_count == 0 || madt.ioapic_count > MAX_IOAPICS {
-                return (None, mmio_buf, 0);
-            }
-            mmio_buf[0] = PlatformMmioRegion {
-                virt_base: KERNEL_MMIO_LAPIC_VA,
-                phys_base: madt.lapic_phys_addr,
+            mmio_buf[idx + 1] = PlatformMmioRegion {
+                virt_base: KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE,
+                phys_base: ioapic.phys_addr,
                 page_count: 1,
             };
-            for idx in 0..madt.ioapic_count {
-                let Some(ioapic) = madt.ioapics[idx] else {
-                    return (None, mmio_buf, 0);
+        }
+        (Some(madt), mmio_buf, madt.ioapic_count + 1)
+    };
+
+    let (madt_opt, mapped_fb) = match fb_static_mmio.as_ref() {
+        Some(fb_slice) => match KERNEL_VMM.init_kernel_space_with_discovery(
+            &mut hhdm_mem,
+            &hw_tlb,
+            contract,
+            layout,
+            cpu_caps.nx_enabled,
+            cpu_caps.wp_enabled,
+            fb_slice.as_slice(),
+            discover_madt_mmio,
+        ) {
+            Ok((_vmm_stats, madt)) => (madt, validated_fb),
+            Err(_) => {
+                // GOP mapping failed: retry cleanly without framebuffer MMIO so Serial/boot survive.
+                emit_info(b"GopMapFailedDisabled");
+                let Ok((_vmm_stats, madt)) = KERNEL_VMM.init_kernel_space_with_discovery(
+                    &mut hhdm_mem,
+                    &hw_tlb,
+                    contract,
+                    layout,
+                    cpu_caps.nx_enabled,
+                    cpu_caps.wp_enabled,
+                    &[],
+                    discover_madt_mmio,
+                ) else {
+                    emit_fatal_and_halt(EVENT_STAGE, b"vmm kernel space init failed");
                 };
-                if madt.ioapics[..idx]
-                    .iter()
-                    .flatten()
-                    .any(|previous| previous.phys_addr == ioapic.phys_addr)
-                {
-                    return (None, mmio_buf, 0);
-                }
-                mmio_buf[idx + 1] = PlatformMmioRegion {
-                    virt_base: KERNEL_MMIO_IOAPIC_VA + (idx as u64) * PAGE_SIZE,
-                    phys_base: ioapic.phys_addr,
-                    page_count: 1,
-                };
+                (madt, None)
             }
-            (Some(madt), mmio_buf, madt.ioapic_count + 1)
         },
-    ) else {
-        emit_fatal_and_halt(EVENT_STAGE, b"vmm kernel space init failed");
+        None => {
+            let Ok((_vmm_stats, madt)) = KERNEL_VMM.init_kernel_space_with_discovery(
+                &mut hhdm_mem,
+                &hw_tlb,
+                contract,
+                layout,
+                cpu_caps.nx_enabled,
+                cpu_caps.wp_enabled,
+                &[],
+                discover_madt_mmio,
+            ) else {
+                emit_fatal_and_halt(EVENT_STAGE, b"vmm kernel space init failed");
+            };
+            (madt, None)
+        }
     };
     if madt_opt.is_some() {
         emit_info(b"AcpiMadtValidated");
@@ -1446,6 +1565,67 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         }
     }
 
+    // Stage 6b (WP-15): Initialize backend-independent Console Core (Serial TX/RX + optional GOP).
+    // Emergency panic/NMI paths remain completely independent of `CONSOLE_CORE`.
+    #[cfg(feature = "test-wp15-console")]
+    let allow_rx_probe = !runtime::cmdline_contains(contract, b"ferrum.rx=off");
+    #[cfg(not(feature = "test-wp15-console"))]
+    let allow_rx_probe = true;
+    let (console_serial_tx, console_serial_rx) = runtime::CONSOLE_CORE.init_serial(allow_rx_probe);
+    let console_gop_ok = if let Some(fb) = mapped_fb {
+        runtime::FB_VALIDATED.store(true, Ordering::Release);
+        runtime::FB_BYTES.store(fb.total_bytes, Ordering::Release);
+        runtime::FB_MAPPED_START.store(fb.mapped_phys_start, Ordering::Release);
+        runtime::FB_MAPPED_END.store(fb.mapped_phys_end, Ordering::Release);
+        let mut surface = ferrum_kernel::console::VolatileMmioSurface::empty();
+        // SAFETY: `KERNEL_MMIO_FB_VA` was mapped RW+NX, supervisor-only, Strong Uncacheable
+        // (`UC`) over `[fb.mapped_phys_start, fb.mapped_phys_end)` before `VmmReady`, and stays
+        // mapped for the Kernel's lifetime with no incompatible WB alias.
+        let attach_ok = unsafe {
+            surface.attach_mapped(
+                ferrum_kernel::vmm::KERNEL_MMIO_FB_VA as usize,
+                (fb.mapped_page_count * PAGE_SIZE) as usize,
+            )
+        }
+        .is_ok();
+        if attach_ok && runtime::CONSOLE_CORE.init_gop(fb, surface).is_ok() {
+            let _ = runtime::CONSOLE_CORE.write_fanout(
+                ferrum_abi::console::TARGET_GOP,
+                b"Ferrum Native Console (FNC) WP-15 GOP Ready\n",
+                ferrum_kernel::console::TextColor::Info,
+            );
+            runtime::CONSOLE_CORE.step_all_bounded();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    {
+        let mut cmsg = [0u8; 72];
+        let mut cpos = 0usize;
+        push_bytes(&mut cmsg, &mut cpos, b"ConsoleCoreReady serial_tx=");
+        push_bytes(
+            &mut cmsg,
+            &mut cpos,
+            if console_serial_tx { b"1" } else { b"0" },
+        );
+        push_bytes(&mut cmsg, &mut cpos, b" serial_rx=");
+        push_bytes(
+            &mut cmsg,
+            &mut cpos,
+            if console_serial_rx { b"1" } else { b"0" },
+        );
+        push_bytes(&mut cmsg, &mut cpos, b" gop=");
+        push_bytes(
+            &mut cmsg,
+            &mut cpos,
+            if console_gop_ok { b"1" } else { b"0" },
+        );
+        emit_info(&cmsg[..cpos]);
+    }
+
     // Stage 7: Isolated QEMU test harnesses OR production WP-11 diagnostic Userspace service.
     #[cfg(any(
         feature = "test-wp04-pmm",
@@ -1479,6 +1659,17 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         wp14_ticks,
     );
 
+    #[cfg(feature = "test-wp15-console")]
+    kernel_shell::run_ferrum_shell_session(
+        wp15_test_shell_elf,
+        true,
+        true,
+        allow_rx_probe,
+        _syscall_entry,
+        _user_thread_enter,
+        emit_fpu_status,
+    );
+
     #[cfg(not(any(
         feature = "test-fault-ud2",
         feature = "test-fault-gp",
@@ -1498,8 +1689,22 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
         feature = "test-wp10-user",
         feature = "test-wp13-fpu",
         feature = "test-wp14-platform",
+        feature = "test-wp15-console",
     )))]
-    run_wp11_diag_service(wp11_staged_elf);
+    {
+        run_wp11_diag_service(wp11_staged_elf);
+        if let Some(shell_elf) = wp15_prod_shell_elf {
+            kernel_shell::run_ferrum_shell_session(
+                shell_elf,
+                false,
+                false,
+                allow_rx_probe,
+                _syscall_entry,
+                _user_thread_enter,
+                emit_fpu_status,
+            );
+        }
+    }
 
     #[allow(unreachable_code)]
     terminal_halt();

@@ -12,8 +12,9 @@ This directory contains the canonical architecture and design records for Ferrum
 - [Architecture Contract Baseline](docs/CONTRACTS/README.md)
 - [Kernel-core first-slice contract freeze](docs/CONTRACTS/FREEZE-01-kernel-core.md)
 - [First vertical-slice implementation plan](docs/IMPLEMENTATION-PLAN.md)
-- [WP-13 — CPU Capability Enablement (owner-accepted and formally closed, 2026-12-29)](../changes/WP-13.md) · [technical design and implementation evidence](CPU-CAPABILITY-ENABLEMENT.md)
+- [WP-13 — CPU Capability Enablement (owner-accepted and formally closed, 2026-12-29)](../changes/WP-13.md) · [technical design and implementation evidence](docs/CONTRACTS/CPU-CAPABILITY-ENABLEMENT.md)
 - [WP-14 — Kernel Engineering and x86_64 Platform Foundations (owner-accepted and formally closed, 2027-01-01)](../changes/WP-14.md) · [current status](../CURRENT-STATUS.md)
+- [WP-15 — Ferrum Native Boot and Diagnostic Command Environment (implemented on `dev`; pending independent review and owner acceptance)](../changes/WP-15.md)
 - [Historical design archive](archive/README.md)
 
 ## Decision and contract status

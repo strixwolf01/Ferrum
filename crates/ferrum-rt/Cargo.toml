@@ -27,5 +27,12 @@ test = false
 bench = false
 required-features = ["user-bin"]
 
+[[bin]]
+name = "ferrum-shell"
+path = "src/bin/ferrum_shell.rs"
+test = false
+bench = false
+required-features = ["user-bin"]
+
 [lints]
 workspace = true

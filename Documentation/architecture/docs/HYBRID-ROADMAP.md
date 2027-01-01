@@ -79,6 +79,7 @@ The owner has explicitly requested preparation of the WP-15–WP-20 proposals re
 - WP-12 is accepted and closed; its formal closure record is in [WP-12](../../changes/WP-12.md).
 - WP-13 (CPU Capability Enablement) is owner-accepted and formally closed on 2026-12-29; see [WP-13](../../changes/WP-13.md).
 - WP-14 (Kernel Engineering and x86_64 Platform Foundations) is owner-accepted and formally closed on 2027-01-01; see [WP-14](../../changes/WP-14.md).
-- WP-15–WP-20 are proposed future packages only; none is accepted or authorized for implementation.
+- WP-15 (Ferrum Native Boot and Diagnostic Command Environment) is implemented on `dev` pending independent review and explicit owner acceptance; see [WP-15](../../changes/WP-15.md).
+- WP-16–WP-20 are proposed future packages only; none is accepted or authorized for implementation.
 - WP-15–WP-20 are single integrated WPs, not parent packages containing sub-WPs or separately accepted tracks.
 - Driver, DMA/IOMMU, service-supervisor, storage, filesystem, networking, and user-facing service implementation remain unauthorized until their respective owner gates.

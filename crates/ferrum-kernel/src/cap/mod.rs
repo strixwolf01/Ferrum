@@ -20,7 +20,7 @@ use crate::sync::{LockRank, SyncError, TaskLock};
 
 pub use capability::{
     CapScope, CapSlotState, CapToken, CapabilitySpace, LineageNodeRef, LineageState,
-    MAX_CAPS_PER_DOMAIN, MAX_LINEAGE_NODES, RIGHT_CONTROL, RIGHT_DERIVE, RIGHT_READ,
+    MAX_CAPS_PER_DOMAIN, MAX_LINEAGE_NODES, RIGHT_CONTROL, RIGHT_DERIVE, RIGHT_QUERY, RIGHT_READ,
     RIGHT_TRANSFER, RIGHT_USE, RIGHT_WRITE, ResourceRights, RevocationAuthority,
     supported_rights_mask,
 };
@@ -78,6 +78,10 @@ pub enum ResourceKind {
     Thread = 5,
     Waitable = 6,
     DiagnosticSink = 7,
+    Console = 8,
+    SystemDiag = 9,
+    SelfTest = 10,
+    SystemPower = 11,
 }
 
 /// Opaque subsystem-owned resource identity (`AUTH-002`).

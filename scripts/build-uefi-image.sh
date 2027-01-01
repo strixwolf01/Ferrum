@@ -72,7 +72,19 @@ else
     SVC_ELF="$repo_root/target/x86_64-unknown-none/release/diag-service"
     python3 scripts/check-kernel-no-mmx.py --expected-llvm-major "${FERRUM_EXPECTED_LLVM_MAJOR:-23}" "$SVC_ELF"
     mcopy -i "$ESP_IMG" "$SVC_ELF" ::/boot/diag-service.elf
-    mcopy -i "$ESP_IMG" "$repo_root/boot/limine.conf" ::/boot/limine/limine.conf
+
+    RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ferrum-shell --features user-bin --target x86_64-unknown-none --release --locked
+    SHELL_ELF="$repo_root/target/x86_64-unknown-none/release/ferrum-shell"
+    python3 scripts/check-kernel-no-mmx.py --expected-llvm-major "${FERRUM_EXPECTED_LLVM_MAJOR:-23}" "$SHELL_ELF"
+    mcopy -i "$ESP_IMG" "$SHELL_ELF" ::/boot/ferrum-shell.elf
+
+    if [[ -n "${FERRUM_CMDLINE:-}" ]]; then
+        LIMINE_TMP="$OUT_DIR/limine-wp15.conf"
+        printf 'timeout: 0\n\n/Ferrum Kernel\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: %s\n    module_path: boot():/boot/diag-service.elf\n    module_path: boot():/boot/ferrum-shell.elf\n' "$FERRUM_CMDLINE" > "$LIMINE_TMP"
+        mcopy -i "$ESP_IMG" "$LIMINE_TMP" ::/boot/limine/limine.conf
+    else
+        mcopy -i "$ESP_IMG" "$repo_root/boot/limine.conf" ::/boot/limine/limine.conf
+    fi
 fi
 mcopy -i "$ESP_IMG" "$KERNEL_ELF" ::/boot/kernel
 

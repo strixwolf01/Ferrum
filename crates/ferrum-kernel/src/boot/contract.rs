@@ -355,6 +355,7 @@ pub enum BootDiagnostic {
     CmdlineOmittedOversized,
     MemoryMapConflictNormalized,
     UncertainOwnershipReserved,
+    FramebufferOmittedInvalid,
 }
 
 /// Fixed-capacity diagnostic log.

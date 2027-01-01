@@ -30,6 +30,7 @@ test-wp09-ipc = ["kernel-image"]
 test-wp10-user = ["kernel-image"]
 test-wp13-fpu = ["kernel-image"]
 test-wp14-platform = ["kernel-image"]
+test-wp15-console = ["kernel-image"]
 
 [dependencies]
 ferrum-abi = { path = "../ferrum-abi" }

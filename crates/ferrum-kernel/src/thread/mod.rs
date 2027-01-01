@@ -42,6 +42,14 @@ impl ThreadId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ThreadSummary {
+    pub ready: u32,
+    pub running: u32,
+    pub blocked: u32,
+    pub exited: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessRef {
     pub slot_idx: u16,
@@ -701,6 +709,23 @@ impl ThreadManager {
                 fpu_state,
             })
         })?
+    }
+
+    /// Returns a bounded read-only count of Threads by lifecycle state.
+    pub fn summary(&self) -> Result<ThreadSummary, ThreadError> {
+        self.with_slots(|slots| {
+            let mut s = ThreadSummary::default();
+            for slot in slots.iter() {
+                match slot.state {
+                    ThreadState::Ready => s.ready = s.ready.saturating_add(1),
+                    ThreadState::Running => s.running = s.running.saturating_add(1),
+                    ThreadState::Blocked => s.blocked = s.blocked.saturating_add(1),
+                    ThreadState::Exited => s.exited = s.exited.saturating_add(1),
+                    _ => {}
+                }
+            }
+            s
+        })
     }
 
     #[cfg(test)]

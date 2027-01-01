@@ -63,6 +63,14 @@ pub enum ProcessState {
     Retired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProcessSummary {
+    pub ready: u32,
+    pub exiting: u32,
+    pub exited: u32,
+    pub quarantined: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessExitStatus {
     pub state: ProcessState,
@@ -683,6 +691,22 @@ impl ProcessManager {
             domains_reclaimed: slots[idx].domains_reclaimed,
             has_quarantined_resources: slots[idx].has_quarantined_resources,
         })
+    }
+
+    /// Returns a bounded read-only count of processes by lifecycle state.
+    pub fn summary(&self) -> Result<ProcessSummary, ProcessError> {
+        let slots = self.slots.try_lock()?;
+        let mut s = ProcessSummary::default();
+        for slot in slots.iter() {
+            match slot.state {
+                ProcessState::Ready => s.ready = s.ready.saturating_add(1),
+                ProcessState::Exiting => s.exiting = s.exiting.saturating_add(1),
+                ProcessState::Exited => s.exited = s.exited.saturating_add(1),
+                ProcessState::Quarantined => s.quarantined = s.quarantined.saturating_add(1),
+                _ => {}
+            }
+        }
+        Ok(s)
     }
 }
 

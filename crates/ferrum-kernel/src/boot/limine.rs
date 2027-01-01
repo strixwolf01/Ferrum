@@ -8,7 +8,7 @@
 //!
 //! The `limine` crate (v0.5.0) hides internal raw response pointers and
 //! dereferences them inside safe-signature accessors (`entries()`, `modules()`,
-//! `name()`, `version()`, `framebuffers()`, `file()`, `cmdline()`). Because
+//! `name()`, `version()`, `framebuffers()`, `file()`, `string()`, `cmdline()`). Because
 //! those raw pointers are not exposed by `limine 0.5.0`, this adapter cannot
 //! independently validate pointer alignment or target bounds before `limine`
 //! dereferences them, nor can it defend against arbitrary corrupted or
@@ -472,37 +472,54 @@ pub(crate) fn adapt_limine_input_into(
         }
     }
 
-    // Framebuffer (optional; address requires validated HHDM offset, no mapping implied).
+    // Framebuffer (optional; invalid descriptors disable GOP locally without failing boot).
     if let Some(fb) = &input.framebuffer {
-        let fb_size = fb
-            .height
-            .checked_mul(fb.pitch)
-            .ok_or(BootError::ArithmeticOverflow)?;
-        let fb_phys = hhdm_virt_to_phys(fb.virt_addr, input.hhdm_offset)?;
-        let fb_range = PhysRange::from_base_len(fb_phys, fb_size, phys_width)?;
-        out.framebuffer = Some(FramebufferInfo {
-            phys_range: fb_range,
-            width: fb.width,
-            height: fb.height,
-            pitch: fb.pitch,
-            bpp: fb.bpp,
-            memory_model: fb.memory_model,
-            red_mask_size: fb.red_mask_size,
-            red_mask_shift: fb.red_mask_shift,
-            green_mask_size: fb.green_mask_size,
-            green_mask_shift: fb.green_mask_shift,
-            blue_mask_size: fb.blue_mask_size,
-            blue_mask_shift: fb.blue_mask_shift,
-        });
-        features = features.union(BootFeatures::FRAMEBUFFER);
-        push_overlay(fb_range, ReservationKind::FramebufferMmio)?;
-        out.ownership.push(OwnershipRecord::new(
-            ResourceKind::Framebuffer,
-            Some(fb_range),
-            OwnerClass::DeviceOwned,
-            ConsumerId::EarlyConsole as u32,
-            false,
-        )?)?;
+        let fb_range_opt = if fb.width == 0 || fb.height == 0 || fb.pitch == 0 || fb.bpp == 0 {
+            None
+        } else {
+            fb.height.checked_mul(fb.pitch).and_then(|fb_size| {
+                let fb_phys = hhdm_virt_to_phys(fb.virt_addr, input.hhdm_offset).ok()?;
+                PhysRange::from_base_len(fb_phys, fb_size, phys_width).ok()
+            })
+        };
+        if let Some(fb_range) = fb_range_opt {
+            out.framebuffer = Some(FramebufferInfo {
+                phys_range: fb_range,
+                width: fb.width,
+                height: fb.height,
+                pitch: fb.pitch,
+                bpp: fb.bpp,
+                memory_model: fb.memory_model,
+                red_mask_size: fb.red_mask_size,
+                red_mask_shift: fb.red_mask_shift,
+                green_mask_size: fb.green_mask_size,
+                green_mask_shift: fb.green_mask_shift,
+                blue_mask_size: fb.blue_mask_size,
+                blue_mask_shift: fb.blue_mask_shift,
+            });
+            features = features.union(BootFeatures::FRAMEBUFFER);
+            // Reserve the full 4 KiB-page-aligned envelope so trailing partial pages cannot
+            // enter ordinary PMM Free allocation; fall back to exact `fb_range` if rounding up
+            // exceeds `phys_width`.
+            let aligned_start = fb_range.start() & !0xFFF;
+            let reserve_range = fb_range
+                .end()
+                .checked_add(0xFFF)
+                .map(|v| v & !0xFFF)
+                .and_then(|aligned_end| PhysRange::new(aligned_start, aligned_end, phys_width).ok())
+                .unwrap_or(fb_range);
+            push_overlay(reserve_range, ReservationKind::FramebufferMmio)?;
+            out.ownership.push(OwnershipRecord::new(
+                ResourceKind::Framebuffer,
+                Some(fb_range),
+                OwnerClass::DeviceOwned,
+                ConsumerId::EarlyConsole as u32,
+                false,
+            )?)?;
+        } else {
+            out.diagnostics
+                .push(BootDiagnostic::FramebufferOmittedInvalid);
+        }
     }
 
     // Firmware RSDP locator (Limine rev 3: physical; rev 0..=2 and rev >= 4: HHDM virtual).
@@ -762,7 +779,11 @@ fn publish_into_slot_from_limine_requests(
                 rsdp_addr: RSDP_REQUEST.get_response().map(|r| r.address() as u64),
                 cmdline: CMDLINE_REQUEST
                     .get_response()
-                    .map(|r| r.cmdline().to_bytes()),
+                    .map(|r| r.cmdline().to_bytes())
+                    .or_else(|| {
+                        let bytes = k_file.string().to_bytes();
+                        if bytes.is_empty() { None } else { Some(bytes) }
+                    }),
                 contract_phys_range,
             })
         })?;

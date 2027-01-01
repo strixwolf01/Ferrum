@@ -39,7 +39,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Input | Input policy, device aggregation and event distribution | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Audio | Audio policy, mixing and application-facing interfaces | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Session / Application Runtime | User sessions, launch policy and application environment | Userspace | Future Userspace documentation | Deferred |
-| Console Core / FNC | Backend-independent bounded text input/output mechanism, output routing, and backend lifecycle | Kernel mechanism; Userspace Shell accesses it only through a narrow, bounded, versioned, Capability-authorized interface over existing IPC/syscall mechanisms. No raw framebuffer or hardware authority crosses to Shell. Current Limine Boot Adapter (temporary bootloader path) supplies normalized Boot Contract FramebufferInfo; the intended future Ferrum-owned bootloader must supply the same bootloader-neutral contract. A future UEFI adapter may also supply it. GOP output and Serial are independent; input is separate. Panic/NMI paths bypass FNC. | [Boot Shell and FNC](../../diagnostics/BOOT-SHELL.md), WP-15 | Owner-approved design direction; review resolutions recorded; interfaces and implementation remain pending |
+| Console Core / FNC | Backend-independent bounded text input/output mechanism, output routing, and backend lifecycle | Kernel mechanism; Userspace Shell accesses it only through a narrow, bounded, versioned, Capability-authorized interface over existing IPC/syscall mechanisms. No raw framebuffer or hardware authority crosses to Shell. Current Limine Boot Adapter (temporary bootloader path) supplies normalized Boot Contract FramebufferInfo; the intended future Ferrum-owned bootloader must supply the same bootloader-neutral contract. A future UEFI adapter may also supply it. GOP output and Serial are independent; input is separate. Panic/NMI paths bypass FNC. | [Boot Shell and FNC](../../diagnostics/BOOT-SHELL.md), [WP-15](../../changes/WP-15.md) | Implemented on `dev`; pending independent review and owner acceptance |
 
 ## 3. Cross-cutting boundary rules
 
@@ -79,7 +79,7 @@ The following remain open for narrower contracts or concrete consumers:
 6. **Trust implementation:** package formats, algorithms, key enrollment/rotation, update and recovery protocol, and platform-specific verified-boot evidence.
 7. **Public interfaces:** I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
 8. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
-9. **Diagnostic shell and Console:** execution context, command authorization, command set, Console API details, GOP Boot Handoff, Framebuffer memory policy, rendering contract, and input integration are covered by WP-15. Owner decisions D-01 through D-18 establish the design direction; detailed contracts and implementation remain pending.
+9. **Diagnostic shell and Console:** Implemented on `dev` pending independent review and owner acceptance in [WP-15](../../changes/WP-15.md) (design in [WP-15-DESIGN.md](../../changes/WP-15-DESIGN.md)). Future Ferrum-owned bootloader, keyboard input backend, and ACPI power/reset remain deferred.
 
 The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
 
@@ -90,7 +90,7 @@ The diagnostic command environment is a small interactive Ferrum-native command 
 
 WP-15 proposes an initial command set including guide, say, reset-view, about, inspect, cpu, ram, threads, tasks, clock, and test-gated verify. System-control commands require explicit authorization and platform support. Filesystem and program-execution commands remain deferred until their real subsystem contracts exist.
 
-See the [WP-15 design](../../changes/WP-15-DESIGN.md) and [command environment note](../../diagnostics/BOOT-SHELL.md). This direction is proposed only and does not authorize implementation.
+See the [WP-15 implementation record](../../changes/WP-15.md), [WP-15 design](../../changes/WP-15-DESIGN.md), and [command environment note](../../diagnostics/BOOT-SHELL.md). Implemented on `dev` pending independent review and owner acceptance.
 
 
 ## 5. Ferrum Native Console boundary
@@ -99,7 +99,7 @@ WP-15 defines a small Ferrum Native Console (FNC) for interactive Shell and diag
 
 Its owner-approved direction includes a backend-independent Console Core; Serial as the independent diagnostic/CI backend; GOP-compatible framebuffer output as an additional graphical backend role (independent of the bootloader); separately abstracted input; bounded bitmap text rendering; Kernel validation and ownership of the Framebuffer handoff; and backend failure isolation. GOP is output-only. Headless operation remains supported, and no consumer may assume a display is present.
 
-This Console boundary does not imply a general graphics stack, Window Manager, mouse support, keyboard driver implementation, or VGA Text Mode. Those remain outside the initial WP-15 scope. See [WP-15 design](../../changes/WP-15-DESIGN.md) and [Boot Shell / FNC](../../diagnostics/BOOT-SHELL.md). The design direction does not authorize implementation.
+This Console boundary does not imply a general graphics stack, Window Manager, mouse support, keyboard driver implementation, or VGA Text Mode. Those remain outside the initial WP-15 scope. See [WP-15](../../changes/WP-15.md), [WP-15 design](../../changes/WP-15-DESIGN.md), and [Boot Shell / FNC](../../diagnostics/BOOT-SHELL.md).
 
 
 

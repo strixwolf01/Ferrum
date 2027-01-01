@@ -19,7 +19,8 @@ pub const ACTIVE_TEST_FEATURES: usize = cfg!(feature = "test-fault-ud2") as usiz
     + cfg!(feature = "test-wp09-ipc") as usize
     + cfg!(feature = "test-wp10-user") as usize
     + cfg!(feature = "test-wp13-fpu") as usize
-    + cfg!(feature = "test-wp14-platform") as usize;
+    + cfg!(feature = "test-wp14-platform") as usize
+    + cfg!(feature = "test-wp15-console") as usize;
 
 const _: () = assert!(
     matches!(ACTIVE_TEST_FEATURES, 0 | 1),

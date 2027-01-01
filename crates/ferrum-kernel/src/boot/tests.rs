@@ -1267,3 +1267,91 @@ fn step8_transactional_publish_with_rollback_and_reuse() {
         BootError::AlreadyPublished
     );
 }
+
+#[test]
+fn wp15_invalid_limine_framebuffer_omitted_locally_without_failing_contract() {
+    let width = test_width();
+    let entries = [RawLimineMemEntry {
+        base: 0x10_0000,
+        length: 0x40_0000,
+        entry_type: EntryType::USABLE,
+    }];
+    let base = RawLimineInput {
+        base_revision_supported: true,
+        base_revision_valid: true,
+        protocol_revision: 3,
+        bootloader_name: Some(b"Limine"),
+        bootloader_version: Some(b"8.7"),
+        hhdm_offset: Some(0xffff_8000_0000_0000),
+        kernel_phys_base: Some(0x20_0000),
+        kernel_virt_base: Some(0xffff_ffff_8000_0000),
+        kernel_extent: Some(KernelExtentInput::LinkerExtent(0x10_0000)),
+        memmap: Some(&entries),
+        modules: None,
+        framebuffer: None,
+        rsdp_addr: None,
+        cmdline: None,
+        contract_phys_range: None,
+    };
+
+    for bad_fb in [
+        // Zero width
+        RawLimineFramebuffer {
+            virt_addr: 0xffff_8000_e000_0000,
+            width: 0,
+            height: 600,
+            pitch: 3200,
+            bpp: 32,
+            memory_model: 1,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+        },
+        // height * pitch overflow
+        RawLimineFramebuffer {
+            virt_addr: 0xffff_8000_e000_0000,
+            width: 800,
+            height: 100,
+            pitch: u64::MAX / 2,
+            bpp: 32,
+            memory_model: 1,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+        },
+        // Invalid HHDM pointer (< hhdm_offset)
+        RawLimineFramebuffer {
+            virt_addr: 0x1000,
+            width: 800,
+            height: 600,
+            pitch: 3200,
+            bpp: 32,
+            memory_model: 1,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+        },
+    ] {
+        let input = RawLimineInput {
+            framebuffer: Some(bad_fb),
+            ..base
+        };
+        let c = adapt_limine_input(&input, width).expect("contract must still publish");
+        assert!(c.framebuffer.is_none());
+        assert!(!c.features.contains(BootFeatures::FRAMEBUFFER));
+        assert!(
+            c.diagnostics
+                .as_slice()
+                .contains(&Some(BootDiagnostic::FramebufferOmittedInvalid))
+        );
+    }
+}

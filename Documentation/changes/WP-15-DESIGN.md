@@ -2,8 +2,8 @@
 
 ## Status and authority
 
-- **Status:** PROPOSED — DESIGN ONLY; all WP-15 owner decisions D-01 through D-18 approved. Independent design review and formal WP acceptance remain pending.
-- **Implementation:** Not started; this record grants no implementation authorization.
+- **Status:** IMPLEMENTED — PENDING INDEPENDENT REVIEW AND OWNER ACCEPTANCE; all WP-15 owner decisions D-01 through D-18 approved. See [WP-15.md](WP-15.md) for the implementation record, capacities/budgets, verification evidence, and limitations.
+- **Implementation:** Implemented on `dev` pending independent review and explicit owner acceptance (not formally accepted or closed).
 - **Position:** First planned post-WP-13 Hybrid delivery package, following the required WP-13 and WP-14 foundations.
 - **Package shape:** One integrated Work Package with one completion and acceptance gate. No child WPs, sub-stages, or separately accepted tracks.
 

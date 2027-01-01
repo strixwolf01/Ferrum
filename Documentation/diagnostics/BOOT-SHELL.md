@@ -1,6 +1,6 @@
 # Boot and Kernel Diagnostic CLI Shell
 
-**Status:** Proposed design under WP-15 review; owner decisions D-01 through D-18 approved; implementation not started or authorized.
+**Status:** Implemented on `dev` — pending independent review and explicit owner acceptance (see [WP-15.md](../changes/WP-15.md) and normative design [WP-15-DESIGN.md](../changes/WP-15-DESIGN.md); not formally accepted or closed).
 
 ## Purpose
 

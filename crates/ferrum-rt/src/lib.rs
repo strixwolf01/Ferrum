@@ -12,6 +12,7 @@
 extern crate std;
 
 pub mod diag_proto;
+pub mod shell;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

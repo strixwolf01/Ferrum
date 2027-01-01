@@ -12,6 +12,7 @@ extern crate std;
 pub mod arch;
 pub mod boot;
 pub mod cap;
+pub mod console;
 pub mod diag;
 pub mod domain;
 #[cfg(test)]

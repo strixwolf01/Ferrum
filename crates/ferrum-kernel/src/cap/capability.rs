@@ -18,6 +18,7 @@ pub const RIGHT_WRITE: u32 = 1 << 2;
 pub const RIGHT_CONTROL: u32 = 1 << 3;
 pub const RIGHT_TRANSFER: u32 = 1 << 4;
 pub const RIGHT_DERIVE: u32 = 1 << 5;
+pub const RIGHT_QUERY: u32 = 1 << 6;
 
 /// Returns the supported rights mask for a given [`ResourceKind`].
 pub const fn supported_rights_mask(kind: ResourceKind) -> u32 {
@@ -36,6 +37,12 @@ pub const fn supported_rights_mask(kind: ResourceKind) -> u32 {
         }
         ResourceKind::Waitable => RIGHT_USE | RIGHT_CONTROL | RIGHT_TRANSFER | RIGHT_DERIVE,
         ResourceKind::DiagnosticSink => RIGHT_USE | RIGHT_WRITE | RIGHT_DERIVE,
+        ResourceKind::Console => {
+            RIGHT_QUERY | RIGHT_WRITE | RIGHT_READ | RIGHT_CONTROL | RIGHT_DERIVE
+        }
+        ResourceKind::SystemDiag => RIGHT_QUERY | RIGHT_DERIVE,
+        ResourceKind::SelfTest => RIGHT_USE | RIGHT_DERIVE,
+        ResourceKind::SystemPower => RIGHT_CONTROL | RIGHT_DERIVE,
         ResourceKind::None => 0,
     }
 }

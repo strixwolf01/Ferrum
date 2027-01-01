@@ -959,6 +959,32 @@ impl PmmAllocator {
         Ok(())
     }
 
+    /// Returns `true` iff `[phys_start, phys_end)` has zero overlap with any extent
+    /// currently in the PMM free inventory. Fails closed (`false`) on invalid/overflowing ranges
+    /// or before initialization.
+    pub fn range_is_excluded_from_free(&self, phys_start: u64, phys_end: u64) -> bool {
+        if !self.initialized || phys_start >= phys_end {
+            return false;
+        }
+        for ext in &self.free_extents[..self.free_len] {
+            let ext_start_phys = match ext.start_frame.checked_mul(FRAME_SIZE) {
+                Some(v) => v,
+                None => return false,
+            };
+            let ext_end_phys = match ext
+                .end_frame()
+                .and_then(|end_f| end_f.checked_mul(FRAME_SIZE))
+            {
+                Some(v) => v,
+                None => return false,
+            };
+            if phys_start < ext_end_phys && ext_start_phys < phys_end {
+                return false;
+            }
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn force_slot_max_generation(&mut self, slot_idx: usize) {
         self.slots[slot_idx].generation = u32::MAX;

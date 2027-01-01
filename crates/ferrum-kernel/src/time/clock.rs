@@ -122,6 +122,10 @@ impl MonotonicClock {
     pub fn ticks(&self) -> u64 {
         self.ticks.load(Ordering::Acquire)
     }
+
+    pub fn ns_per_tick(&self) -> u64 {
+        self.ns_per_tick.load(Ordering::Acquire)
+    }
 }
 
 /// Global Kernel monotonic clock (`10 ms` per tick at `100 Hz` PIT).

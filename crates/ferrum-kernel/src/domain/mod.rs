@@ -70,6 +70,14 @@ pub enum DomainState {
     Retired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DomainSummary {
+    pub active_user: u32,
+    pub active_kernel: u32,
+    pub closing_or_draining: u32,
+    pub quarantined: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DomainError {
     InvalidDomain,
@@ -450,6 +458,28 @@ impl DomainManager {
             slots[idx].generation = MAX_DOMAIN_GENERATION;
         }
         Ok(())
+    }
+
+    /// Returns a bounded read-only count of Execution Domains by state and kind.
+    pub fn summary(&self) -> Result<DomainSummary, DomainError> {
+        let slots = self.slots.try_lock()?;
+        let mut s = DomainSummary::default();
+        for slot in slots.iter() {
+            match slot.state {
+                DomainState::Active => match slot.kind {
+                    DomainKind::User => s.active_user = s.active_user.saturating_add(1),
+                    DomainKind::KernelWorker => s.active_kernel = s.active_kernel.saturating_add(1),
+                },
+                DomainState::ClosingAdmission | DomainState::Draining => {
+                    s.closing_or_draining = s.closing_or_draining.saturating_add(1);
+                }
+                DomainState::IncompleteQuarantined => {
+                    s.quarantined = s.quarantined.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        Ok(s)
     }
 
     /// Runs a scoped closure against the Domain's `DomainAuthority` (for tests or

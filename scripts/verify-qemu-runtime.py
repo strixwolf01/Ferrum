@@ -57,9 +57,13 @@ def read_elf_symbols(elf_path: Path) -> dict[str, tuple[int, int]]:
     return symbols
 
 
-def build_image(features: str) -> tuple[Path, dict[str, tuple[int, int]]]:
+def build_image(features: str, cmdline: str | None = None) -> tuple[Path, dict[str, tuple[int, int]]]:
     env = os.environ.copy()
     env["FERRUM_KERNEL_FEATURES"] = features
+    if cmdline is not None:
+        env["FERRUM_CMDLINE"] = cmdline
+    else:
+        env.pop("FERRUM_CMDLINE", None)
     subprocess.run(
         ["bash", str(REPO_ROOT / "scripts" / "build-uefi-image.sh"), "debug"],
         cwd=REPO_ROOT,
@@ -68,6 +72,179 @@ def build_image(features: str) -> tuple[Path, dict[str, tuple[int, int]]]:
     )
     elf_path = REPO_ROOT / "target" / "x86_64-unknown-none" / "debug" / "kernel"
     return REPO_ROOT / "target" / "uefi" / "ferrum-esp.img", read_elf_symbols(elf_path)
+
+
+def verify_ppm_has_rendered_text(ppm_path: Path) -> tuple[int, int, int]:
+    """Parses a binary P6 PPM screendump and confirms foreground pixels exist."""
+    raw = ppm_path.read_bytes()
+    idx = 0
+    tokens: list[bytes] = []
+    while len(tokens) < 4:
+        while idx < len(raw) and raw[idx] in b" \t\r\n":
+            idx += 1
+        if raw[idx : idx + 1] == b"#":
+            while idx < len(raw) and raw[idx] != ord("\n"):
+                idx += 1
+            continue
+        start = idx
+        while idx < len(raw) and raw[idx] not in b" \t\r\n":
+            idx += 1
+        tokens.append(raw[start:idx])
+    magic, w_b, h_b, max_b = tokens
+    if magic != b"P6" or int(max_b) != 255:
+        raise SystemExit(f"unexpected PPM header in {ppm_path}: {tokens!r}")
+    width, height = int(w_b), int(h_b)
+    # Skip single whitespace byte before pixel data.
+    pixels = raw[idx + 1 :]
+    expected = width * height * 3
+    if len(pixels) < expected:
+        raise SystemExit(f"truncated PPM pixel payload: {len(pixels)} < {expected}")
+    bg = pixels[0:3]
+    non_bg = 0
+    for pos in range(0, expected, 3):
+        if pixels[pos : pos + 3] != bg:
+            non_bg += 1
+    if non_bg < 50:
+        raise SystemExit(
+            f"GOP screendump {ppm_path} ({width}x{height}) has too few rendered pixels: {non_bg}"
+        )
+    return width, height, non_bg
+
+
+def run_qemu_interactive(
+    esp_img: Path,
+    ovmf: str,
+    serial_log: Path,
+    wait_marker: str,
+    commands: list[bytes],
+    symbols: dict[str, tuple[int, int]],
+    label: str,
+    headless: bool = False,
+    screendump_path: Path | None = None,
+    inject_nmi: bool = False,
+    timeout_s: float = 60.0,
+) -> tuple[str, tuple[int, int], tuple[int, int] | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        mon_sock = Path(tmp) / "hmp.sock"
+        ser_sock = Path(tmp) / "ser.sock"
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine",
+            "q35",
+            "-cpu",
+            "qemu64",
+            "-m",
+            "256M",
+            "-drive",
+            f"if=pflash,format=raw,readonly=on,file={ovmf}",
+            "-drive",
+            f"format=raw,file={esp_img}",
+            "-chardev",
+            f"socket,id=ser0,path={ser_sock},server=on,wait=off",
+            "-serial",
+            "chardev:ser0",
+            "-monitor",
+            f"unix:{mon_sock},server,nowait",
+            "-display",
+            "none",
+            "-no-reboot",
+        ]
+        if headless:
+            cmd.extend(["-vga", "none"])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        buf = bytearray()
+        ser_conn: socket.socket | None = None
+        try:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline and not ser_sock.exists():
+                if proc.poll() is not None:
+                    raise SystemExit(f"{label}: QEMU exited early with {proc.returncode}")
+                time.sleep(0.05)
+            ser_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ser_conn.connect(str(ser_sock))
+            ser_conn.settimeout(0.05)
+
+            cmd_idx = 0
+            prompts_handled = 0
+            prompt_bytes = b"ferrum> "
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit(f"{label}: QEMU exited early with {proc.returncode}")
+                try:
+                    chunk = ser_conn.recv(4096)
+                    if chunk:
+                        buf.extend(chunk)
+                except OSError:
+                    pass
+
+                if cmd_idx < len(commands):
+                    prompt_count = buf.count(prompt_bytes)
+                    if prompt_count > prompts_handled:
+                        prompts_handled = prompt_count
+                        payload = commands[cmd_idx]
+                        cmd_idx += 1
+                        # Feed in small chunks so QEMU's 16-byte COM1 FIFO never overruns.
+                        for pos in range(0, len(payload), 8):
+                            ser_conn.sendall(payload[pos : pos + 8])
+                            time.sleep(0.03)
+                text = buf.decode(errors="replace")
+                if wait_marker in text:
+                    time.sleep(0.25)
+                    try:
+                        while True:
+                            extra = ser_conn.recv(4096)
+                            if not extra:
+                                break
+                            buf.extend(extra)
+                    except OSError:
+                        pass
+                    break
+            else:
+                text = buf.decode(errors="replace")
+                serial_log.write_text(text)
+                raise SystemExit(f"{label}: timed out waiting for {wait_marker!r}. Serial:\n{text}")
+
+            text = buf.decode(errors="replace")
+            serial_log.write_text(text)
+            if screendump_path is not None:
+                screendump_path.unlink(missing_ok=True)
+                hmp_cmd(mon_sock, f"screendump {screendump_path}")
+                time.sleep(0.2)
+            regs1 = hmp_cmd(mon_sock, "info registers")
+            time.sleep(0.2)
+            regs2 = hmp_cmd(mon_sock, "info registers")
+            pos0 = assert_terminal_halt_loop_signature(
+                mon_sock, regs1, regs2, symbols, "__entry_stack_bottom", "__entry_stack_top", label
+            )
+            nmi_pos = None
+            if inject_nmi:
+                hmp_cmd(mon_sock, "nmi")
+                time.sleep(0.3)
+                nmi_regs1 = hmp_cmd(mon_sock, "info registers")
+                time.sleep(0.2)
+                nmi_regs2 = hmp_cmd(mon_sock, "info registers")
+                nmi_pos = assert_terminal_halt_loop_signature(
+                    mon_sock,
+                    nmi_regs1,
+                    nmi_regs2,
+                    symbols,
+                    "__nmi_ist_bottom",
+                    "__nmi_ist_top",
+                    f"{label} NMI IST2",
+                )
+            return text, pos0, nmi_pos
+        finally:
+            if ser_conn is not None:
+                try:
+                    ser_conn.close()
+                except OSError:
+                    pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def hmp_cmd(sock_path: Path, cmd: str) -> str:
@@ -221,9 +398,30 @@ def run_qemu(
                     f"Timed out waiting for {'higher-half terminal halt-loop' if wait_marker is None else repr(wait_marker)}. Serial:\n{text}"
                 )
 
+            # Early-stage markers (e.g. DeferredOverflowVerified) can print before Stage 6b
+            # finishes GOP clear/init; wait up to 15s for the higher-half IF=0 `cli;hlt;jmp-2` loop.
+            halt_deadline = time.monotonic() + 15.0
             regs1 = hmp_cmd(mon_sock, "info registers")
-            time.sleep(0.2)
-            regs2 = hmp_cmd(mon_sock, "info registers")
+            regs2 = regs1
+            while time.monotonic() < halt_deadline:
+                time.sleep(0.2)
+                regs2 = hmp_cmd(mon_sock, "info registers")
+                r1, s1, f1 = parse_regs(regs1, label)
+                r2, s2, f2 = parse_regs(regs2, label)
+                if (
+                    r1 == r2
+                    and s1 == s2
+                    and r1 >= 0xFFFFFFFF80000000
+                    and (f1 & (1 << 9)) == 0
+                    and (f2 & (1 << 9)) == 0
+                ):
+                    mem = hmp_cmd(mon_sock, f"x/4xb 0x{r1 - 2:016x}")
+                    bytes_found = re.findall(r"0x([0-9a-fA-F]{2})", mem)
+                    if [b.lower() for b in bytes_found[-4:]] == ["fa", "f4", "eb", "fc"]:
+                        break
+                regs1 = regs2
+            if serial_log:
+                text = serial_log.read_text(errors="replace")
             pos0 = assert_terminal_halt_loop_signature(
                 mon_sock, regs1, regs2, symbols, stack_bottom_sym, stack_top_sym, label
             )
@@ -292,6 +490,7 @@ def main() -> None:
         "[INFO] ApicReady",
         "[INFO] ApicTimerCalibrated",
         "[INFO] ApicTimerProgressVerified",
+        "[INFO] ConsoleCoreReady",
         "[INFO] Wp11ServiceStarting",
         "[INFO] wp11-diag-service-started",
         "[INFO] wp11-diag-op-ok",
@@ -600,6 +799,159 @@ def main() -> None:
         if "EPYC" in label and "amd=1" not in ftext:
             raise SystemExit(f"{label}: expected amd=1 (AuthenticAMD, XSaveErPtr=0):\n{ftext}")
         print(f"{label} OK: Wp13FpuVerified [{fault_note}] (RIP=0x{f_rip:016x} RSP=0x{f_rsp:016x})")
+
+    # 6. WP-15 Ferrum Native Console (FNC) & Ferrum Native Shell runtime suite.
+    # 6a. GOP-enabled interactive Serial + all 13 commands + negative/boundary/oversize + screendump + NMI IST2
+    esp_wp15, syms_wp15 = build_image("test-wp15-console")
+    wp15_cmds = [
+        b"guide\n",
+        b'say "Ferrum WP-15 OK"\n',
+        b"about\n",
+        b"inspect\n",
+        b"inspect console\n",
+        b"cpu\n",
+        b"ram\n",
+        b"threads\n",
+        b"tasks\n",
+        b"clock\n",
+        b"reset-view\n",
+        b"verify list\n",
+        b"verify console-isolation\n",
+        b"verify pmm-fb-exclusion\n",
+        b"verify clock-monotonic\n",
+        b"verify fpu-ready\n",
+        b"restart\n",
+        b"poweroff\n",
+        b"nonexistent\n",
+        b"exe\n",
+        b'say "unterminated\n',
+        b"about | ram\n",
+        (b"a" * 260) + b"\n",
+        b"\x04",
+    ]
+    wp15_ppm = log_dir / "wp15-gop.ppm"
+    wp15_text, (w_rip, w_rsp), w_nmi = run_qemu_interactive(
+        esp_wp15,
+        ovmf,
+        log_dir / "wp15-console-gop.log",
+        "[INFO] Wp15ConsoleVerified",
+        wp15_cmds,
+        syms_wp15,
+        "wp15-gop-interactive",
+        headless=False,
+        screendump_path=wp15_ppm,
+        inject_nmi=True,
+    )
+    assert w_nmi is not None
+    if "[FATAL]" in wp15_text:
+        raise SystemExit(f"wp15-gop-interactive unexpected [FATAL]:\n{wp15_text}")
+    for marker in (
+        "[INFO] ConsoleCoreReady serial_tx=1 serial_rx=1 gop=1",
+        "[INFO] Wp15ShellStarting mode=test",
+        "Ferrum Native Shell v1 ready",
+        "Ferrum WP-15 OK",
+        "os=Ferrum abi=v1",
+        "console ver=1 interactive=1 serial_tx=Ready serial_rx=Ready gop=Ready",
+        "fb_pages=",
+        "view=cleared affected=gop",
+        "test=console-isolation pass=1",
+        "test=pmm-fb-exclusion pass=1",
+        "test=clock-monotonic pass=1",
+        "test=fpu-ready pass=1",
+        "restart denied: missing SystemPower capability",
+        "poweroff denied: missing SystemPower capability",
+        "CMD=nonexistent RESULT=UNKNOWN_COMMAND",
+        "CMD=exe RESULT=UNKNOWN_COMMAND",
+        "UNTERMINATED_QUOTE",
+        "UNSUPPORTED_SYNTAX",
+        "LINE_TOO_LONG",
+        "[FSH] SESSION=CLOSED",
+        "[INFO] Wp15ConsoleVerified",
+    ):
+        if marker not in wp15_text:
+            raise SystemExit(f"wp15-gop-interactive missing marker {marker!r}:\n{wp15_text}")
+    if "fb_phys=" in wp15_text:
+        raise SystemExit(f"wp15-gop-interactive leaked raw framebuffer address fb_phys=:\n{wp15_text}")
+    fb_w, fb_h, fb_fg = verify_ppm_has_rendered_text(wp15_ppm)
+    print(
+        f"wp15-gop-interactive OK: Wp15ConsoleVerified gop={fb_w}x{fb_h} fg_px={fb_fg} "
+        f"(RIP=0x{w_rip:016x} RSP=0x{w_rsp:016x}, NMI IST2 OK)"
+    )
+
+    # 6b. Headless (-vga none): GOP unavailable, Serial TX+RX interactive continues cleanly.
+    hl_text, (hl_rip, hl_rsp), _ = run_qemu_interactive(
+        esp_wp15,
+        ovmf,
+        log_dir / "wp15-console-headless.log",
+        "[INFO] Wp15ConsoleVerified",
+        [b"about\n", b"inspect console\n", b"reset-view\n", b"verify clock-monotonic\n", b"\x04"],
+        syms_wp15,
+        "wp15-headless",
+        headless=True,
+    )
+    if "[FATAL]" in hl_text:
+        raise SystemExit(f"wp15-headless unexpected [FATAL]:\n{hl_text}")
+    for marker in (
+        "[INFO] ConsoleCoreReady serial_tx=1 serial_rx=1 gop=0",
+        "serial_tx=Ready serial_rx=Ready gop=Unavailable",
+        "reset-view status=UNAVAILABLE",
+        "test=clock-monotonic pass=1",
+        "[INFO] Wp15ConsoleVerified",
+    ):
+        if marker not in hl_text:
+            raise SystemExit(f"wp15-headless missing marker {marker!r}:\n{hl_text}")
+    print(f"wp15-headless OK: gop=0, reset-view=UNAVAILABLE (RIP=0x{hl_rip:016x} RSP=0x{hl_rsp:016x})")
+
+    # 6c. Serial RX unavailable (ferrum.rx=off): NO fake prompt allowed.
+    esp_norx, syms_norx = build_image("test-wp15-console", cmdline="ferrum.rx=off")
+    norx_log = log_dir / "wp15-console-norx.log"
+    norx_log.unlink(missing_ok=True)
+    norx_text, (nr_rip, nr_rsp), _ = run_qemu(
+        esp_norx,
+        ovmf,
+        norx_log,
+        "[INFO] Wp15ConsoleVerified",
+        syms_norx,
+        "__entry_stack_bottom",
+        "__entry_stack_top",
+        "wp15-rx-unavailable",
+    )
+    if "ferrum> " in norx_text:
+        raise SystemExit(f"wp15-rx-unavailable emitted fake prompt!\n{norx_text}")
+    for marker in (
+        "[INFO] ConsoleCoreReady serial_tx=1 serial_rx=0",
+        "[FSH] INTERACTIVE=UNAVAILABLE REASON=NO_VERIFIED_INPUT_BACKEND",
+        "[INFO] Wp15ConsoleVerified",
+    ):
+        if marker not in norx_text:
+            raise SystemExit(f"wp15-rx-unavailable missing marker {marker!r}:\n{norx_text}")
+    print(f"wp15-rx-unavailable OK: no fake prompt (RIP=0x{nr_rip:016x} RSP=0x{nr_rsp:016x})")
+
+    # 6d. Production kernel-image with ferrum.shell=1: `verify` MUST be denied!
+    esp_prod_sh, syms_prod_sh = build_image("kernel-image", cmdline="ferrum.shell=1")
+    prod_text, (ps_rip, ps_rsp), _ = run_qemu_interactive(
+        esp_prod_sh,
+        ovmf,
+        log_dir / "wp15-prod-shell.log",
+        "[INFO] Wp15ProdShellVerified",
+        [b"about\n", b"verify console-isolation\n", b"restart\n", b"\x04"],
+        syms_prod_sh,
+        "wp15-prod-shell",
+        headless=False,
+    )
+    if "[FATAL]" in prod_text:
+        raise SystemExit(f"wp15-prod-shell unexpected [FATAL]:\n{prod_text}")
+    for marker in (
+        "[INFO] Wp11ServiceVerified",
+        "[INFO] Wp15ShellStarting mode=prod",
+        "test_mode=0",
+        "verify denied: test-image gated",
+        "restart denied: missing SystemPower capability",
+        "[INFO] Wp15ProdShellVerified",
+    ):
+        if marker not in prod_text:
+            raise SystemExit(f"wp15-prod-shell missing marker {marker!r}:\n{prod_text}")
+    print(f"wp15-prod-shell OK: verify denied in prod (RIP=0x{ps_rip:016x} RSP=0x{ps_rsp:016x})")
 
 
 if __name__ == "__main__":

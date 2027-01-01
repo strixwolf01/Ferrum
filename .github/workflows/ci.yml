@@ -72,6 +72,8 @@ jobs:
           RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin diag-service --features user-bin --target x86_64-unknown-none --release --locked
           RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ring3-integration-test --features user-bin --target x86_64-unknown-none --locked
           RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ring3-integration-test --features user-bin --target x86_64-unknown-none --release --locked
+          RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ferrum-shell --features user-bin --target x86_64-unknown-none --locked
+          RUSTFLAGS="$USER_RUSTFLAGS" cargo build --package ferrum-rt --bin ferrum-shell --features user-bin --target x86_64-unknown-none --release --locked
 
       - name: Validate Kernel ELF load contract (Debug and Release)
         run: |
@@ -87,7 +89,9 @@ jobs:
             target/x86_64-unknown-none/debug/diag-service \
             target/x86_64-unknown-none/release/diag-service \
             target/x86_64-unknown-none/debug/ring3-integration-test \
-            target/x86_64-unknown-none/release/ring3-integration-test
+            target/x86_64-unknown-none/release/ring3-integration-test \
+            target/x86_64-unknown-none/debug/ferrum-shell \
+            target/x86_64-unknown-none/release/ferrum-shell
 
       - name: Validate documentation links
         run: python3 scripts/check-docs.py

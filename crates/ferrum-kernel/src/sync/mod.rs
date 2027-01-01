@@ -198,6 +198,11 @@ pub fn in_hard_irq() -> bool {
     with_cpu_sync(|cpu| cpu.in_hard_irq())
 }
 
+/// Returns `true` if the current CPU is executing in NMI or fatal context.
+pub fn in_nmi_or_fatal() -> bool {
+    with_cpu_sync(|cpu| cpu.in_nmi_or_fatal())
+}
+
 /// Marks fatal exception/panic context (`WP06-10`), forbidding ordinary lock acquisition.
 pub fn enter_fatal() {
     with_cpu_sync(|cpu| cpu.fatal_active.store(true, Ordering::Relaxed));

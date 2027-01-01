@@ -1849,6 +1849,21 @@ impl IpcManager {
         };
         Ok(ch.state)
     }
+
+    /// Returns a bounded read-only count of currently active IPC Channels.
+    pub fn active_channel_count(&self) -> Result<u32, IpcError> {
+        if !self.initialized.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let mut active = 0u32;
+        for slot in &self.channels {
+            let ch = slot.lock.try_lock()?;
+            if ch.state == ChannelLifecycleState::Active {
+                active = active.saturating_add(1);
+            }
+        }
+        Ok(active)
+    }
 }
 
 impl Default for IpcManager {

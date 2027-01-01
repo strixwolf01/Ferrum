@@ -15,6 +15,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod console;
 pub mod diag;
 pub mod syscall;
 

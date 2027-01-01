@@ -20,7 +20,7 @@ use super::paging::{
 pub const MAX_ADDRESS_SPACES: usize = 16;
 pub const MAX_MAPPINGS_PER_SPACE: usize = 64;
 pub const MAX_PT_FRAMES_PER_SPACE: usize = 64;
-pub const MAX_KERNEL_PT_FRAMES: usize = 256;
+pub const MAX_KERNEL_PT_FRAMES: usize = 512;
 pub const MAX_PAGES_PER_TX: usize = 64;
 pub const MAX_USER_COPY_LEN: usize = 512;
 pub const MAX_USER_COPY_PAGES: usize = 2;
@@ -258,6 +258,9 @@ pub struct VmmManager {
 pub const KERNEL_MMIO_BASE: u64 = 0xFFFF_FF00_0000_0000;
 pub const KERNEL_MMIO_LAPIC_VA: u64 = KERNEL_MMIO_BASE;
 pub const KERNEL_MMIO_IOAPIC_VA: u64 = KERNEL_MMIO_BASE + PAGE_SIZE;
+/// Dedicated canonical upper-half window for validated GOP framebuffer MMIO (`FNC-V-03`).
+/// Offset 1 MiB above LAPIC/IOAPIC pages, disjoint from HHDM and Kernel ELF.
+pub const KERNEL_MMIO_FB_VA: u64 = KERNEL_MMIO_BASE + 0x0010_0000;
 /// Temporary lower-half 4 KiB RO+NX window (`PML4[0] -> PDPT[0] -> PD[0] -> PT[1]`)
 /// used strictly inside `init_kernel_space_with_discovery` before `VmmReady`, then torn down.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -573,14 +576,18 @@ impl VmmManager {
         }
 
         let bounded_disc = disc_len.min(MAX_DISCOVERED_MMIO);
-        if let Err(e) = self.map_platform_mmio_regions(pmm, mem, contract, static_mmio) {
+        if let Err(e) = self.map_platform_mmio_regions(pmm, mem, contract, static_mmio, &[]) {
             tlb.write_cr3(prev_cr3);
             self.rollback_kernel_init(pmm);
             return Err(e);
         }
-        if let Err(e) =
-            self.map_platform_mmio_regions(pmm, mem, contract, &disc_mmio[..bounded_disc])
-        {
+        if let Err(e) = self.map_platform_mmio_regions(
+            pmm,
+            mem,
+            contract,
+            &disc_mmio[..bounded_disc],
+            static_mmio,
+        ) {
             tlb.write_cr3(prev_cr3);
             self.rollback_kernel_init(pmm);
             return Err(e);
@@ -602,9 +609,10 @@ impl VmmManager {
         mem: &mut dyn PhysPageAccessor,
         contract: &BootContract,
         mmio: &[PlatformMmioRegion],
+        prior_mmio: &[PlatformMmioRegion],
     ) -> Result<(), VmmError> {
         let phys_limit = contract.phys_addr_width.exclusive_limit();
-        for reg in mmio {
+        for (i, reg) in mmio.iter().enumerate() {
             if reg.page_count == 0 {
                 return Err(VmmError::ZeroLengthRange);
             }
@@ -632,13 +640,38 @@ impl VmmManager {
             if virt_end < reg.virt_base {
                 return Err(VmmError::ArithmeticOverflow);
             }
-            // Refuse to map Usable RAM as uncacheable MMIO.
+            // Refuse physical overlap with the Kernel image.
+            let k_range = contract.kernel_image.phys_range;
+            if reg.phys_base < k_range.end() && k_range.start() < phys_end {
+                return Err(VmmError::InvalidRange);
+            }
+            // Refuse physical overlap with any HHDM-mapped WriteBack memory class
+            // to prevent incompatible WB/UC cache-attribute aliases (`FNC-V-03`).
             for idx in 0..contract.memory_map.len() {
                 if let Some(m) = contract.memory_map.get(idx)
-                    && m.class == MemoryClass::Usable
+                    && matches!(
+                        m.class,
+                        MemoryClass::Usable
+                            | MemoryClass::BootloaderReclaimable
+                            | MemoryClass::FirmwareReclaimable
+                    )
                     && reg.phys_base < m.range.end()
                     && m.range.start() < phys_end
                 {
+                    return Err(VmmError::InvalidRange);
+                }
+            }
+            // Refuse physical aliases between MMIO regions in this batch or prior batches.
+            for other in prior_mmio.iter().chain(mmio[..i].iter()) {
+                let other_bytes = other
+                    .page_count
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or(VmmError::ArithmeticOverflow)?;
+                let other_end = other
+                    .phys_base
+                    .checked_add(other_bytes)
+                    .ok_or(VmmError::ArithmeticOverflow)?;
+                if reg.phys_base < other_end && other.phys_base < phys_end {
                     return Err(VmmError::InvalidRange);
                 }
             }
