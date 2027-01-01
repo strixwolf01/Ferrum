@@ -1,6 +1,6 @@
 # Boot and Kernel Diagnostic CLI Shell
 
-**Status:** Proposed design under WP-15 review; implementation not started or authorized.
+**Status:** Proposed design under WP-15 review; owner decisions D-01 through D-18 approved; implementation not started or authorized.
 
 ## Purpose
 
@@ -20,7 +20,7 @@ The shell must not imply unrestricted Kernel memory editing or arbitrary registe
 
 ## Approved owner decisions
 
-The owner approved all ten WP-15 decisions (D-01 through D-10). The approved directions are recorded in [WP-15 design](../changes/WP-15-DESIGN.md#9-owner-decision-record): Userspace Process context, initial Serial Console transport subject to verified input support, bounded Ferrum-native minimal grammar, explicit static command registration, Capability-based authorization, test-image-gated self-tests, guarded restart/poweroff, stable result classes, and subsystem-driven expansion.
+The owner approved all eighteen WP-15 decisions (D-01 through D-18). The approved directions are recorded in [WP-15 design](../changes/WP-15-DESIGN.md#9-owner-decision-record): Userspace Process context, initial Serial diagnostic/CI transport with verified receive support, GOP graphical output, bounded Ferrum-native minimal grammar, explicit static command registration, Capability-based authorization, test-image-gated self-tests, guarded restart/poweroff, stable result classes, and subsystem-driven expansion.
 
 The initial shell must not become a full POSIX-compatible shell or a copy of a traditional UNIX shell. POSIX-like syntax or concepts are not forbidden categorically; selective adoption is acceptable when useful and justified. The design must not take on full POSIX compatibility obligations.
 
@@ -40,3 +40,25 @@ Proposed initial commands: guide, say, reset-view, about, inspect, cpu, ram, thr
 Future filesystem/resource commands and program-launch commands are deferred until real subsystem interfaces and authority contracts exist. They must not be implemented as placeholders. The interpreter must not bypass Capability checks or become a global resource registry.
 
 The execution context and input transport remain evidence-based design decisions. In particular, serial output does not prove that serial input is implemented or safe.
+
+
+## Ferrum Native Console (FNC)
+
+The owner approved D-11 through D-18, establishing the following design direction:
+
+- A backend-independent Console Core and Console API separate from Shell command semantics and hardware.
+- Serial remains an independent diagnostic and CI backend; COM1/QEMU is the initial target. Serial TX does not establish that RX is available.
+- UEFI GOP is the graphical output backend when a valid Framebuffer handoff is provided. GOP is output-only and does not provide keyboard input.
+- The Boot layer captures GOP mode information before ExitBootServices. The Kernel validates the handoff, reserves the Framebuffer range from ordinary PMM allocation, establishes safe mappings, and manages its lifetime without relying on UEFI Boot Services after ExitBootServices.
+- The initial renderer provides bounded bitmap monospace text, limited colors, cursor, scrolling, line wrapping, and clear/redraw. It is not a GUI framework.
+- Input and output are separate abstractions. Serial RX must be verified; keyboard input requires a separate real input path.
+- Backend failure is isolated. Missing or invalid GOP must not prevent boot or disable Serial; Serial failure must not disable GOP.
+- Full GUI, Window Manager, mouse support, animation framework, and VGA Text Mode are outside the initial scope.
+
+Serial remains the initial diagnostic and CI transport. GOP is an additional display backend, not a replacement and not a boot requirement. The Console Core may route output to multiple active backends, with capabilities reported explicitly. Exact interfaces, lifecycle semantics, framebuffer mapping/cache policy, and verification evidence remain part of WP-15 design review.
+
+### Verification expectations
+
+The integrated WP-15 design must account for GOP-enabled QEMU/OVMF, Serial diagnostics, headless operation, invalid GOP metadata, multiple supported display modes, bounded rendering, backend failure isolation, and separately verified input capabilities.
+
+These decisions do not authorize implementation or constitute formal WP-15 acceptance.
