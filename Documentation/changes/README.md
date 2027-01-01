@@ -37,7 +37,7 @@ A change that alters a frozen contract must be proposed and reviewed in Document
 - [WP-11 — Diagnostic Userspace Service](WP-11.md) (accepted and formally closed, 2026-12-21)
 - [WP-12 — First Vertical-Slice Verification Report](WP-12.md) (accepted and formally closed, 2026-12-21)
 - [WP-13 — CPU Capability Enablement](WP-13.md) (owner-accepted and formally closed, 2026-12-29; [technical design and implementation evidence](../architecture/CPU-CAPABILITY-ENABLEMENT.md))
-- [WP-14 — Kernel Engineering and x86_64 Platform Foundations](WP-14.md) (**IMPLEMENTATION COMPLETE — AWAITING OWNER REVIEW**; not accepted/closed; [design](WP-14-DESIGN.md))
+- [WP-14 — Kernel Engineering and x86_64 Platform Foundations](WP-14.md) (owner-accepted and formally closed, 2027-01-01; [design](WP-14-DESIGN.md))
 - [WP-15 — Basic Boot and Kernel Diagnostic CLI Shell](WP-15-DESIGN.md) (proposed; design only)
 - [WP-16 — Hybrid Service Infrastructure](WP-16-DESIGN.md) (proposed; design only)
 - [WP-17 — Driver and I/O Architecture](WP-17-DESIGN.md) (proposed; design only)

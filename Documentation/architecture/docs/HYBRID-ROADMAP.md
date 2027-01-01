@@ -2,7 +2,7 @@
 
 **Status:** Planning proposal; no new architecture decisions accepted.  
 **Scope:** Documentation consolidation first, explicit architecture decisions second, implementation planning only after dependencies are reviewed.  
-**Current first-slice plan:** [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) remains authoritative for WP-00–WP-12; WP-13 is accepted and closed (2026-12-29), and WP-14 is implemented pending owner review (see [CURRENT-STATUS.md](../../CURRENT-STATUS.md)).
+**Current first-slice plan:** [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) remains authoritative for WP-00–WP-12; WP-13 is accepted and closed (2026-12-29), and WP-14 is accepted and closed (2027-01-01) (see [CURRENT-STATUS.md](../../CURRENT-STATUS.md)).
 
 ## 1. Sequencing principles
 
@@ -78,7 +78,7 @@ The owner has explicitly requested preparation of the WP-15–WP-20 proposals re
 
 - WP-12 is accepted and closed; its formal closure record is in [WP-12](../../changes/WP-12.md).
 - WP-13 (CPU Capability Enablement) is owner-accepted and formally closed on 2026-12-29; see [WP-13](../../changes/WP-13.md).
-- WP-14 is implemented and awaiting owner review; see [WP-14](../../changes/WP-14.md).
+- WP-14 (Kernel Engineering and x86_64 Platform Foundations) is owner-accepted and formally closed on 2027-01-01; see [WP-14](../../changes/WP-14.md).
 - WP-15–WP-20 are proposed future packages only; none is accepted or authorized for implementation.
 - WP-15–WP-20 are single integrated WPs, not parent packages containing sub-WPs or separately accepted tracks.
 - Driver, DMA/IOMMU, service-supervisor, storage, filesystem, networking, and user-facing service implementation remain unauthorized until their respective owner gates.

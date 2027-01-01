@@ -1,6 +1,6 @@
 # Ferrum Kernel — Current Architecture and Implementation Status
 
-**Snapshot date:** 2026-12-30  
+**Snapshot date:** 2027-01-01  
 **Target branch:** `dev`  
 **Role:** Single canonical orientation summary. Normative authority remains with accepted ADRs in [DECISIONS.md](architecture/docs/DECISIONS.md) and frozen contracts in [CONTRACTS/](architecture/docs/CONTRACTS/README.md).
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | WP-00 – WP-12 | ACCEPTED / CLOSED (WP-10–WP-12 owner-accepted 2026-12-21) | [changes/README.md](changes/README.md), [WP-12](changes/WP-12.md) |
 | WP-13 — CPU Capability Enablement | ACCEPTED / CLOSED (owner-accepted 2026-12-29) | [WP-13](changes/WP-13.md), [CPU-CAPABILITY-ENABLEMENT.md](architecture/CPU-CAPABILITY-ENABLEMENT.md) |
-| WP-14 — Kernel Engineering and x86_64 Platform Foundations | **IMPLEMENTATION COMPLETE — CORRECTIVE REVISION LANDED; AWAITING OWNER REVIEW** (not accepted/closed) | [WP-14](changes/WP-14.md), [WP-14-DESIGN](changes/WP-14-DESIGN.md) |
+| WP-14 — Kernel Engineering and x86_64 Platform Foundations | ACCEPTED / CLOSED (owner-accepted 2027-01-01) | [WP-14](changes/WP-14.md), [WP-14-DESIGN](changes/WP-14-DESIGN.md) |
 | WP-15 – WP-20 | Proposed, design-only; not authorized for implementation | [HYBRID-ROADMAP.md](architecture/docs/HYBRID-ROADMAP.md) |
 
 ## 2. Implemented Workspace & Architecture
