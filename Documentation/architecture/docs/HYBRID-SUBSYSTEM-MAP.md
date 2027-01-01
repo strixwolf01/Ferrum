@@ -39,7 +39,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Input | Input policy, device aggregation and event distribution | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Audio | Audio policy, mixing and application-facing interfaces | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Session / Application Runtime | User sessions, launch policy and application environment | Userspace | Future Userspace documentation | Deferred |
-| Diagnostic CLI | Restricted command interpreter for boot/Kernel inspection and repeatable tests | Placement and transport remain open; see [planned shell stage](../../diagnostics/BOOT-SHELL.md) | Diagnostics | Future stage (WP-15); not designed or implemented |
+| Console Core / FNC | Backend-independent text input/output API, bounded rendering, output routing, and backend lifecycle | Kernel console mechanism; Shell and diagnostic consumers use the abstract API. Serial and GOP are independent output backends; input is independently abstracted. | [Boot Shell and FNC](../../diagnostics/BOOT-SHELL.md), WP-15 | Owner-approved design direction; detailed interfaces and implementation remain pending |
 
 ## 3. Cross-cutting boundary rules
 
@@ -79,7 +79,7 @@ The following remain open for narrower contracts or concrete consumers:
 6. **Trust implementation:** package formats, algorithms, key enrollment/rotation, update and recovery protocol, and platform-specific verified-boot evidence.
 7. **Public interfaces:** I/O request structures, Driver Framework negotiation wire format, Device Management IPC, Supervisor protocol, syscall/API numbers, and stable ABI compatibility policy.
 8. **Subsystem-specific products:** filesystem namespace/format, block API, network protocol/socket compatibility, graphics/GPU command validation, and audio latency/API targets.
-9. **Diagnostic shell:** execution context, console transport, command authorization, and command set remain in WP-15 (formerly POST-13-A); this review does not authorize WP-15 implementation.
+9. **Diagnostic shell and Console:** execution context, command authorization, command set, Console API details, GOP Boot Handoff, Framebuffer memory policy, rendering contract, and input integration are covered by WP-15. Owner decisions D-01 through D-18 establish the design direction; detailed contracts and implementation remain pending.
 
 The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
 
@@ -91,3 +91,12 @@ The diagnostic command environment is a small interactive Ferrum-native command 
 WP-15 proposes an initial command set including guide, say, reset-view, about, inspect, cpu, ram, threads, tasks, clock, and test-gated verify. System-control commands require explicit authorization and platform support. Filesystem and program-execution commands remain deferred until their real subsystem contracts exist.
 
 See the [WP-15 design](../../changes/WP-15-DESIGN.md) and [command environment note](../../diagnostics/BOOT-SHELL.md). This direction is proposed only and does not authorize implementation.
+
+
+## 5. Ferrum Native Console boundary
+
+WP-15 defines a small Ferrum Native Console (FNC) for interactive Shell and diagnostic consumers. FNC is a Console mechanism, not a graphics/compositor subsystem and not a global resource registry.
+
+Its owner-approved direction includes a backend-independent Console Core; Serial as the independent diagnostic/CI backend; UEFI GOP as an additional graphical output backend; separately abstracted input; bounded bitmap text rendering; Kernel validation and ownership of the Framebuffer handoff; and backend failure isolation. GOP is output-only. Headless operation remains supported, and no consumer may assume a display is present.
+
+This Console boundary does not imply a general graphics stack, Window Manager, mouse support, keyboard driver implementation, or VGA Text Mode. Those remain outside the initial WP-15 scope. See [WP-15 design](../../changes/WP-15-DESIGN.md) and [Boot Shell / FNC](../../diagnostics/BOOT-SHELL.md). The design direction does not authorize implementation.
