@@ -241,3 +241,79 @@ The integrated WP-15 evidence must additionally cover:
 - Serial RX unavailable reporting until separately implemented and verified.
 
 These resolutions close design ambiguities only. They are not implementation evidence, do not amend frozen contracts, and do not constitute WP-15 acceptance.
+
+
+
+## 12. Remaining interface, concurrency, lifecycle, and verification resolutions
+
+This section resolves the remaining design-review details within the existing integrated WP-15. It defines constraints and observable semantics, not a frozen syscall ABI, concrete endpoint number, implementation data structure, or new architecture contract.
+
+### 12.1 Console-facing Userspace interface
+
+The Shell interacts with FNC through one logical, version-negotiated Console service interface carried by the existing AC-04 IPC and AC-07 syscall/user-copy mechanisms. The concrete endpoint identity, message encoding, syscall numbers, and ABI layout remain implementation details subject to compatibility review; no new syscall is implied.
+
+The logical operation set is deliberately narrow:
+
+| Operation | Request meaning | Required authorization | Result meaning |
+|---|---|---|---|
+| Query | Request protocol version, backend capability/state summary, and bounded limits | Console query/read right | Version and capability snapshot; unavailable backends are represented explicitly |
+| Write | Submit a bounded text record to the Console Core | Console output right scoped to the caller's Domain | Accepted, partially accepted only if explicitly represented, queue-full, unavailable, invalid, or denied; never silently claim display delivery |
+| Read | Obtain bounded input events from an input backend | Separate Console input right scoped to the caller's Domain | Input records, no-data, unavailable, invalid, or denied |
+| Control | Request a narrowly defined operation such as clear/redraw | Separate operation-specific right; no implicit system-control authority | Completed, queued, unavailable, invalid, or denied |
+
+Every request carries or is associated with a negotiated protocol version, operation, bounded payload length, and caller Domain identity established by the Kernel rather than trusted from Userspace payload data. The Kernel validates the full message and any user-memory ranges before use. Unknown versions/operations, malformed lengths, integer overflow, stale or revoked authority, and cross-Domain access fail closed with bounded errors.
+
+Output authority does not imply input authority. Input authority does not imply system-control authority. Query/visibility does not grant either. Restart, poweroff, and self-test execution are not Console transport privileges; they retain their own command-specific Capability checks and service contracts. A backend capability snapshot is advisory and may become stale; the actual operation rechecks authority and backend state at the effect boundary.
+
+A write acknowledgement means the Console Core accepted the record into its bounded processing path, not that every backend physically displayed or transmitted it. Backend completion/failure is tracked independently. The initial design does not require a blocking flush operation or guarantee synchronous physical delivery.
+
+### 12.2 Per-backend queue and concurrency contract
+
+Each backend owns independent bounded queue capacity, queue state, worker/progress context, error state, and ordering domain. A shared producer-facing API may fan out a record, but it must not create a shared queue or lock whose congestion or failure couples backend progress.
+
+- Producers submit bounded records without waiting for hardware progress. Queue insertion has a finite execution bound.
+- A record is copied or otherwise lifetime-pinned into Kernel-owned bounded storage before the request is acknowledged; no backend may retain an unvalidated Userspace pointer.
+- Per-backend FIFO order is preserved for accepted records within that backend. No total ordering across Serial and GOP is promised.
+- Queue-full behavior is explicit: reject the new record for that backend and increment a bounded observable drop/rejection counter. Do not overwrite unread queued records or block the producer. Fan-out to another backend proceeds independently.
+- A backend worker processes only a bounded amount per scheduling opportunity. Hardware polling and timeout behavior are backend-local; no unbounded retry loop is permitted.
+- Backend state transitions are explicit (Unavailable, Initializing, Ready, Degraded, Failed). A failure disables that backend's submissions or marks them unavailable without poisoning another backend.
+- Backend locks are not held across unbounded polling, waits, user-copy, IPC, or calls into another backend. Lock ordering must not permit cross-backend lock cycles.
+- Input queues are separate from output queues, have independent bounds, and report overflow rather than silently fabricating or reordering input.
+- Counters and state queries are snapshots, not authority. Counter saturation is handled without wraparound.
+
+The exact queue byte/count capacities and scheduling budget must be selected and justified during implementation against the approved 4 KiB maximum output request, available Kernel memory, and target hardware latency. They must be finite, statically or otherwise safely bounded, and covered by tests. This design intentionally does not invent a capacity that has not yet been validated.
+
+### 12.3 GOP backend initialization and lifecycle
+
+GOP initialization consumes only the normalized Boot Contract FramebufferInfo supplied by the active Boot adapter. It does not call UEFI protocols or Boot Services after handoff. The lifecycle is:
+
+1. **Handoff available:** Boot publishes the normalized descriptor and its memory-map context. Missing descriptor means GOP is unavailable; Serial and normal boot continue.
+2. **Validate:** Kernel checks descriptor version/size, nonzero base/dimensions/pitch, supported pixel layout and masks, row-byte and total-length arithmetic, physical end address, memory-map compatibility, overlap with reservations, and renderer bounds.
+3. **Reserve:** the complete validated physical range is excluded from ordinary PMM allocation before any renderer mapping or write. A conflict or inability to prove reservation disables GOP.
+4. **Map:** Kernel establishes the required virtual mapping with architecture-appropriate permissions and cache attributes. The renderer uses the validated mapping and checked offsets only; it never derives an address from unchecked dimensions or pitch.
+5. **Initialize renderer:** allocate or reserve bounded renderer state and initialize the backend without making boot success depend on display availability. Failure leaves GOP unavailable.
+6. **Ready/use:** requests enter the GOP-specific bounded queue and are rendered in ordinary Kernel context. No rendering occurs in hard-IRQ/NMI context.
+7. **Degrade/fail:** a mapping fault, invalidated ownership guarantee, or unrecoverable backend error transitions GOP to Failed/Unavailable. Stop new submissions, preserve the PMM reservation while the mapping/ownership may still exist, and do not access the range again until a separately verified recovery transition restores all guarantees.
+8. **Shutdown/teardown:** release renderer-owned auxiliary state only after workers are quiesced. The framebuffer reservation is released only if the platform/memory ownership contract explicitly proves the range is no longer a live framebuffer and no mapping or access can remain. The default boot framebuffer lifetime is Kernel/platform lifetime; WP-15 does not assume dynamic hot-unplug.
+
+Mapping cache policy is selected by the architecture/platform implementation and must avoid conflicting aliases with incompatible attributes. Write-combining is optional, not a requirement. If safe mapping attributes cannot be established, GOP is disabled. A renderer failure must never unreserve framebuffer memory or compromise PMM safety.
+
+### 12.4 Framebuffer reservation and mapping verification
+
+The integrated evidence must prove more than successful pixel output. Tests must cover:
+
+- Descriptor validation for zero/invalid base, dimensions, pitch, unsupported BPP, unsupported pixel format, malformed/overlapping masks, and undersized pitch.
+- Checked arithmetic for row bytes, total length, physical end address, and pixel offsets at boundary values; overflow must reject the descriptor before mapping or writing.
+- Memory-map classification and reservation conflicts, including overlap with usable RAM, existing reserved regions, and address-space boundaries.
+- PMM exclusion: after successful reservation, repeated allocation pressure must never return a frame overlapping the framebuffer range; after failed validation, no framebuffer mapping or write is attempted.
+- Mapping properties: correct range/permissions, no unchecked alias, architecture-appropriate cache attributes, and no access after a simulated mapping/ownership invalidation.
+- Lifecycle failure injection at validation, reservation, mapping, renderer initialization, queue submission, and backend operation; Serial and normal boot remain operational.
+- Multiple valid resolutions and supported pixel layouts, with bounds-safe corner/last-pixel and row-stride tests.
+- Per-backend queue saturation, FIFO ordering, bounded worker progress, independent timeout/failure, drop counters, and proof that one backend cannot block another.
+- IPC request validation, version mismatch, malformed lengths, user-copy faults, Domain isolation, revoked/insufficient Capabilities, and separation of output/input/control rights.
+- IRQ/NMI context assertions and an NMI emergency-path test proving no Console/GOP dependency.
+- Serial RX unavailable reporting until an independently implemented and verified receive path exists.
+
+A passing GOP visual smoke test is necessary but insufficient to establish reservation, mapping, PMM exclusion, or isolation correctness. These require deterministic unit/integration tests and QEMU evidence where the relevant behavior is observable. Any property not testable under QEMU must be identified with the required platform-level evidence rather than reported as verified.
+
+These resolutions complete the four remaining design-detail topics for the next independent review. They do not freeze AC contracts, authorize implementation, or constitute formal WP-15 acceptance.
