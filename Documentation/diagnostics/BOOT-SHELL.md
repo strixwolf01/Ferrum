@@ -62,3 +62,16 @@ Serial remains the initial diagnostic and CI transport. GOP is an additional dis
 The integrated WP-15 design must account for GOP-enabled QEMU/OVMF, Serial diagnostics, headless operation, invalid GOP metadata, multiple supported display modes, bounded rendering, backend failure isolation, and separately verified input capabilities.
 
 These decisions do not authorize implementation or constitute formal WP-15 acceptance.
+
+
+## Architecture consistency resolutions
+
+FNC is a Kernel mechanism; the Ferrum Shell remains a Userspace Process. Shell clients use a narrow, bounded, versioned, Capability-authorized Console-facing interface through existing IPC/syscall mechanisms. They never receive raw framebuffer addresses or direct hardware authority. Output and input permissions are distinct. Exact endpoint and ABI details remain open and are not frozen here.
+
+The GOP name denotes the graphical framebuffer backend, not a requirement for a UEFI-only Kernel boot path. Current Ferrum boot uses the Limine adapter and normalized Boot Contract `FramebufferInfo`; FNC consumes that contract. A future UEFI adapter may populate the same normalized contract. No UEFI Boot Services are used after boot handoff.
+
+GOP is enabled only after validation of physical range, dimensions, pitch, supported pixel format/masks, checked row/total-size arithmetic, memory-map compatibility, and renderer bounds. Invalid metadata disables GOP locally. Framebuffer memory remains reserved from ordinary PMM allocation; mapping/cache policy is platform-specific and write-combining is not assumed.
+
+Serial TX and RX are separate capabilities. Existing TX does not prove RX. Until RX is implemented and verified, interactive Serial input is reported unavailable. Keyboard input requires an independent backend. Rendering and blocking output never run in hard-IRQ/NMI context. Panic and NMI reporting remain independent of Shell, Console Core, and GOP; the NMI emergency path remains lock-free, allocation-free, and independent of Serial/GOP.
+
+The renderer requires ASCII, validates UTF-8 at input boundaries, defines fallback behavior for unsupported glyphs and explicit handling for control characters. ANSI terminal emulation, Unicode shaping, and arbitrary font loading are not initial requirements. Per-backend queues, bounds, timeout/error handling, ordering, and lifecycle are independent. See WP-15 §11 for the normative design resolutions and required verification additions.
