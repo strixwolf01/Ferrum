@@ -75,3 +75,13 @@ GOP is enabled only after validation of physical range, dimensions, pitch, suppo
 Serial TX and RX are separate capabilities. Existing TX does not prove RX. Until RX is implemented and verified, interactive Serial input is reported unavailable. Keyboard input requires an independent backend. Rendering and blocking output never run in hard-IRQ/NMI context. Panic and NMI reporting remain independent of Shell, Console Core, and GOP; the NMI emergency path remains lock-free, allocation-free, and independent of Serial/GOP.
 
 The renderer requires ASCII, validates UTF-8 at input boundaries, defines fallback behavior for unsupported glyphs and explicit handling for control characters. ANSI terminal emulation, Unicode shaping, and arbitrary font loading are not initial requirements. Per-backend queues, bounds, timeout/error handling, ordering, and lifecycle are independent. See WP-15 §11 for the normative design resolutions and required verification additions.
+
+
+
+### Detailed interface, queue, and Framebuffer lifecycle constraints
+
+The Shell uses a logical version-negotiated Console service over existing authorized IPC/syscall mechanisms. Its narrow operations are Query, Write, Read, and explicitly authorized Control. Output, input, and control rights are distinct and Domain-scoped; backend visibility grants no authority. A Write acknowledgement means bounded Kernel acceptance, not guaranteed physical delivery. Malformed versions/lengths, stale authority, and cross-Domain requests fail closed. No new syscall or stable ABI is implied.
+
+Each backend has independent bounded queues, state, worker progress, timeout/error handling, and FIFO ordering. Queue-full rejects the new record for that backend, increments an observable bounded counter, and never blocks the producer or overwrites queued data. One backend's failure cannot stall another. Exact finite capacities and work budgets require implementation-time justification and tests.
+
+GOP lifecycle is validate → reserve the complete physical range from PMM → map with safe architecture-specific attributes → initialize renderer → Ready. Failure at any point disables GOP locally. The reservation remains while the framebuffer may still be live; release requires explicit proof that ownership and all mappings/access have ended. Dynamic hot-unplug is not assumed. Tests must prove PMM exclusion, checked arithmetic, mapping/cache safety, invalidation behavior, backend isolation, queue bounds, IPC authorization, and IRQ/NMI independence—not merely visible pixels. See WP-15 §12 for the detailed normative design constraints.
