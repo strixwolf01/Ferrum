@@ -177,3 +177,67 @@ The integrated WP-15 verification must cover:
 - command execution and structured CI-capturable Serial output.
 
 These owner decisions establish design direction only. Concrete interface definitions, implementation details, test evidence, and any required contract changes remain subject to design review. No source implementation is authorized by this record.
+
+
+## 11. Architecture consistency review — required design resolutions
+
+This section records the WP-15 design resolutions from the cross-contract review. It does not amend or freeze AC-03, AC-04, AC-06, or AC-07, and it does not authorize implementation.
+
+### 11.1 Boot-source-neutral framebuffer handoff
+
+The term **GOP backend** identifies the graphical output role and its initial UEFI-compatible pixel/framebuffer model; it does not require the Kernel to call UEFI GOP protocols or retain UEFI Boot Services after boot. The current Ferrum boot path uses the Limine adapter and normalized `FramebufferInfo` in the Boot Contract. WP-15 must consume that existing normalized contract rather than introduce a parallel UEFI-only handoff. A future boot adapter may populate the same normalized contract from UEFI GOP, provided the adapter contract is separately verified.
+
+The boot adapter captures source metadata before relinquishing the relevant boot environment. The Kernel consumes only normalized, validated data. No post-boot firmware service dependency is permitted.
+
+### 11.2 Framebuffer validation and ownership
+
+Before enabling GOP, the Kernel must validate at least:
+- non-zero width, height, pitch, and framebuffer physical base;
+- supported bits-per-pixel and pixel format, including valid RGB/reserved masks where applicable;
+- minimum row-byte requirement against pitch, using checked arithmetic;
+- checked total byte length and physical end-address calculations;
+- the complete physical range against the normalized memory map and existing reservations;
+- supported renderer bounds and safe pixel-offset calculations.
+
+Unsupported formats, malformed masks, inconsistent pitch, overflow, or an invalid physical range disable GOP only. They must not invalidate an otherwise valid Boot Contract or affect Serial. The framebuffer range remains reserved from ordinary PMM allocation for the duration of its mapping/ownership contract. Mapping attributes and cache policy are architecture/platform decisions; write-combining is optional and must never be assumed universally safe. The Kernel must not access the range after its validity or mapping guarantee is lost.
+
+### 11.3 Kernel/Userspace boundary
+
+The Shell remains a Userspace Process. The Console Core is a Kernel mechanism responsible for bounded backend access, output routing, input queues, and backend lifecycle. Userspace consumers do not receive raw framebuffer addresses, MMIO/port-I/O authority, Kernel pointers, or direct backend handles.
+
+The Shell uses a narrow, versioned, bounded Console-facing Userspace interface backed by the existing authorized IPC/syscall mechanisms. The exact endpoint and ABI are not frozen by this design. Requests must be Capability-authorized at the effect boundary, Domain-scoped, size-bounded, and fault-contained according to AC-04/AC-07. No new syscall number, public stable ABI, global registry, or general-purpose I/O broker is implied. Console output access and interactive input access are distinct rights/capabilities; read-only diagnostic visibility does not confer input or system-control authority.
+
+### 11.4 Input and Serial capability reporting
+
+Serial TX, Serial RX, and interactive Serial input are separate capabilities. Existing TX support does not establish RX support. Until RX has a real implementation and platform verification, the Console must report input as unavailable on that backend; the Shell must not claim an interactive Serial session. GOP remains output-only. Keyboard input requires a separately implemented and authorized input backend and is not implied by GOP or this WP's output work.
+
+### 11.5 Rendering, encoding, and bounded work
+
+The initial renderer is a text renderer with an explicit supported glyph repertoire. ASCII is required. UTF-8 input is validated at the input boundary; unsupported valid Unicode code points render through a defined replacement glyph when available. Invalid UTF-8 is rejected at the relevant input boundary. Control-character behavior for newline, carriage return, tab, and unsupported controls is explicit and bounded. ANSI escape interpretation, terminal emulation, Unicode shaping, and arbitrary font loading are not required.
+
+All render and output requests have explicit byte, work, and queue bounds. A single request cannot monopolize Kernel execution. Per-backend queues, state, timeout/error handling, and ordering are independent. A blocked or failed backend cannot hold a shared lock or prevent progress on another backend. Backend recovery/re-enable requires a defined controlled state transition; silent reuse after invalidation is forbidden.
+
+### 11.6 Interrupt, panic, and fatal paths
+
+Normal rendering, text formatting, command execution, and blocking output are forbidden in hard-IRQ and NMI context. Hard-IRQ producers may only use an already-defined bounded deferred-work mechanism where appropriate; actual rendering and backend I/O run later in ordinary Kernel context. The existing deferred queue is not automatically a console queue and must not be repurposed without a separate reviewed item contract and capacity analysis.
+
+Panic/fatal reporting remains independent of the interactive Console Core, Shell, Userspace, and GOP renderer. It uses the existing bounded diagnostic capture and best-effort emergency transport paths. The NMI emergency path must remain allocation-free, lock-free, and independent of Serial, GOP, GS-dependent formatting, and Console Core. GOP rendering is explicitly excluded from NMI and emergency panic guarantees.
+
+### 11.7 AC contract compatibility
+
+WP-15 consumes existing AC-03 memory ownership/mapping rules, AC-04 bounded IPC rules, AC-06 boot/interrupt/fatal-path rules, and AC-07 syscall/user-copy/authority rules. This design does not modify or freeze those contracts. If implementation requires a change to a frozen invariant or ABI, work must stop for a separate architecture decision and contract review; WP-15 cannot silently override it.
+
+### 11.8 Required verification additions
+
+The integrated WP-15 evidence must additionally cover:
+- malformed pitch, unsupported BPP/pixel format, invalid masks, and checked-arithmetic overflow;
+- physical-range/reservation conflicts and proof that Framebuffer memory is not allocated as ordinary RAM;
+- headless fallback and GOP-only/Serial-only backend failure isolation;
+- independent per-backend bounded progress under timeout or failure;
+- no rendering or blocking output from hard-IRQ/NMI contexts;
+- NMI emergency capture remaining independent of all Console backends;
+- invalid UTF-8, unsupported glyphs, and control-character handling;
+- denied cross-Domain or insufficient-Capability Console requests;
+- Serial RX unavailable reporting until separately implemented and verified.
+
+These resolutions close design ambiguities only. They are not implementation evidence, do not amend frozen contracts, and do not constitute WP-15 acceptance.
