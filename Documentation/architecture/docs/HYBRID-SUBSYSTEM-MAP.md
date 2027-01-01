@@ -39,7 +39,7 @@ Ferrum is a Hybrid Kernel: a substantial Kernel-mode executive works with isolat
 | Input | Input policy, device aggregation and event distribution | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Audio | Audio policy, mixing and application-facing interfaces | Userspace service above device/driver mechanisms | Future Userspace documentation | Deferred |
 | Session / Application Runtime | User sessions, launch policy and application environment | Userspace | Future Userspace documentation | Deferred |
-| Console Core / FNC | Backend-independent text input/output API, bounded rendering, output routing, and backend lifecycle | Kernel console mechanism; Shell and diagnostic consumers use the abstract API. Serial and GOP are independent output backends; input is independently abstracted. | [Boot Shell and FNC](../../diagnostics/BOOT-SHELL.md), WP-15 | Owner-approved design direction; detailed interfaces and implementation remain pending |
+| Console Core / FNC | Backend-independent bounded text input/output mechanism, output routing, and backend lifecycle | Kernel mechanism; Userspace Shell accesses it only through a narrow, bounded, versioned, Capability-authorized interface over existing IPC/syscall mechanisms. No raw framebuffer or hardware authority crosses to Shell. Current Limine Boot Adapter supplies normalized Boot Contract FramebufferInfo; a future UEFI adapter may supply the same contract. GOP output and Serial are independent; input is separate. Panic/NMI paths bypass FNC. | [Boot Shell and FNC](../../diagnostics/BOOT-SHELL.md), WP-15 | Owner-approved design direction; review resolutions recorded; interfaces and implementation remain pending |
 
 ## 3. Cross-cutting boundary rules
 
