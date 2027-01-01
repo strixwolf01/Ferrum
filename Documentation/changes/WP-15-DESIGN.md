@@ -2,7 +2,7 @@
 
 ## Status and authority
 
-- **Status:** PROPOSED — DESIGN ONLY; all WP-15 owner decisions D-01 through D-10 approved. Independent design review and formal WP acceptance remain pending.
+- **Status:** PROPOSED — DESIGN ONLY; all WP-15 owner decisions D-01 through D-18 approved. Independent design review and formal WP acceptance remain pending.
 - **Implementation:** Not started; this record grants no implementation authorization.
 - **Position:** First planned post-WP-13 Hybrid delivery package, following the required WP-13 and WP-14 foundations.
 - **Package shape:** One integrated Work Package with one completion and acceptance gate. No child WPs, sub-stages, or separately accepted tracks.
@@ -15,7 +15,9 @@ This is a diagnostic and development interface, not a general-purpose user shell
 
 ## 2. Scope
 
-- A minimal bounded command parser and input/output path.
+- A minimal bounded command parser and an abstract Console API with independently managed input and output paths.
+- A Console Core with independent Serial and GOP output backends; Serial remains the initial diagnostic/CI transport, while GOP provides graphical framebuffer output when valid platform information is available.
+- A bounded text renderer for GOP, including a fixed bitmap font, colors, cursor, scrolling, line wrapping, and clear/redraw operations.
 - A small explicit allow-list of read-only inspection commands for available boot, memory, CPU-capability, scheduler, process/thread, and recent diagnostic state.
 - CPU-related output only after the relevant capability and architectural state are safely established.
 - Controlled test commands that invoke registered Kernel self-tests or diagnostic routines.
@@ -24,17 +26,15 @@ This is a diagnostic and development interface, not a general-purpose user shell
 - Bounded input, output, execution time, and resource consumption; malformed or oversized input must be rejected safely.
 - Explicit authorization for commands that do more than read diagnostic state.
 
-## 3. Decisions intentionally left open
+## 3. Owner decisions and remaining design work
 
-The design review must decide, with evidence, whether the initial shell runs in a restricted Kernel diagnostic context or as a tiny Userspace program; the initial console transport; command registration and authorization; test-command isolation from normal boot; and CI output capture.
-
-No choice of serial, framebuffer, keyboard, or other console is preselected by this proposal.
+The owner has approved D-01 through D-18. The execution context, initial transport direction, command registration, authorization, test isolation, and Console backend direction are therefore owner decisions rather than open alternatives. Remaining design work is to define precise interfaces, lifecycle and failure semantics, Boot-to-Kernel GOP handoff, memory ownership, rendering behavior, input integration, and verification evidence. These details must be reconciled with existing Boot, Memory Management, interrupt, panic-reporting, and diagnostic contracts before WP-15 design acceptance.
 
 ## 4. Exclusions
 
 - General-purpose interactive shell, POSIX environment, scripting language, or filesystem shell.
 - Arbitrary memory/register editing, unrestricted Kernel monitor, or raw privileged command execution.
-- A requirement for a particular console device.
+- A requirement that graphical output be present on every platform; headless operation and Serial diagnostics remain supported.
 - A replacement for structured Kernel diagnostics, panic reporting, or Userspace services.
 
 ## 5. Dependencies and invariants
@@ -47,13 +47,17 @@ No choice of serial, framebuffer, keyboard, or other console is preselected by t
 
 ## 6. Integrated acceptance criteria
 
-1. The execution context, transport, command authorization, and production/test separation are documented and independently reviewed.
-2. Parser behavior is deterministic and bounded; malformed, oversized, unknown, and unauthorized commands are rejected.
-3. Read-only commands expose only validated, bounded summaries and handle unavailable subsystems explicitly.
-4. Registered self-tests have bounded execution and report structured pass/fail results.
-5. QEMU/OVMF transcripts demonstrate command handling and at least one automated Kernel self-test invoked through the shell.
-6. CI can capture and verify the structured output without relying on fragile human-readable wording.
-7. Existing boot, panic, diagnostics, and vertical-slice tests remain passing.
+1. The execution context, Serial-first transport, optional platform-dependent GOP output, command authorization, and production/test separation are documented and independently reviewed.
+2. Console Core and backend contracts define initialization, capability reporting, output routing, lifecycle, bounded operations, and independent failure handling.
+3. GOP Boot Handoff and Framebuffer ownership, validation, reservation, mapping, and lifetime are documented without post-ExitBootServices UEFI service dependencies.
+4. GOP rendering behavior is bounded and supports multiple valid resolutions and pixel formats; unsupported or invalid modes fail closed without affecting Serial.
+5. Input is abstracted independently from output; GOP is not treated as an input device, and Serial RX support is verified rather than inferred from TX.
+6. Parser behavior is deterministic and bounded; malformed, oversized, unknown, and unauthorized commands are rejected.
+7. Read-only commands expose only validated, bounded summaries and handle unavailable subsystems explicitly.
+8. Registered self-tests have bounded execution and report structured pass/fail results.
+9. QEMU/OVMF verification covers GOP-enabled display output and Serial/headless operation, demonstrates command handling, and invokes at least one automated Kernel self-test through the shell.
+10. CI can capture and verify structured Serial output without relying on fragile human-readable wording.
+11. Existing boot, panic, diagnostics, and vertical-slice tests remain passing; failure of one Console backend does not take down another backend or normal boot.
 
 ## 7. Final evidence
 
@@ -125,3 +129,51 @@ The owner approved all ten proposed decisions (D-01 through D-10) without reques
 The owner additionally clarified that the initial shell should not be a full POSIX-compatible shell or a UNIX-shell clone. POSIX-like syntax or concepts are not categorically forbidden; selective adoption is acceptable when justified. This clarification supersedes any interpretation of the earlier phrase “not POSIX-oriented” as an absolute ban on POSIX resemblance.
 
 These approvals settle the listed owner-level design choices. They do not constitute WP-15 implementation authorization or formal acceptance of the WP design. The numerical limits in D-04 are approved as initial design bounds, subject to implementation validation within WP-15; any proposed change to them must be documented and justified during implementation review.
+
+
+## 10. Owner decision record — Ferrum Native Console
+
+The owner approved all eight Ferrum Native Console decisions (D-11 through D-18). Together with D-01 through D-10, these decisions establish the owner-approved direction for the integrated WP-15 design. They do not authorize implementation and do not constitute formal WP-15 acceptance.
+
+| Decision | Approved direction |
+|---|---|
+| D-11 | A backend-independent Console Core and Console API separate from Shell, command dispatch, authorization, and hardware-specific backends. |
+| D-12 | UEFI GOP as the graphical output backend, using the Framebuffer after a validated Boot Handoff. |
+| D-13 | Serial remains an independent diagnostic and CI backend; it is retained rather than replaced by GOP. |
+| D-14 | Framebuffer information is handed off to the Kernel; the Kernel validates, reserves, maps, and manages the Framebuffer memory lifetime. |
+| D-15 | Initial rendering supports a bitmap monospace font, bounded colors, cursor, scrolling, line wrapping, and clear/redraw. This is not a GUI or windowing commitment. |
+| D-16 | Input and output are independent abstractions. GOP is output-only. Serial RX must be verified; keyboard input can be integrated through a separate Input Backend when its real device path is available. |
+| D-17 | Backend failures are isolated. A failed or unavailable backend must not disable another backend or make normal boot depend on console availability. |
+| D-18 | The initial scope excludes a full GUI, Window Manager, mouse support, animation framework, and VGA Text Mode implementation. |
+
+### Console transport and routing semantics
+
+Serial is the initial diagnostic and CI transport, with COM1/QEMU as the first target. GOP is an additional graphical output backend and is enabled only when the Boot Handoff is valid and the Framebuffer is safely accessible. Headless operation remains supported. A Serial transmit path does not prove receive support; interactive input capability must be independently detected and verified.
+
+The Console Core may route output to multiple active backends. Backend capabilities are reported explicitly; consumers must not assume all backends provide identical features. Failure, absence, or invalidation of one backend is local to that backend. No backend may make Shell, diagnostic reporting, or boot correctness depend on a display being present.
+
+### GOP and Framebuffer constraints
+
+The Boot layer captures the required GOP mode information before ExitBootServices and transfers it through a versioned, validated Boot Contract. The Kernel must not call UEFI Boot Services after ExitBootServices. The Kernel validates the physical range, dimensions, stride, pixel format/masks, and arithmetic bounds before enabling the GOP backend.
+
+Framebuffer memory must remain excluded from ordinary PMM allocation and be mapped with architecture-appropriate attributes. Cache policy, including any use of write-combining, must be selected only where supported and safe. The Framebuffer must not be assumed to remain valid if platform ownership or mapping guarantees are lost. Invalid or unsupported metadata disables GOP safely without affecting Serial.
+
+### Rendering and input boundaries
+
+The initial GOP renderer is a bounded text renderer, not a general graphics stack. It supports the rendering features listed in D-15 and must handle multiple valid resolutions without hard-coded assumptions about one screen size. Rendering and command execution must not occur in hard-interrupt context.
+
+Input is independent of output. GOP does not provide keyboard input. Serial receive support must be verified on the target platform. Keyboard support is not implied by GOP and must use a separately defined input path when available. The Shell consumes the abstract input interface and must not depend on a specific physical device.
+
+### Verification expectations
+
+The integrated WP-15 verification must cover:
+- GOP-enabled QEMU/OVMF display output and valid framebuffer handoff;
+- Serial output and, separately, verified Serial receive behavior where available;
+- headless operation without GOP;
+- invalid or unsupported GOP metadata and safe backend disablement;
+- multiple supported resolutions and pixel formats;
+- backend failure isolation and continued availability of another backend;
+- bounded rendering, line wrapping, scrolling, and clear/redraw;
+- command execution and structured CI-capturable Serial output.
+
+These owner decisions establish design direction only. Concrete interface definitions, implementation details, test evidence, and any required contract changes remain subject to design review. No source implementation is authorized by this record.
