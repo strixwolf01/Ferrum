@@ -2,7 +2,7 @@
 
 //! x86_64 CPU FP/SIMD capability discovery, initialization, atomic readiness
 //! publication, Thread state ownership, eager context switching, and scoped
-//! Kernel FP ownership (`WP-13`, `Documentation/architecture/CPU-CAPABILITY-ENABLEMENT.md`).
+//! Kernel FP ownership (`WP-13`, `Documentation/architecture/docs/CONTRACTS/CPU-CAPABILITY-ENABLEMENT.md`).
 //!
 //! Design invariants:
 //! - Pure Rust owns all parsing, validation, ownership, publication, and policy.
