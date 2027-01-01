@@ -138,7 +138,7 @@ The owner approved all eight Ferrum Native Console decisions (D-11 through D-18)
 | Decision | Approved direction |
 |---|---|
 | D-11 | A backend-independent Console Core and Console API separate from Shell, command dispatch, authorization, and hardware-specific backends. |
-| D-12 | UEFI GOP as the graphical output backend, using the Framebuffer after a validated Boot Handoff. |
+| D-12 | GOP-compatible framebuffer output as the graphical backend role, using a Framebuffer descriptor delivered through the validated, bootloader-neutral Boot Handoff. The current Limine adapter is temporary; the long-term bootloader is intended to be Ferrum-owned. |
 | D-13 | Serial remains an independent diagnostic and CI backend; it is retained rather than replaced by GOP. |
 | D-14 | Framebuffer information is handed off to the Kernel; the Kernel validates, reserves, maps, and manages the Framebuffer memory lifetime. |
 | D-15 | Initial rendering supports a bitmap monospace font, bounded colors, cursor, scrolling, line wrapping, and clear/redraw. This is not a GUI or windowing commitment. |
@@ -154,7 +154,7 @@ The Console Core may route output to multiple active backends. Backend capabilit
 
 ### GOP and Framebuffer constraints
 
-The Boot layer captures the required GOP mode information before ExitBootServices and transfers it through a versioned, validated Boot Contract. The Kernel must not call UEFI Boot Services after ExitBootServices. The Kernel validates the physical range, dimensions, stride, pixel format/masks, and arithmetic bounds before enabling the GOP backend.
+The active bootloader/adapter captures the required framebuffer mode information while its source environment permits and transfers normalized data through the versioned, validated Boot Contract. For the current temporary Limine path, the Limine adapter supplies normalized `FramebufferInfo`; no UEFI `ExitBootServices` sequence is implied. If a future UEFI-based adapter is used, it must capture the required data before `ExitBootServices`, and the Kernel must not call UEFI Boot Services afterward. The Kernel validates the physical range, dimensions, stride, pixel format/masks, and arithmetic bounds before enabling the GOP backend.
 
 Framebuffer memory must remain excluded from ordinary PMM allocation and be mapped with architecture-appropriate attributes. Cache policy, including any use of write-combining, must be selected only where supported and safe. The Framebuffer must not be assumed to remain valid if platform ownership or mapping guarantees are lost. Invalid or unsupported metadata disables GOP safely without affecting Serial.
 
@@ -185,7 +185,7 @@ This section records the WP-15 design resolutions from the cross-contract review
 
 ### 11.1 Boot-source-neutral framebuffer handoff
 
-The term **GOP backend** identifies the graphical output role and its initial UEFI-compatible pixel/framebuffer model; it does not require the Kernel to call UEFI GOP protocols or retain UEFI Boot Services after boot. The current Ferrum boot path uses the Limine adapter and normalized `FramebufferInfo` in the Boot Contract. WP-15 must consume that existing normalized contract rather than introduce a parallel UEFI-only handoff. A future boot adapter may populate the same normalized contract from UEFI GOP, provided the adapter contract is separately verified.
+The term **GOP backend** identifies the graphical output role and its initial UEFI-compatible pixel/framebuffer model; it does not require the Kernel to call UEFI GOP protocols or retain UEFI Boot Services after boot. It is independent of which bootloader supplied the normalized framebuffer descriptor. The current Ferrum boot path uses Limine as a temporary bootloader solution and its adapter publishes normalized `FramebufferInfo` through the Boot Contract. Limine is not the intended permanent boot architecture. WP-15 consumes the normalized contract and must not introduce a Limine-specific Console dependency or a parallel UEFI-only Kernel handoff. The long-term direction is a Ferrum-designed and Ferrum-owned bootloader. Its design and implementation are future work and are not authorized or specified by WP-15. The Boot Handoff contract must remain bootloader-source-neutral so the current Limine adapter and a future Ferrum bootloader can independently produce the same validated Kernel-facing contract. A future UEFI-based adapter may also populate that contract from UEFI GOP, provided its own handoff contract is separately verified.
 
 The boot adapter captures source metadata before relinquishing the relevant boot environment. The Kernel consumes only normalized, validated data. No post-boot firmware service dependency is permitted.
 
@@ -256,16 +256,16 @@ The logical operation set is deliberately narrow:
 
 | Operation | Request meaning | Required authorization | Result meaning |
 |---|---|---|---|
-| Query | Request protocol version, backend capability/state summary, and bounded limits | Console query/read right | Version and capability snapshot; unavailable backends are represented explicitly |
-| Write | Submit a bounded text record to the Console Core | Console output right scoped to the caller's Domain | Accepted, partially accepted only if explicitly represented, queue-full, unavailable, invalid, or denied; never silently claim display delivery |
+| Query | Request protocol version, backend capability/state summary, and bounded limits | Console status-query right (read-only metadata; distinct from input/read authority) | Version and capability snapshot; unavailable backends are represented explicitly |
+| Write | Submit a bounded text record to the Console Core | Console output right scoped to the caller's Domain | A bounded per-target outcome set and aggregate status identify which selected backends accepted or rejected the record; never silently claim display delivery |
 | Read | Obtain bounded input events from an input backend | Separate Console input right scoped to the caller's Domain | Input records, no-data, unavailable, invalid, or denied |
-| Control | Request a narrowly defined operation such as clear/redraw | Separate operation-specific right; no implicit system-control authority | Completed, queued, unavailable, invalid, or denied |
+| Control | Request a narrowly defined operation such as clear/redraw | Separate operation-specific right; no implicit system-control authority | Completed, queued with a Kernel-issued request identifier, unavailable, invalid, or denied; queued completion is retrieved through the existing AC-04 completion/result model |
 
 Every request carries or is associated with a negotiated protocol version, operation, bounded payload length, and caller Domain identity established by the Kernel rather than trusted from Userspace payload data. The Kernel validates the full message and any user-memory ranges before use. Unknown versions/operations, malformed lengths, integer overflow, stale or revoked authority, and cross-Domain access fail closed with bounded errors.
 
 Output authority does not imply input authority. Input authority does not imply system-control authority. Query/visibility does not grant either. Restart, poweroff, and self-test execution are not Console transport privileges; they retain their own command-specific Capability checks and service contracts. A backend capability snapshot is advisory and may become stale; the actual operation rechecks authority and backend state at the effect boundary.
 
-A write acknowledgement means the Console Core accepted the record into its bounded processing path, not that every backend physically displayed or transmitted it. Backend completion/failure is tracked independently. The initial design does not require a blocking flush operation or guarantee synchronous physical delivery.
+A Write acknowledgement means the Console Core accepted the record into its bounded processing path, not that every backend physically displayed or transmitted it. For fan-out, the response contains a bounded outcome entry for each selected backend (accepted, queue-full, unavailable, or failed) plus an aggregate status (`ALL_ACCEPTED`, `PARTIAL`, or `NONE_ACCEPTED`). Backend completion/failure remains independently observable; accepted means queued, not physically delivered. The initial design does not require a blocking flush operation or guarantee synchronous physical delivery.
 
 ### 12.2 Per-backend queue and concurrency contract
 
@@ -276,7 +276,7 @@ Each backend owns independent bounded queue capacity, queue state, worker/progre
 - Per-backend FIFO order is preserved for accepted records within that backend. No total ordering across Serial and GOP is promised.
 - Queue-full behavior is explicit: reject the new record for that backend and increment a bounded observable drop/rejection counter. Do not overwrite unread queued records or block the producer. Fan-out to another backend proceeds independently.
 - A backend worker processes only a bounded amount per scheduling opportunity. Hardware polling and timeout behavior are backend-local; no unbounded retry loop is permitted.
-- Backend state transitions are explicit (Unavailable, Initializing, Ready, Degraded, Failed). A failure disables that backend's submissions or marks them unavailable without poisoning another backend.
+- Backend state transitions are explicit (Unavailable, Initializing, Ready, Degraded, Failed). A failure disables that backend's submissions or marks them unavailable without poisoning another backend. Recovery is backend-local and is initiated only by the backend's owning Kernel component after it re-establishes and validates the failed prerequisites (for example, mapping validity, hardware readiness, and worker quiescence). `Failed` never transitions directly to `Ready` on a timer or optimistic retry; it must pass through `Initializing` and complete the same relevant validation/initialization checks as first bring-up. If proof cannot be re-established, it remains `Failed` or `Unavailable`.
 - Backend locks are not held across unbounded polling, waits, user-copy, IPC, or calls into another backend. Lock ordering must not permit cross-backend lock cycles.
 - Input queues are separate from output queues, have independent bounds, and report overflow rather than silently fabricating or reordering input.
 - Counters and state queries are snapshots, not authority. Counter saturation is handled without wraparound.
@@ -287,9 +287,9 @@ The exact queue byte/count capacities and scheduling budget must be selected and
 
 GOP initialization consumes only the normalized Boot Contract FramebufferInfo supplied by the active Boot adapter. It does not call UEFI protocols or Boot Services after handoff. The lifecycle is:
 
-1. **Handoff available:** Boot publishes the normalized descriptor and its memory-map context. Missing descriptor means GOP is unavailable; Serial and normal boot continue.
+1. **Handoff available:** the active bootloader adapter publishes the normalized descriptor and its memory-map context. Today this is the temporary Limine adapter; the Kernel consumes only the normalized contract and does not depend on Limine-specific structures. A future Ferrum-owned bootloader must provide the same contract or a separately reviewed compatible revision. Missing descriptor means GOP is unavailable; Serial and normal boot continue.
 2. **Validate:** Kernel checks descriptor version/size, nonzero base/dimensions/pitch, supported pixel layout and masks, row-byte and total-length arithmetic, physical end address, memory-map compatibility, overlap with reservations, and renderer bounds.
-3. **Reserve:** the complete validated physical range is excluded from ordinary PMM allocation before any renderer mapping or write. A conflict or inability to prove reservation disables GOP.
+3. **Reconcile and reserve:** reconcile the complete framebuffer range against normalized memory-map entries and existing reservations before any renderer mapping or write. AC-06 precedence applies: reserved, unusable, device, and unknown classifications take precedence over usable RAM. Split ranges at every relevant boundary; only reconciled usable subranges may enter PMM Free, and the framebuffer range must be carved out/reserved before such ranges become allocatable. An overlap with a nominal usable-RAM entry is resolved by the higher-precedence framebuffer reservation, not treated as permission to allocate it. Ambiguous or contradictory metadata that cannot be safely reconciled remains reserved and produces a bounded diagnostic; never guess or expose it to PMM. If complete exclusion cannot be proven, disable GOP.
 4. **Map:** Kernel establishes the required virtual mapping with architecture-appropriate permissions and cache attributes. The renderer uses the validated mapping and checked offsets only; it never derives an address from unchecked dimensions or pitch.
 5. **Initialize renderer:** allocate or reserve bounded renderer state and initialize the backend without making boot success depend on display availability. Failure leaves GOP unavailable.
 6. **Ready/use:** requests enter the GOP-specific bounded queue and are rendered in ordinary Kernel context. No rendering occurs in hard-IRQ/NMI context.
@@ -317,3 +317,26 @@ The integrated evidence must prove more than successful pixel output. Tests must
 A passing GOP visual smoke test is necessary but insufficient to establish reservation, mapping, PMM exclusion, or isolation correctness. These require deterministic unit/integration tests and QEMU evidence where the relevant behavior is observable. Any property not testable under QEMU must be identified with the required platform-level evidence rather than reported as verified.
 
 These resolutions complete the four remaining design-detail topics for the next independent review. They do not freeze AC contracts, authorize implementation, or constitute formal WP-15 acceptance.
+
+
+### 12.5 Completion, fan-out, and verification traceability
+
+**Fan-out response semantics.** A Write request identifies a bounded target set derived from the current backend selection policy. The response reports one outcome per selected backend, in stable backend-identity order, and one aggregate result: `ALL_ACCEPTED` when every selected backend accepted the record, `PARTIAL` when at least one but not all accepted it, and `NONE_ACCEPTED` when none did. A backend outcome is one of `ACCEPTED`, `QUEUE_FULL`, `UNAVAILABLE`, or `FAILED`. An empty target set is `NONE_ACCEPTED` with an explicit no-target reason. The response is bounded by the finite backend set; it must not imply physical delivery.
+
+**Asynchronous Control completion.** If Control cannot complete synchronously within its bounded execution budget, it returns `QUEUED` with a Kernel-generated request identifier. Completion and terminal result are recorded using the existing AC-04 IPC completion/result model, with the AC-07 user-copy rule: a committed operation's result remains queryable if copying the initial response to Userspace fails. No Console-specific completion channel, unbounded wait, or new syscall is introduced. The identifier is scoped to the caller Domain and cannot be used to query another Domain's request.
+
+**AC-08 verification traceability.** The following WP-15 evidence map makes each required property reviewable against the integrated acceptance criteria and existing AC-08 verification discipline. It does not amend AC-08 or create a new contract.
+
+| WP-15 evidence ID | Property / invariant | Required evidence | WP-15 acceptance coverage |
+|---|---|---|---|
+| FNC-V-01 | Descriptor validation and checked arithmetic reject malformed/overflowing metadata before access | Unit/property tests for dimensions, pitch, masks, length/end/offset boundaries; negative cases prove no mapping/write | AC-03 memory safety; WP-15 AC-3, AC-4 |
+| FNC-V-02 | Memory-map precedence and framebuffer reservation prevent PMM allocation overlap | Deterministic range-reconciliation tests, split-boundary cases, PMM pressure test, conflict diagnostic evidence | AC-03 memory ownership; AC-06 boot memory-map contract; WP-15 AC-3, AC-4 |
+| FNC-V-03 | Mapping/cache attributes and lifetime remain safe | Mapping attribute/alias tests, invalidation/fault injection, proof reservation persists until quiescence | AC-03 mapping safety; AC-06 handoff; WP-15 AC-3, AC-4, AC-11 |
+| FNC-V-04 | Backend queues are bounded, FIFO per backend, and failure-isolated | Saturation, ordering, progress-budget, timeout, counter saturation, and cross-backend independence tests | AC-08 bounded/failure-contained verification; WP-15 AC-2, AC-11 |
+| FNC-V-05 | Console requests are versioned, bounded, Domain-scoped, and Capability-authorized | IPC integration tests for malformed version/length, user-copy fault, cross-Domain, revoked/insufficient rights, and distinct Query/Write/Read/Control rights | AC-04 IPC; AC-07 syscall/security/user-copy; WP-15 AC-2, AC-5, AC-6 |
+| FNC-V-06 | Write fan-out and async Control results are unambiguous and recoverable | Multi-backend outcome matrix; queued Control completion, Domain isolation, and lost initial user-copy response tests | AC-04 completion; AC-07 committed-result semantics; WP-15 AC-2, AC-5 |
+| FNC-V-07 | IRQ/NMI and panic reporting never depend on FNC/GOP | Context assertions, NMI emergency-path test, failure injection with Console disabled | AC-06 interrupt/fault isolation; WP-15 AC-11 |
+| FNC-V-08 | Bootloader independence is preserved | Contract-level adapter tests proving the Kernel consumes normalized Boot Contract data; Limine adapter fixture and future-adapter conformance fixture when available | AC-06 Boot Contract; WP-15 AC-3, AC-9 |
+| FNC-V-09 | Input capability is not inferred from output capability | Serial TX/RX separate capability tests; RX-unavailable reporting until verified; independent input queue tests | AC-04 IPC; AC-07 authority boundary; WP-15 AC-5, AC-9 |
+
+Evidence must identify the exact test or runtime artifact, expected invariant, and observed result. A visual GOP smoke test alone cannot satisfy FNC-V-01 through FNC-V-03. Where QEMU cannot establish a hardware property, the report must state the limitation and identify required platform evidence rather than claiming verification.
