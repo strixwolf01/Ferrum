@@ -6,9 +6,9 @@
 **Implementation baseline:** `b38b22419e94f2c1b1c73f7030430314dc9f8f12` (branch `dev`; `main` unchanged at `d32d2feeafd7b194daceb6570b844ddf8a556ead`)
 **Prior design source:** `8f10b1825a2908bed2424fd9890e0c2bbdd923f3` (compiler-policy baseline `6edeba9bdf46fd972d8895cd0fb82270ad1fcf9f`, CI run `50789045269`; WP-11 deferred follow-ups added at `41f0d0720f3ec2db045cd32f813f87a23f9924d6`)
 **Package shape:** One integrated work package with one independent review and one owner acceptance gate (no sub-WPs or split tracks).
-**Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](docs/IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
+**Policy reference:** [IMPLEMENTATION-PLAN.md — Section 2 (CPU capability utilization policy)](../IMPLEMENTATION-PLAN.md#cpu-capability-utilization-policy)
 
-> **WP-13 implementation & contract-status notice:** The WP-13 implementation and owner acceptance are recorded in [Section 18](#18-implementation-evidence-verification-and-owner-decision-record); formal closure is recorded in [WP-13 closure](../changes/WP-13.md). The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. `ADR-43` is accepted; the scoped `AC-06`/`AC-07` addenda are authorized and incorporated into the contracts and `FREEZE-01`; `OD-1`–`OD-3` are resolved, including the owner-approved `MAX_SUPPORTED_XSAVE_SIZE = 4096`. WP-13 was explicitly accepted by the owner on 2026-12-29 and is formally closed; see [WP-13 closure](../changes/WP-13.md). Neither WP-14–WP-20 nor the two VMM/PMM follow-ups in [Section 14](#14-post-wp-13-vmmpmm-follow-ups--completed) were part of WP-13 implementation; the follow-ups were completed separately after WP-13 acceptance.
+> **WP-13 implementation & contract-status notice:** The WP-13 implementation and owner acceptance are recorded in [Section 18](#18-implementation-evidence-verification-and-owner-decision-record); formal closure is recorded in [WP-13 closure](../../../changes/WP-13.md). The global Kernel baseline remains soft-float, the crate-root compile-time guard in `crates/ferrum-kernel/src/bin/kernel.rs` remains intact (extended with `avx512f`), no C code or standalone `.S` FP module was added, and no `target-cpu=native` override exists. `ADR-43` is accepted; the scoped `AC-06`/`AC-07` addenda are authorized and incorporated into the contracts and `FREEZE-01`; `OD-1`–`OD-3` are resolved, including the owner-approved `MAX_SUPPORTED_XSAVE_SIZE = 4096`. WP-13 was explicitly accepted by the owner on 2026-12-29 and is formally closed; see [WP-13 closure](../../../changes/WP-13.md). Neither WP-14–WP-20 nor the two VMM/PMM follow-ups in [Section 14](#14-post-wp-13-vmmpmm-follow-ups--completed) were part of WP-13 implementation; the follow-ups were completed separately after WP-13 acceptance.
 
 ---
 
@@ -707,7 +707,7 @@ These changes are independent of WP-13's CPU deliverables. They do not expand WP
 
 ## 18. Implementation evidence, verification, and owner decision record
 
-> **Status:** `ACCEPTED / CLOSED (2026-12-29)`. The owner explicitly accepted WP-13 after reviewing the implementation, contract decisions, and verification evidence. OD-1 (`ADR-43`), OD-2 (scoped AC-06/AC-07 addenda), and OD-3 (`MAX_SUPPORTED_XSAVE_SIZE = 4096`) are accepted and applied. OD-4 implementation authorization was granted by the owner's WP-13 implementation mission. Formal closure details are recorded in [WP-13 closure](../changes/WP-13.md).
+> **Status:** `ACCEPTED / CLOSED (2026-12-29)`. The owner explicitly accepted WP-13 after reviewing the implementation, contract decisions, and verification evidence. OD-1 (`ADR-43`), OD-2 (scoped AC-06/AC-07 addenda), and OD-3 (`MAX_SUPPORTED_XSAVE_SIZE = 4096`) are accepted and applied. OD-4 implementation authorization was granted by the owner's WP-13 implementation mission. Formal closure details are recorded in [WP-13 closure](../../../changes/WP-13.md).
 
 ### 18.1 Rust-first implementation summary (zero non-Rust exception)
 
@@ -773,8 +773,8 @@ These changes are independent of WP-13's CPU deliverables. They do not expand WP
 
 | # | Owner decision | Accepted outcome | Applied record |
 |---|---|---|---|
-| **OD-1** | ADR-43 architecture | **Accepted (2026-12-29).** Generic soft-float Kernel baseline, Rust-owned `core::arch::asm!` wrappers, immutable baseline-first runtime dispatch, eager per-Thread state switching, guarded Kernel FP/SIMD use, and artifact-level instruction auditing. | Registered in `DECISIONS.md` and [ADR-43](docs/ADR-43-soft-float-kernel-fpu-simd.md). |
+| **OD-1** | ADR-43 architecture | **Accepted (2026-12-29).** Generic soft-float Kernel baseline, Rust-owned `core::arch::asm!` wrappers, immutable baseline-first runtime dispatch, eager per-Thread state switching, guarded Kernel FP/SIMD use, and artifact-level instruction auditing. | Registered in `DECISIONS.md` and [ADR-43](../ADR-43-soft-float-kernel-fpu-simd.md). |
 | **OD-2** | AC-06 / AC-07 addenda | **Accepted (2026-12-29).** The scoped CPU readiness, interrupt/FP safety, eager switch, Ring 3 state/stack ABI, deterministic initial state, and fault-containment clauses are incorporated into AC-06, AC-07, and the bounded FREEZE-01 amendment. | `06-boot-platform-scheduler.md`, `07-userspace-abi-security.md`, and `FREEZE-01-kernel-core.md`. |
 | **OD-3** | `MAX_SUPPORTED_XSAVE_SIZE` | **4096 bytes accepted (2026-12-29).** One PMM page per FP-owning Thread under the current allocator contract; bounded at 128 KiB for 32 Threads. | Existing implementation constant in `crates/ferrum-kernel/src/arch/x86_64/fpu.rs` verified as `4096`; no code change was necessary. |
 
-These decisions closed OD-1 through OD-3. The owner subsequently accepted the complete WP-13 on 2026-12-29; the acceptance and formal closure record are in [WP-13 closure](../changes/WP-13.md).
+These decisions closed OD-1 through OD-3. The owner subsequently accepted the complete WP-13 on 2026-12-29; the acceptance and formal closure record are in [WP-13 closure](../../../changes/WP-13.md).
