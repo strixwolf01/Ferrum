@@ -83,3 +83,11 @@ The following remain open for narrower contracts or concrete consumers:
 
 The generic I/O request ownership, Accept/terminal-result, cancellation, and buffer-lifetime semantics already have a proposed home in AC-05; choosing concrete request structures is intentionally deferred until the relevant device/service consumers exist. These open items must not be inferred from this map, and none authorizes implementation.
 
+
+## Diagnostic command environment — WP-15 direction
+
+The diagnostic command environment is a small interactive Ferrum-native command interpreter, not a POSIX shell or utility compatibility layer. Ferrum owns its command vocabulary and semantics. The interpreter dispatches to narrow subsystem interfaces and does not bypass Capability authorization or create a global resource registry.
+
+WP-15 proposes an initial command set including guide, say, reset-view, about, inspect, cpu, ram, threads, tasks, clock, and test-gated verify. System-control commands require explicit authorization and platform support. Filesystem and program-execution commands remain deferred until their real subsystem contracts exist.
+
+See the [WP-15 design](../../changes/WP-15-DESIGN.md) and [command environment note](../../diagnostics/BOOT-SHELL.md). This direction is proposed only and does not authorize implementation.

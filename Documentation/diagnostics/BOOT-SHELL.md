@@ -31,3 +31,14 @@ These choices belong to a later architecture decision stage. See [WP-15 in the H
 ## Verification expectations
 
 The eventual stage should include parser boundary tests, malformed and oversized input rejection, authorization tests, bounded output, deterministic command results, and QEMU/OVMF transcripts. At least one Kernel self-test should be invocable through the shell before the stage is considered complete.
+
+
+## Ferrum-native direction
+
+The command environment is intended to be a small interactive system interface, not merely a diagnostic menu. Ferrum defines its own command vocabulary and semantics; POSIX shell compatibility, GNU Coreutils, BusyBox, and external command lookup are not goals.
+
+Proposed initial commands: guide, say, reset-view, about, inspect, cpu, ram, threads, tasks, clock, and test-gated verify. restart and poweroff require explicit authorization and platform support. Exact command behavior and bounds are specified in WP-15.
+
+Future filesystem/resource commands and program-launch commands are deferred until real subsystem interfaces and authority contracts exist. They must not be implemented as placeholders. The interpreter must not bypass Capability checks or become a global resource registry.
+
+The execution context and input transport remain evidence-based design decisions. In particular, serial output does not prove that serial input is implemented or safe.

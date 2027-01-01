@@ -58,3 +58,48 @@ No choice of serial, framebuffer, keyboard, or other console is preselected by t
 ## 7. Final evidence
 
 The final report must include the command grammar, authorization table, transport and execution-context rationale, parser/property tests, output bounds, QEMU/OVMF transcripts, CI evidence, and known limitations.
+
+
+## 14. Owner direction — Ferrum-native command environment
+
+This section supersedes any earlier wording in this proposal that excludes an interactive shell or describes the deliverable as only a diagnostic menu.
+
+WP-15 is intended to deliver a small, interactive command environment for Ferrum. It is deliberately **not POSIX-oriented**: Ferrum owns its command vocabulary, grammar, semantics, result model, and help conventions. POSIX compatibility, GNU Coreutils, BusyBox, and compatibility aliases are non-goals.
+
+### Initial vocabulary proposal
+
+| Command | Meaning | Availability |
+|---|---|---|
+| guide | Display command help and usage | Production-safe |
+| say | Print supplied text | Production-safe |
+| reset-view | Clear/redraw the console when supported | Transport-dependent |
+| about | Show Ferrum build and system identity | Production-safe |
+| inspect | Show an allow-listed system/subsystem summary | Production-safe |
+| cpu | Show validated CPU/capability summary | Production-safe |
+| ram | Show memory summary/accounting | Production-safe |
+| threads | Show bounded scheduler/thread summary | Production-safe |
+| tasks | Show process/execution-domain summary when available | Production-safe |
+| clock | Show uptime and available clock information | Production-safe |
+| verify | Run explicitly registered bounded self-tests | Test-image gated initially |
+| restart | Request controlled restart | Authorized and platform-dependent |
+| poweroff | Request shutdown where supported | Authorized and platform-dependent |
+
+Names and exact output schemas are proposed for review, not frozen ABI. Every command must define its grammar, authority class, output bound, and behavior when the relevant subsystem is unavailable.
+
+### Language rules
+
+- One command per line; command name followed by bounded arguments.
+- A small deterministic quoting rule may support arguments containing spaces.
+- No variable or environment expansion, command substitution, globbing, scripting, external command lookup, pipes, redirection, background jobs, job control, aliases, or startup scripts initially.
+- Unknown, malformed, oversized, excess-argument, denied, and unavailable requests return bounded deterministic errors.
+- No POSIX exit-status or utility-option compatibility promise.
+
+### Future command families
+
+Filesystem/resource operations and program execution are reserved for later integration with real subsystem contracts. Candidate Ferrum-native names include catalog, open-data, make-node, duplicate, relocate, remove-node, and launch. These are not WP-15 implementation commitments. Filesystem commands require an actual namespace/filesystem interface; launch requires reviewed executable loading, process creation, execution-domain setup, and authority handling. No stub may report success for an unavailable operation.
+
+### Architecture constraints
+
+The interpreter parses and dispatches only. Handlers call narrow subsystem interfaces and normal Capability checks; command visibility never grants authority. Do not create a global resource or command registry. Verify actual console receive/input support before choosing serial as the initial interactive transport; serial output alone is insufficient evidence. Keep parsing and command execution out of interrupt context.
+
+The package remains one integrated WP with one acceptance gate. This design update does not authorize implementation.
