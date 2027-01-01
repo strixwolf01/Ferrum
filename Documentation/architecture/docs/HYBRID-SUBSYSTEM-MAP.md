@@ -100,3 +100,13 @@ WP-15 defines a small Ferrum Native Console (FNC) for interactive Shell and diag
 Its owner-approved direction includes a backend-independent Console Core; Serial as the independent diagnostic/CI backend; UEFI GOP as an additional graphical output backend; separately abstracted input; bounded bitmap text rendering; Kernel validation and ownership of the Framebuffer handoff; and backend failure isolation. GOP is output-only. Headless operation remains supported, and no consumer may assume a display is present.
 
 This Console boundary does not imply a general graphics stack, Window Manager, mouse support, keyboard driver implementation, or VGA Text Mode. Those remain outside the initial WP-15 scope. See [WP-15 design](../../changes/WP-15-DESIGN.md) and [Boot Shell / FNC](../../diagnostics/BOOT-SHELL.md). The design direction does not authorize implementation.
+
+
+
+### WP-15 Console interface and lifecycle constraints
+
+The FNC/Shell boundary is a narrow version-negotiated logical interface over existing IPC/syscall mechanisms: Query, Write, Read, and separately authorized Control. Output, input, and control rights are distinct and Domain-scoped; a write acknowledgement means bounded Kernel acceptance, not guaranteed physical delivery. No new syscall or stable ABI is implied.
+
+Serial and GOP have independent bounded queues, worker progress, state, ordering, timeout/error handling, and failure domains. Queue-full rejects new work for the affected backend without blocking producers or overwriting queued records. Exact finite capacities and work budgets require implementation evidence.
+
+GOP consumes normalized Boot Contract FramebufferInfo from the active Boot adapter. Its lifecycle is validate, reserve from PMM, safely map, initialize, then Ready. Invalid metadata, reservation conflicts, or unsafe mapping disable GOP only. The framebuffer reservation remains while ownership/mappings may still be live; release requires proof that access has ended. Dynamic hot-unplug is not assumed. IRQ/NMI and panic paths remain independent. See WP-15 §12 for interface semantics, backend concurrency, lifecycle transitions, and required verification.
