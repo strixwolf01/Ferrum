@@ -2,7 +2,7 @@
 
 ## Status and authority
 
-- **Status:** PROPOSED — DESIGN ONLY; independent review and explicit owner acceptance pending.
+- **Status:** PROPOSED — DESIGN ONLY; all WP-15 owner decisions D-01 through D-10 approved. Independent design review and formal WP acceptance remain pending.
 - **Implementation:** Not started; this record grants no implementation authorization.
 - **Position:** First planned post-WP-13 Hybrid delivery package, following the required WP-13 and WP-14 foundations.
 - **Package shape:** One integrated Work Package with one completion and acceptance gate. No child WPs, sub-stages, or separately accepted tracks.
@@ -64,7 +64,7 @@ The final report must include the command grammar, authorization table, transpor
 
 This section supersedes any earlier wording in this proposal that excludes an interactive shell or describes the deliverable as only a diagnostic menu.
 
-WP-15 is intended to deliver a small, interactive command environment for Ferrum. It is deliberately **not POSIX-oriented**: Ferrum owns its command vocabulary, grammar, semantics, result model, and help conventions. POSIX compatibility, GNU Coreutils, BusyBox, and compatibility aliases are non-goals.
+WP-15 is intended to deliver a small, interactive command environment for Ferrum. The initial shell must not be a full POSIX-compatible shell or a copy of a traditional UNIX shell. However, POSIX resemblance is not prohibited as an absolute rule: individual familiar concepts or syntax may be adopted where they are useful and justified. The design must avoid inheriting full POSIX compatibility obligations or recreating Bash, sh, GNU Coreutils, or BusyBox. Ferrum should retain its own scope, command vocabulary, semantics, result model, and help conventions where those provide clear value.
 
 ### Initial vocabulary proposal
 
@@ -92,7 +92,7 @@ Names and exact output schemas are proposed for review, not frozen ABI. Every co
 - A small deterministic quoting rule may support arguments containing spaces.
 - No variable or environment expansion, command substitution, globbing, scripting, external command lookup, pipes, redirection, background jobs, job control, aliases, or startup scripts initially.
 - Unknown, malformed, oversized, excess-argument, denied, and unavailable requests return bounded deterministic errors.
-- No POSIX exit-status or utility-option compatibility promise.
+- No full POSIX shell, utility-option, or exit-status compatibility promise. Familiar syntax or concepts may be used selectively, but they do not imply a general compatibility commitment.
 
 ### Future command families
 
@@ -103,3 +103,25 @@ Filesystem/resource operations and program execution are reserved for later inte
 The interpreter parses and dispatches only. Handlers call narrow subsystem interfaces and normal Capability checks; command visibility never grants authority. Do not create a global resource or command registry. Verify actual console receive/input support before choosing serial as the initial interactive transport; serial output alone is insufficient evidence. Keep parsing and command execution out of interrupt context.
 
 The package remains one integrated WP with one acceptance gate. This design update does not authorize implementation.
+
+
+## 9. Owner decision record
+
+The owner approved all ten proposed decisions (D-01 through D-10) without requesting alternatives:
+
+| Decision | Approved direction |
+|---|---|
+| D-01 | Userspace Process execution context; the interactive shell starts when Userspace infrastructure is ready. Earlier boot diagnostics and panic reporting remain separate. |
+| D-02 | Serial Console as the initial transport, with COM1/QEMU as the first target; actual receive/input support must be verified. |
+| D-03 | Native Minimal Grammar: one command per line, command plus arguments, deterministic basic quoting; no scripting, expansion, pipes, or redirection initially. |
+| D-04 | Initial bounds: 256-byte input line, up to 16 arguments, 64 bytes per argument, and 4 KiB maximum output; accept valid UTF-8 text and reject malformed or oversized input. |
+| D-05 | Explicit Static Registration; no dynamic external command lookup and no global resource registry. |
+| D-06 | Capability-based authorization, separating read-only, diagnostic, and system-control authority; visibility is not authority. |
+| D-07 | Explicitly registered bounded self-tests, initially gated to test images, with stable result codes. |
+| D-08 | Define restart and poweroff, but activate only when the platform mechanism and explicit authority exist; never report false success. |
+| D-09 | Stable result classes: SUCCESS, INVALID_INPUT, UNKNOWN_COMMAND, DENIED, UNAVAILABLE, and FAILED. |
+| D-10 | Subsystem-driven expansion; future filesystem and program commands require real subsystem interfaces and reviewed authority contracts. |
+
+The owner additionally clarified that the initial shell should not be a full POSIX-compatible shell or a UNIX-shell clone. POSIX-like syntax or concepts are not categorically forbidden; selective adoption is acceptable when justified. This clarification supersedes any interpretation of the earlier phrase “not POSIX-oriented” as an absolute ban on POSIX resemblance.
+
+These approvals settle the listed owner-level design choices. They do not constitute WP-15 implementation authorization or formal acceptance of the WP design. The numerical limits in D-04 are approved as initial design bounds, subject to implementation validation within WP-15; any proposed change to them must be documented and justified during implementation review.
