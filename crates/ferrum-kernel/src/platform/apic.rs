@@ -358,18 +358,14 @@ impl<M: Mmio32> LocalApic<M> {
         for nmi in nmis.iter().flatten() {
             // MADT Type 4 carries an ACPI Processor UID, not a Local APIC ID.
             // Resolve the UID through an enabled MADT Type 0 entry before targeting this LAPIC.
-            let targets_local = nmi.acpi_processor_uid == 0xFF
-                || {
-                    let mut matches = lapics.iter().flatten().filter(|entry| {
-                        entry.acpi_processor_uid == nmi.acpi_processor_uid
-                            && (entry.flags & 1) != 0
-                    });
-                    matches
-                        .next()
-                        .is_some_and(|entry| {
-                            entry.apic_id == local_id && matches.next().is_none()
-                        })
-                };
+            let targets_local = nmi.acpi_processor_uid == 0xFF || {
+                let mut matches = lapics.iter().flatten().filter(|entry| {
+                    entry.acpi_processor_uid == nmi.acpi_processor_uid && (entry.flags & 1) != 0
+                });
+                matches
+                    .next()
+                    .is_some_and(|entry| entry.apic_id == local_id && matches.next().is_none())
+            };
             if !targets_local {
                 continue;
             }

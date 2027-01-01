@@ -26,7 +26,7 @@ pub use apic::{
     MSR_IA32_APIC_BASE, MSR_IA32_PAT, Mmio32, PlatformCpuCaps, X86Mmio32, parse_platform_cpu_caps,
     validate_xapic_caps,
 };
-pub use ioapic::{init_and_mask_ioapic_set, IoApic, IoApicError};
+pub use ioapic::{IoApic, IoApicError, init_and_mask_ioapic_set};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use timer::X86PitCh2Io;
 pub use timer::{PitCh2Io, TscAssessment, assess_and_calibrate_tsc, calibrate_lapic_timer};

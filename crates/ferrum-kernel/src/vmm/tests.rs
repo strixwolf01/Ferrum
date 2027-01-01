@@ -15,10 +15,10 @@ use crate::boot::{
 use crate::pmm::{PmmAllocator, PmmError, ReclaimOutcome, ReclamationEvidence};
 use crate::vmm::{
     AddressSpaceState, HardwareTlb, KERNEL_HALF_BASE, KERNEL_MMIO_LAPIC_VA, KernelLayoutInfo,
-    MAX_ADDRESS_SPACES, MAX_MAPPINGS_PER_SPACE, MapPermissions, PAGE_SIZE, PTE_CACHE_DISABLE,
-    PTE_GLOBAL, PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITE_THROUGH,
-    PageFaultClass, PageTable, PageTableEntry, PhysPageAccessor, PlatformMmioRegion, VirtAddr,
-    VirtRange, VmmError, VmmManager, classify_page_fault,
+    MAX_ADDRESS_SPACES, MAX_DISCOVERED_MMIO, MAX_MAPPINGS_PER_SPACE, MapPermissions, PAGE_SIZE,
+    PTE_CACHE_DISABLE, PTE_GLOBAL, PTE_HUGE_PAGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER,
+    PTE_WRITE_THROUGH, PageFaultClass, PageTable, PageTableEntry, PhysPageAccessor,
+    PlatformMmioRegion, VirtAddr, VirtRange, VmmError, VmmManager, classify_page_fault,
 };
 
 struct MockPhysMem {
@@ -1242,22 +1242,17 @@ fn wp14_vmm_uc_mmio_and_user_copy_pin_lifecycle() {
             |read_phys| {
                 let mut b = [0u8; 8];
                 let err = read_phys(0x0FEC_9014, &mut b);
-                (
-                    err,
-                    [
-                        PlatformMmioRegion {
-                            virt_base: KERNEL_MMIO_LAPIC_VA,
-                            phys_base: 0xFEE0_0000,
-                            page_count: 1,
-                        },
-                        PlatformMmioRegion {
-                            virt_base: 0,
-                            phys_base: 0,
-                            page_count: 0,
-                        },
-                    ],
-                    1,
-                )
+                let mut discovered = [PlatformMmioRegion {
+                    virt_base: 0,
+                    phys_base: 0,
+                    page_count: 0,
+                }; MAX_DISCOVERED_MMIO];
+                discovered[0] = PlatformMmioRegion {
+                    virt_base: KERNEL_MMIO_LAPIC_VA,
+                    phys_base: 0xFEE0_0000,
+                    page_count: 1,
+                };
+                (err, discovered, 1)
             },
         )
         .unwrap();

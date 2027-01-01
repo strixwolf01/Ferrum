@@ -12,9 +12,8 @@ pub use address_space::{
     AddressSpaceHandle, AddressSpacePin, AddressSpaceRef, AddressSpaceState, KERNEL_MMIO_BASE,
     KERNEL_MMIO_IOAPIC_VA, KERNEL_MMIO_LAPIC_VA, KERNEL_VMM, KernelLayoutInfo, MAX_ADDRESS_SPACES,
     MAX_DISCOVERED_MMIO, MAX_KERNEL_PT_FRAMES, MAX_MAPPINGS_PER_SPACE, MAX_PT_FRAMES_PER_SPACE,
-    MAX_USER_COPY_LEN,
-    MAX_USER_COPY_PAGES, MAX_USER_COPY_PINS, MappingRecord, PlatformMmioRegion, UserCopyPin,
-    VmmManager, VmmSlot, VmmStats,
+    MAX_USER_COPY_LEN, MAX_USER_COPY_PAGES, MAX_USER_COPY_PINS, MappingRecord, PlatformMmioRegion,
+    UserCopyPin, VmmManager, VmmSlot, VmmStats,
 };
 pub use fault::{PageFaultClass, PageFaultInfo, classify_page_fault};
 pub use paging::{

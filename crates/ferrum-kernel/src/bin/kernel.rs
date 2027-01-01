@@ -54,9 +54,8 @@ use ferrum_kernel::irq::{
 };
 use ferrum_kernel::platform::{
     AcpiError, ClosureAcpiReader, IoApic, LocalApic, MAX_IOAPICS, TscAssessment, X86Mmio32,
-    init_and_mask_ioapic_set,
     X86PitCh2Io, assess_and_calibrate_tsc, calibrate_lapic_timer, discover_madt,
-    probe_platform_cpu_caps, validate_xapic_caps,
+    init_and_mask_ioapic_set, probe_platform_cpu_caps, validate_xapic_caps,
 };
 use ferrum_kernel::pmm::KERNEL_PMM;
 use ferrum_kernel::runtime::{
@@ -1284,8 +1283,12 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
 
     // Stage 6 (WP-14): Single-core LAPIC/IOAPIC/TSC/APIC timer cutover with PIC/PIT fallback.
     #[cfg(feature = "test-wp14-platform")]
-    let (mut wp14_ioapic_entries, mut wp14_ioapic_gsi_bases, mut wp14_ioapic_count, mut wp14_tsc) =
-        ([0u8; MAX_IOAPICS], [0u32; MAX_IOAPICS], 0u8, TscAssessment::NonInvariantFallback);
+    let (mut wp14_ioapic_entries, mut wp14_ioapic_gsi_bases, mut wp14_ioapic_count, mut wp14_tsc) = (
+        [0u8; MAX_IOAPICS],
+        [0u32; MAX_IOAPICS],
+        0u8,
+        TscAssessment::NonInvariantFallback,
+    );
     let mut wp14_ticks = 0u64;
     if want_apic {
         let pit_ch2 = X86PitCh2Io;
@@ -1312,7 +1315,10 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
             // all controllers are initialized. Any failure blocks APIC cutover.
             let ioapic_entry_counts = match init_and_mask_ioapic_set(&mut ioapics) {
                 Ok(counts) => counts,
-                Err(_) => emit_fatal_and_halt(EVENT_STAGE, b"ioapic initialization or GSI range validation failed"),
+                Err(_) => emit_fatal_and_halt(
+                    EVENT_STAGE,
+                    b"ioapic initialization or GSI range validation failed",
+                ),
             };
             let ioapic_total_entries = ioapic_entry_counts
                 .iter()
@@ -1323,6 +1329,9 @@ pub extern "C" fn ferrum_kernel_entry() -> ! {
                 wp14_ioapic_gsi_bases = ioapic_gsi_bases;
                 wp14_ioapic_count = madt.ioapic_count as u8;
             }
+            // SAFETY: `madt_opt` is `Some` only when `init_kernel_space_with_discovery` mapped
+            // `KERNEL_MMIO_LAPIC_VA` (1 page) UC and supervisor-only to `madt.lapic_phys_addr`
+            // before `VmmReady`, and that kernel mapping remains live for the kernel's lifetime.
             let lapic = LocalApic::new(unsafe { X86Mmio32::new(KERNEL_MMIO_LAPIC_VA as usize) });
             let lapic_init_res = lapic.init(VECTOR_APIC_SPURIOUS, VECTOR_APIC_ERROR);
             if lapic_init_res.is_ok() {

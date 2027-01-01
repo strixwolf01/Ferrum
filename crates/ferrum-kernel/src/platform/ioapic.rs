@@ -146,8 +146,11 @@ impl<M: Mmio32> IoApic<M> {
         let masked_rte = rte | RTE_MASK;
         self.write_reg(base, masked_rte as u32);
         let masked_readback = self.read_rte(idx);
-        let verify_mask =
-            RTE_MASK | RTE_POLARITY_LOW | RTE_TRIGGER_LEVEL | RTE_VECTOR_MASK | RTE_DESTINATION_MASK;
+        let verify_mask = RTE_MASK
+            | RTE_POLARITY_LOW
+            | RTE_TRIGGER_LEVEL
+            | RTE_VECTOR_MASK
+            | RTE_DESTINATION_MASK;
         if (masked_readback & verify_mask) != (masked_rte & verify_mask) {
             return Err(IoApicError::ReadbackFailed);
         }
@@ -225,6 +228,7 @@ pub fn init_and_mask_ioapic_set<M: Mmio32, const N: usize>(
 mod tests {
     use super::*;
     use core::cell::RefCell;
+    use std::vec::Vec;
 
     struct MockIoApic {
         sel: RefCell<u32>,
@@ -264,10 +268,10 @@ mod tests {
                 let selected = *self.sel.borrow();
                 self.writes.borrow_mut().push((selected, val));
                 let r = selected as usize;
-                if *self.ignored_write_reg.borrow() != Some(selected) {
-                    if let Some(slot) = self.regs.borrow_mut().get_mut(r) {
-                        *slot = val;
-                    }
+                if *self.ignored_write_reg.borrow() != Some(selected)
+                    && let Some(slot) = self.regs.borrow_mut().get_mut(r)
+                {
+                    *slot = val;
                 }
             }
         }
@@ -292,7 +296,14 @@ mod tests {
             Err(IoApicError::InvalidGsi)
         );
         assert_eq!(
-            ioapic.configure_gsi(2, 0x30, 0x2A, Polarity::ActiveLow, TriggerMode::Level, false),
+            ioapic.configure_gsi(
+                2,
+                0x30,
+                0x2A,
+                Polarity::ActiveLow,
+                TriggerMode::Level,
+                false
+            ),
             Ok(())
         );
         assert_eq!(ioapic.is_masked(2), Ok(true));
@@ -308,12 +319,14 @@ mod tests {
         );
         assert_eq!(ioapic.is_masked(2), Ok(false));
         let writes = ioapic.mmio.writes.borrow();
-        let tail = &writes[writes.len() - 3..];
+        let tail = &writes[writes.len() - 4..];
         assert_eq!(tail[0].0, IOAPIC_REG_REDTBL_BASE + 4);
         assert_ne!(tail[0].1 & (RTE_MASK as u32), 0);
         assert_eq!(tail[1].0, IOAPIC_REG_REDTBL_BASE + 5);
         assert_eq!(tail[2].0, IOAPIC_REG_REDTBL_BASE + 4);
-        assert_eq!(tail[2].1 & (RTE_MASK as u32), 0);
+        assert_ne!(tail[2].1 & (RTE_MASK as u32), 0);
+        assert_eq!(tail[3].0, IOAPIC_REG_REDTBL_BASE + 4);
+        assert_eq!(tail[3].1 & (RTE_MASK as u32), 0);
         let unmasked_rte = ioapic.read_rte(2);
         assert_eq!((unmasked_rte >> 56) as u8, 0x17);
         assert_eq!((unmasked_rte & RTE_VECTOR_MASK) as u8, 0x31);
@@ -323,7 +336,7 @@ mod tests {
     fn ioapic_destination_readback_failure_never_unmasks_route() {
         let mut ioapic = IoApic::new(MockIoApic::new(23), 0);
         assert_eq!(ioapic.init_and_mask_all(), Ok(24));
-        let target = IOAPIC_REG_REDTBL_BASE + 1;
+        let target = IOAPIC_REG_REDTBL_BASE + 5;
         ioapic.mmio.ignore_writes_to(target);
 
         assert_eq!(
@@ -377,9 +390,6 @@ mod tests {
             Some(IoApic::new(MockIoApic::new(23), 0)),
             Some(IoApic::new(MockIoApic::new(23), 24)),
         ];
-        assert_eq!(
-            init_and_mask_ioapic_set(&mut controllers),
-            Ok([24, 24])
-        );
+        assert_eq!(init_and_mask_ioapic_set(&mut controllers), Ok([24, 24]));
     }
 }
