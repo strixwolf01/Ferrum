@@ -1,6 +1,6 @@
 # Boot and Kernel Diagnostic CLI Shell
 
-**Status:** Planned future stage (WP-15; WP-13 closed 2026-12-29); not designed, implemented, or authorized for implementation.
+**Status:** Proposed design under WP-15 review; implementation not started or authorized.
 
 ## Purpose
 

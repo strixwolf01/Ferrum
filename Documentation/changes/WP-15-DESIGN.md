@@ -60,7 +60,7 @@ No choice of serial, framebuffer, keyboard, or other console is preselected by t
 The final report must include the command grammar, authorization table, transport and execution-context rationale, parser/property tests, output bounds, QEMU/OVMF transcripts, CI evidence, and known limitations.
 
 
-## 14. Owner direction — Ferrum-native command environment
+## 8. Owner direction — Ferrum-native command environment
 
 This section supersedes any earlier wording in this proposal that excludes an interactive shell or describes the deliverable as only a diagnostic menu.
 
